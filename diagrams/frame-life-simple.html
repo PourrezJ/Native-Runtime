@@ -1,0 +1,69 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>How one picture gets made</title>
+<style>
+  body{margin:0;background:#f4f6fa;font-family:"Segoe UI",Arial,sans-serif;color:#1c2536}
+  .wrap{width:1240px;margin:0 auto;padding:34px 38px 30px}
+  h1{font-size:34px;margin:0 0 6px}
+  .sub{font-size:17px;color:#4a566b;margin:0 0 22px;line-height:1.45}
+  .legend{display:flex;gap:22px;font-size:15px;margin:0 0 18px;color:#3a4558}
+  .dot{display:inline-block;width:14px;height:14px;border-radius:50%;margin-right:7px;vertical-align:-2px}
+  .g{background:#2f9e57}.r{background:#d2413a}.a{background:#e0a11b}
+  table{width:100%;border-collapse:separate;border-spacing:0;background:#fff;border:1px solid #d5dbe6;border-radius:14px;overflow:hidden}
+  th{font-size:19px;text-align:left;padding:14px 18px;color:#fff}
+  th.s{background:#263755;width:24%}th.ref{background:#3d62ad;width:38%}th.us{background:#2c8b4c;width:38%}
+  td{padding:16px 18px;font-size:17px;line-height:1.45;vertical-align:top;border-top:1px solid #e3e8f0}
+  td.s{font-weight:600;background:#f7f9fc}
+  .n{display:inline-block;width:30px;height:30px;line-height:30px;text-align:center;border-radius:50%;background:#263755;color:#fff;font-size:16px;margin-right:10px}
+  .tag{display:inline-block;margin-top:8px;padding:4px 12px;border-radius:999px;font-size:15px;font-weight:600}
+  .tag.r{background:#fde6e4;color:#a8251f;border:1px solid #efb1ad}
+  .tag.g{background:#e3f4e9;color:#1d6b3a;border:1px solid #a9d8b8}
+  .tag.a{background:#fdf1d3;color:#7d5a05;border:1px solid #ecd08a}
+  .same{text-align:center;color:#3a4558;background:#fbfcfe}
+  .row2{display:flex;gap:22px;margin-top:24px}
+  .card{flex:1;background:#fff;border:1px solid #d5dbe6;border-radius:14px;overflow:hidden}
+  .card h2{margin:0;padding:14px 18px;font-size:20px;color:#fff}
+  .card .in{padding:16px 18px 18px;font-size:17px;line-height:1.5}
+  .bar{height:38px;border-radius:8px;display:flex;overflow:hidden;margin:10px 0 6px;font-size:15px;font-weight:600;color:#fff}
+  .bar div{display:flex;align-items:center;justify-content:center}
+  .big{font-size:30px;font-weight:700}
+  .foot{font-size:14px;color:#5b667a;margin-top:18px;line-height:1.45}
+</style></head><body><div class="wrap">
+<h1>How one picture gets made</h1>
+<p class="sub">A game shows about 30 pictures (frames) every second. Each picture goes through the steps below.<br>
+Left: the existing project that already runs the game on PC (ALFRED's line). Right: the one we are building.</p>
+<div class="legend"><span><span class="dot g"></span>costs no extra time</span><span><span class="dot r"></span>costs time on every picture</span><span><span class="dot a"></span>not working yet</span></div>
+
+<table>
+<tr><th class="s">Step</th><th class="ref">The existing project</th><th class="us">Ours</th></tr>
+<tr><td class="s"><span class="n">1</span>The game decides what to draw</td><td class="same" colspan="2">The same in both. The game is the original console game, untouched. It gives about 50,000 orders for each picture.</td></tr>
+<tr><td class="s"><span class="n">2</span>Passing the orders on</td>
+  <td>Writes every order down first, then a second team rewrites the whole list for the PC.<br><span class="tag r">every order is handled twice</span></td>
+  <td>Each order is turned into a PC order on the spot.<br><span class="tag g">handled once</span></td></tr>
+<tr><td class="s"><span class="n">3</span>The game's data (models, images)</td>
+  <td>Keeps its own copy of the game's data and updates that copy before every picture.<br><span class="tag r">15 thousandths of a second, each picture</span></td>
+  <td>The graphics card reads the game's data where it already is.<br><span class="tag g">nothing is copied</span></td></tr>
+<tr><td class="s"><span class="n">4</span>The graphics card draws</td>
+  <td>Draws the picture, plus extra checking work of its own.<br><span class="tag r">146 thousandths of a second: the slowest step</span></td>
+  <td>Only the game's own drawing work.<br><span class="tag a">gets stuck on the first pictures of the 3D world</span></td></tr>
+<tr><td class="s"><span class="n">5</span>Results back to the game</td>
+  <td>Copies what the card produced back to the game.<br><span class="tag r">24 thousandths of a second, each picture</span></td>
+  <td>Nothing to copy back.<br><span class="tag g">no extra time</span></td></tr>
+<tr><td class="s"><span class="n">6</span>The picture is shown</td><td class="same" colspan="2">The same in both.</td></tr>
+</table>
+
+<div class="row2">
+  <div class="card"><h2 style="background:#3d62ad">The existing project today</h2><div class="in">
+    <div>It works: you can play. On this PC it shows about <span class="big">5</span> pictures a second. The goal is 30.</div>
+    <div class="bar"><div style="width:16%;background:#c98212">step 3</div><div style="width:71%;background:#c9302a">step 4: the card draws</div><div style="width:13%;background:#8a62c9">step 5</div></div>
+    <div>One picture takes about 200 thousandths of a second. For 30 a second it has to take 33.</div>
+  </div></div>
+  <div class="card"><h2 style="background:#2c8b4c">Ours today</h2><div class="in">
+    <div><b>Menus and loading screens:</b> full speed, <span class="big">30</span> pictures a second.</div>
+    <div class="bar"><div style="width:100%;background:#2f9e57">works</div></div>
+    <div><b>The 3D world:</b> no steady picture yet. The graphics card gets stuck in one drawing step of the first pictures.</div>
+    <div class="bar"><div style="width:100%;background:#e0a11b;color:#3b2a00">being fixed now: the stuck step was located today</div></div>
+  </div></div>
+</div>
+<p class="foot">Why build ours at all: steps 2, 3 and 5 cost the existing project time on every picture by design; ours has no such cost. Whether ours reaches 30 pictures a second is not proven until the 3D world draws.<br>
+Figures: measured on this PC (RTX 3080, Ryzen 9 5950X) with the same saved game, 28 November 2026. "Thousandths of a second" are milliseconds.</p>
+</div></body></html>

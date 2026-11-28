@@ -1,0 +1,20 @@
+# Progress across counted runs (the owner's order, 2026-11-28: check every 2 runs that we go forward, never back)
+
+A counted run is one made after the last run's failure list was closed. Diagnosis runs are listed but not counted.
+**The check, after every second counted run:** compare it with the counted run two before it, row by row
+(`python scratch\port\runledger.py <run> <earlier run>` gives FIXED, STILL and NEW; the failure lists give the rest).
+- Forward means: the run gets further (presents, world frames shown), and rows of the earlier list are gone.
+- **A row that was closed and is back is a regression: it is fixed before any other work, and the next run is not made
+  until it is.** A stall earlier than before is a regression too.
+- The result of each check is written below and told to the owner.
+
+| Run | Kind | orch | Got to | World frames shown | Direct3D errors | Verdict rows above zero | Failure list |
+|---|---|---|---|---|---|---|---|
+| gate6w2 | before this round | 38929e6+ | present 4,560, the door | 0 | 25 | (no table) | - |
+| run 1 (lanes1) | counted | d0d9f15 | present 4,618, the door; the card never ends one submission | 0 | 12 in 5 lines | 37 of 75 | runs\lanes1-failures.md (open) |
+| run 2 (lanes2) | diagnosis | 5710231 | present 5,313, stalled in the load | 0 | 2 | - | regression by the orchestrator's instrument; fixed 8ffc4a9 |
+| run 3 (lanes3) | diagnosis | 5710231 | present 3,841, stalled in the load | 0 | - | - | same |
+| run 4 (lanes4) | diagnosis | 8ffc4a9 | present 5,424, the door; stuck pass located (pipeline 191, an indirect dispatch) | 0 | - | - | row A1 of run 1's list |
+
+## Checks
+- (none yet: the first check is due after counted run 3)
