@@ -15,6 +15,8 @@ A counted run is one made after the last run's failure list was closed. Diagnosi
 | run 2 (lanes2) | diagnosis | 5710231 | present 5,313, stalled in the load | 0 | 2 | - | regression by the orchestrator's instrument; fixed 8ffc4a9 |
 | run 3 (lanes3) | diagnosis | 5710231 | present 3,841, stalled in the load | 0 | - | - | same |
 | run 4 (lanes4) | diagnosis | 8ffc4a9 | present 5,424, the door; stuck pass located (pipeline 191, an indirect dispatch) | 0 | - | - | row A1 of run 1's list |
+| run 5 | diagnosis | 79a0973 | present 4,509, the door; the stuck job's arguments read (not a record its writer wrote) | 0 | 428 (regressions: 1334 x96 from the layout fix-up lists, 1047 x335 from the orchestrator's instrument) | - | fixes of lanes W, I1, S in |
+| run 6 | diagnosis | 21510a6 | present 3,993, the door; the old stuck job is GONE (compute pipelines were built from the wrong program); new stop: a particle dispatch of 33.5 million groups, device hung | 0 | 1334 x352 (lane S's regression, not yet fixed), 921 x1 | - | row A3 |
 
 ## Checks
 - (none yet: the first check is due after counted run 3)

@@ -1,0 +1,347 @@
+F8 FIRST (orchestrator's X-724 message): F1/F4/T1 re-read under slot 67's one-row offset; no fix built for 191's arguments (held until run 6). DONE bbd41ba (lane3/i2-passes = orch c65d1bd merged + one commit, 50f39bd: the compute hostile test's rule; gfx suite ok three times on bbd41ba, 49 passed, 7 ignored; compute hostile test ok). F5/F5b are already in orch (c65d1bd moved them to pooled per-record buffers; my passes.rs now equals orch). Next run: VICTORY_PASS_TIMES=1 VICTORY_INDIRECT_LOG=1, read the "last/earlier indirect call begun by the card" lines of list 103 (186, 183, 189) and game list 62 (215, 191); then F7 (no clear or fill is ever called in lanes4; slots 37/45/80/148 never called) and T2 (the 386-program WARP run).
+
+# Lane I2 round 3 hand-back (findings first, newest at the top)
+
+Branch `lane3/i2-passes` from `orch` 5710231. Nothing committed yet. Statements are marked verified (read
+here, with where) or inferred.
+
+## F8. F1, F4 and T1 under X-724 (slot 67 built each compute pipeline from the NEXT store program)
+Method: the program the game meant at pipeline N = the stage-7 (cs) row of `run\native-cache-x20\shader\index.tsv`
+one before the row of the program the card ran (pipeline-uses.tsv's key), as lane I1 logged (6 of 6).
+Mechanical lookup; verified against index.tsv, the meaning inferred from X-724.
+
+| pipeline | the card ran (key, name) | the game meant (row before) |
+|---|---|---|
+| 184 | bc21ae7f UpdateVirtualTable | 11e810ae Primary_GenerateAllocatorDispatchArgs |
+| 186 | 58436eeb GenerateSchedulerDispatchArgs | bc21ae7f Primary_UpdateVirtualTable |
+| 185 | bf2fb1b0 Schedule | 58436eeb Primary_GenerateSchedulerDispatchArgs |
+| 183 | 0abc9987 GenerateArgs | bf2fb1b0 Primary_Schedule |
+| 187 | ea308bdb GenerateShadeArgs | 0abc9987 Primary_GenerateArgs |
+| 189 | 2adf6bae GenerateShaderBins | 37152867 Primary_InsideGeometryCheck |
+| 215 | d8040751 IrradianceCache_GatherVBuffer_WithFar | dc44fc05 IrradianceCache_GatherVBuffer |
+| **191** | fddf2431 Primary_GatherCopy | **2adf6bae Primary_GenerateShaderBins** |
+| 190 | 28830a01 Primary_GatherVBuffer_WithFar | d4780c65 Primary_GatherVBuffer |
+| 776 | d83d89bf MinMax_Float_DualPlane | f0cd828b MinMax_Float_SinglePlane_Parallel |
+| 777 | 9001604c IndirectDrawInfo_Reset | 208fb9a3 MinMax_Float_DualPlane_Parallel |
+| 794 | 77e8be73 ApplyAeroWakesToWindField | 858163db ResetWindField |
+
+What this changes (inferred unless marked):
+- **The game's list 103 reads as a sane chain**: allocator dispatch args, virtual table, scheduler dispatch
+  args, Schedule, GenerateArgs, inside-geometry check. On ours each pass ran the NEXT program's code with
+  this pass's tables and arguments. So "183 writes 191's record" (F4) is wrong as a statement about the
+  game: GenerateArgs's code (what ran at 183) wrote its seven records into **Schedule's** table +0x20
+  buffer, Schedule's code (at 185) added its atomics into the scheduler-args pass's buffers, and so on.
+  Every record and counter of the chain was written into the wrong buffer by the wrong code. That alone
+  explains a dispatch reading a record nobody wrote (run5: [0xF8000000, 0xFFFE03FF, 0x0FFFC000], neither
+  y nor z is 1).
+- F1's reading of fddf2431 (GatherCopy: no loop, fixed work a thread) stays true of that program, but at
+  pipeline 191 the game meant **GenerateShaderBins**, issued indirectly with ITS arguments. The card ran
+  GatherCopy's code over a group count meant for the binning pass, with the binning pass's bindings.
+- F4's ISA reading of GenerateArgs (x = c x N*N/32, y = z = 1, no clamp) stays true. In the game it is
+  pipeline 187, run after Schedule (183) in the same list: the order F4 needed.
+- F7's "no clear is ever called" stands (it is about list slots, not pipelines). Its inference that a
+  missing clear seeds the counters is weakened: the wrong-program writes explain run5 without it.
+  Re-read after run 6.
+- T1 (lanes1's slow passes) re-reads cleanly:
+  - **777's 223 ms**: IndirectDrawInfo_Reset's 1x1x1-thread code run over the group count of
+    MinMax_DualPlane_Parallel (a screen-sized grid).
+  - **794**: ApplyAeroWakes's code read ResetWindField's tables. lanes1's contract lines for 794 (table 1
+    entry 0 expected 200 bytes, found 96; entry 1 expected a buffer, found a texture) are this mismatch:
+    the lines' content verified, their cause inferred.
+  - **776**: DualPlane's code ran with SinglePlane's constants.
+- T2 (the 386-program WARP run) is unaffected: it ran each program by key, alone, with hostile data.
+- For run 6: read the ring lines of list 103 and of the list holding 191 again. With the right programs,
+  191 (GenerateShaderBins) should read a record its real writer wrote. GenerateArgs (now 187) writes
+  (x, 1, 1) records.
+- The console clamp: none. The driver's DISPATCH_INDIRECT reads the three words as written (F3).
+- run5's ring (verified, run5.log last stall report, submission 9033): run5 numbers pipelines differently
+  (183 UpdateVirtualTable code, 185 GenerateArgs, 186 GenerateSchedulerDispatchArgs, 190 GenerateShaderBins,
+  191 GatherCopy). In "cut list 102" (done by the card), call 8, pipeline 190, read **the same record**,
+  +0x4b43fd00 from +0x248cbc1, as [0, 0, 0]. In game list 70 of the same submission, 191's call read that
+  record as [0xF8000000, 0xFFFE03FF, 0x0FFFC000]. So something the card ran between the two calls **wrote
+  over the record**. Under X-724 that is expected: a program's code ran over another pass's UAVs. The
+  other ring entries of list 102 (pipelines 660, 664, 668, 172, 206, 212) all read [0, 0, 0].
+  List 102 made 12 indirect calls and the ring keeps the last 8 (calls 5-12), so calls 1-4 (where the
+  chain's argument passes would be) are not shown. 186's record for 185 is not in run5; run 6 needs a
+  bigger ring or a ring per mark to show it (a one-constant change, Slots::RING).
+
+## F7 (answers to the orchestrator's F4 facts: the counters' FIRST value; read after F5)
+- (c) The list methods the game uses on lanes4, by the kit's table (`d3d12_xs.h`,
+  `D3D12GraphicsCommandList_Function_Table`; our slot = its index + 9: Close 9, Dispatch 14,
+  CopyBufferRegion 15, ResourceBarrier 26, ExecuteIndirect 61; verified on those five): **no buffer clear or
+  fill of any kind is called in lanes4.** ClearUnorderedAccessViewUint 53 and Float 54, FillMemoryWith32/64/
+  128BitValueX 63-65, WriteGDSX 78, Write32/64BitValueTopOfPipeX 90/91, Write32BitValueBottomOfShaderX 92:
+  0 calls each; CopyMemoryToMemoryX 62: 1 call; Write32BitValueBottomOfPipeX 71: 16,211 (the breadcrumb
+  markers; X-438). Verified (lanes4.calls.tsv, all d3d12_list rows).
+- The slots the old run used and ours never sees are, by the same table: 37 SetComputeRoot32BitConstant,
+  45 SetComputeRootUnorderedAccessView, 80 DispatchX, 148 AllocateFromCommandAllocatorX (old-run-calls.tsv:
+  169,529, 428,494, 40,979 and 24,700 calls in the old run; lanes4: 0 each; gfx installs all four, lib.rs
+  table: (37 list_compute_constant), (45 list_compute_root_uav), (80 list_dispatch_x), (148
+  list_allocate)). Verified. Together they are exactly the shape of a compute buffer clear or a
+  small-pass utility: upload memory from the allocator, a root constant (the value), a root UAV (the
+  buffer), DispatchX (thread count). **Inferred lead: the game subsystem that issues those (which the old run
+  ran ~41k times) does not run on ours, and if it is the one that zeroes or seeds the light-probe counters
+  and 183's own record, the chain's first frame works on fresh (zero) memory and its second on frame one's
+  leftovers**, which matches 191's first use finishing and its second never ending. Why the game skips that
+  path on ours (an interface or feature answer that chooses another path, a table it reads these four
+  through that we answer differently) needs the exe: the four calls' sites in the old run
+  (old-run-calls.tsv's title_callers column is 0 for them, so the sites are not in that file).
+- (b) Where the bytes live on ours (verified, mem/src/resources.rs `made`): with VICTORY_MEM_POOL_IN_PC=1 a
+  BUFFER made at a game address in the write-only pool is a window of the pool's opened PC memory (custom
+  heap, write-back pages: the census's "custom heap (CPU pages 3)"), the same bytes the processor writes;
+  only textures the card writes move to card heaps of their own (POOL_TO_CARD, `!buffer`). So a processor
+  reset of a buffer would reach the card's bytes on ours. A processor memset is not ruled out as the
+  console's reset; a lost one is ruled out for buffers.
+- (a) The exe site that initialises the counters: OPEN (exe work: Ghidra/xscan on the light-probe code
+  around the dispatch of 185/183; I have not traced it).
+- What the stall report will print to prove the counter (F5b, committed): list 103's ring shows 186's and
+  183's own records (y = z = 1 and x = 0 means 183 ran no group); game list 62's ring shows 215's and 191's
+  records. 183 writes the raw counter c5 at +96 and the (c+31)/32 records at +288/+320/+384 of the same
+  buffer, so any later call reading those offsets prints a counter directly; with 191's x = c x N*N/32 the
+  two give N. If the counter is huge or old, the next step is the zeroing path above.
+- (3) Skipped pipelines: the three "not made yet" pipelines are logged at lanes4.log lines ~670 and ~897
+  (the load, long before submission 10865); their 128-bit game keys are not in lanes4.pipelines.tsv (64-bit
+  keys), so not tied by key. In the stall's lists every light-probe pass shows its dispatches recorded (a
+  skipped call is not counted there): none of 184-191 was skipped in submission 10865. Verified for that
+  submission; the 15 skips' pipelines: OPEN.
+
+## FINDINGS ON THE STUCK PASS (lanes4: pipeline 191, submission 10865)
+
+### F4 (NEW, read first). 191's arguments are written by pipeline 183, `CS_Primary_GenerateArgs`, earlier in the same submission: x = a counter x N*N/32, y = z = 1, no clamp
+- 183 = `indirect_light_probes:CS_Primary_GenerateArgs_dd7b4baa_Wrapped`, key 0abc99875cae058372e4ef51ce818e71,
+  container ee2bb6234a5e660d014d0c88ecd0b34a (lanes4.pipeline-uses.tsv, x20 index.tsv). Verified.
+- It was recorded in lanes4's submission 10865, list "cut list 103", which the card **passed** before game
+  list 62 (stall report lines 92735-92744: list 103 runs 184 UpdateVirtualTable, 186
+  GenerateSchedulerDispatchArgs (indirect), 185 Schedule, 183 GenerateArgs **(2 dispatches, both
+  indirect)**, 187 GenerateShadeArgs, 189 GenerateShaderBins (indirect); then list 62 runs ...215, ..., 191,
+  190). Verified. But "passed" does not mean 183 wrote: 183 is itself dispatched indirectly, so if its own
+  record held 0 groups it ran no thread, and 191 then read whatever the bytes held before. That case is
+  LIVE (it fits garbage like 0xFFFF00xx better than a grown counter). Who writes 183's and 186's own
+  records: OPEN (not 186: its two records, +32 and +64 of its buffer, are ((c3+31)/32, 1, 1) and
+  ((c6+31)/32, 1, 1) for 32-thread passes; verified from its listing).
+- **This was the light-probe chain's first run.** None of 183, 185, 186, 191 (keys 0abc9987, bf2fb1b0,
+  58436eeb, fddf2431) appears in `lanes4.passes.tsv`, which sums the passes of finished submissions: the
+  chain never finished once before the stall. Verified (grep of lanes4.passes.tsv).
+- Its console code (kit listing, 1x1x1 thread, 109 lines, read in full): N = the same constant-buffer dword
+  0x588 (table 0 entry +0x280) that 191 divides by; four counters c4, c5, c7, c10 = elements 4, 5, 7, 10 of
+  the typed buffer at table 0 +0x0 (`buffer_load_format_x`, idxen); then seven `buffer_store_dwordx3` into
+  the buffer at table 0 +0x20 (no index, immediate offsets):
+  - +0: (c5 x N*N/32, 1, 1)   +224: (c4 x N*N/32, 1, 1)   +256: (c7 x N*N/32, 1, 1)
+  - +96: (c5, 1, 1)   +288: ((c5+31)/32, 1, 1)   +320: ((c10+31)/32, 1, 1)   +384: ((c7+31)/32, 1, 1)
+  191 divides its group x by N*N/32 (F1), so its record is one of +0, +224, +256: **x = (a probe count) x
+  N*N/32**, y = z = 1. Nothing clamps the count. Verified (ISA read by hand).
+- The counters: 185 `CS_Primary_Schedule` (32x1x1) does `buffer_atomic_add` into the typed buffer at its
+  table +0xe0 (four atomics); 186 reads elements 3 and 6 for (c+31)/32 records. **None of 184, 185, 186, 183
+  resets a counter** (read: no store of 0 to those buffers). So the counters are reset by something the
+  game records outside these programs (a UAV clear, a copy from zeros, or a value write), every frame.
+  Verified for the four programs; who resets them is OPEN (needs the run's resource identities).
+- Consequences (inferred from the above):
+  1. A record of [0, 0, 0] (or any y, z other than 1) is **never 183's output**: 183 always writes y = z = 1.
+     So [0,0,0] / [0xFFFF0076, 0xFFFF0077, 0xFFFF0078] read at +0x248cdf5 are not records 183 wrote (F2: they
+     were processor reads before any writer ran; and the 0x69 form is a compute-list call, not 191's).
+  2. 191 on the card is stuck in a dispatch of x = c x N*N/32 groups (if 183 wrote the record) or of
+     whatever the record's bytes held (if 183 ran no group). Since it is the chain's first run, a counter
+     "grown over frames" is ruled out; the live cases are: (a) 183 ran 0 groups (its own record zero or
+     unwritten), 191 reads stale bytes; (b) the counters' first contents are not zero (never cleared before
+     the first use: the memory's old bytes, where the console's would be zero or cleared at creation);
+     (c) N (cbuffer dword 0x588) unwritten or wrong, giving a huge N*N/32. A counter read through a null
+     view reads 0 and gives x = 0, not a hang.
+  3. The class to look for: what makes the counters and 183's own record valid before the chain's first
+     run on the console (a clear at creation, a CPU write of zeros through the mapping, or a pass earlier
+     in the frame), and whether that reaches the same bytes on ours.
+
+### F5. The stall report now prints the arguments of the last indirect call the card began (committed 9f56f89)
+- `passes.rs`: orch's run-wide progress buffer (8ffc4a9) widened from one word a record to 8: word 0
+  the progress word as before; words 1-5 the last indirect call's arguments; word 7 its number from 1.
+  `Rec::last_call`: with `VICTORY_PASS_TIMES=1` and `VICTORY_INDIRECT_LOG=1` both on, right before every
+  ExecuteIndirect the card copies its 12-20 bytes of arguments and its number into the record's slot (two
+  CopyBufferRegion, no new buffer: 8ffc4a9's per-recording cost is not brought back). Each call overwrites
+  the last, so a stall reads the call the card is in (or the last indirect one before it).
+- The stall report adds, after "card progress", one line a list: `last indirect call begun by the card:
+  signal S: list L: call n of N (in mark m of M, pipeline P), kind K: [words] HUGE?` (or "none begun").
+  For lanes4's stall that line names 191's call (mark 6) and its [x, y, z].
+- `argcensus.rs` `by_processor`: custom heaps (write-back pages too) are copied by the card right before the
+  call (F2's fix); only true read-back heaps are read by the processor. The census test expects that now
+  and runs with pass times on (so it drives `last_call` through the census too); the passes test checks the
+  slot reads call 3's [9, 1, 1] in mark 3 after the card ran a direct and a compute list. WARP, ok.
+- The line also names the game's place the call came from (the wrapper's caller: X-446's object form or
+  X-447's arena form) and the arguments' offset in the buffer, so 191's offset can be checked against
+  183's record places (+0, +224, +256).
+- What to read in the next run, 191's line, and 183's (list 103 is passed, so its slot holds its last
+  call): 191 [x, 1, 1] with x huge: 183 wrote it, a counter or N is huge (F4.3). 191 with y or z not 1, or
+  stale-looking words: 183 did not write it (read 183's own line: [0, ...] means it ran no group). 191
+  [0, 0, 0]: 183's store did not reach where 191 reads (its view at table +0x20, or the offset).
+- Also read `<run>.d3d-messages.tsv` for resource-state errors (538, 527) at CopyBufferRegion next to an
+  ExecuteIndirect: the census's copies now run on the game's argument buffers (card-written ones too);
+  WARP shows none, the card is unproven.
+- Test: the census test has a card-written record left a UAV through the game's slot-26 route
+  (`states::game_transition`), so the call's reads move it to indirect argument and copy source: no
+  debug-layer error on WARP (direct and compute lists). (A barrier sent around the state model gives
+  errors 538/527 on ExecuteIndirect's own read too, not only on the copy.)
+
+### F3 update: the 0x69 signatures in lanes4 carry dispatch flags 0x0 (CLOSED)
+- lanes4's slot-41 line: "console indirect argument type 0x69 (stride 12, dispatch flags 0x0)". So no
+  thread-dimension bit: the three words are group counts, as ours reads them. Verified (lanes4.log).
+
+### F1. Pipeline 191 has no loop, on the console or ours: the card can stay in it only through its group count
+- Program: `indirect_light_probes:CS_Primary_GatherCopy_c93dd334_Wrapped`, key fddf2431db64cb7230295f4a2929b16d,
+  container 6c989e22010797e2d29d784398d474c4 (x20 index.tsv; kit listing
+  `C:\Claude\tools\gdkx\2026.10\dumps\6c989e22010797e2d29d784398d474c4.lst`). Verified.
+- Group 8x4x1 (32 threads, wave32), 291 instructions, **no backward branch** (loop finder
+  `lanes\i2-r3-loops.py`: none; read by hand: straight-line code with exec-masked border stores). Verified.
+- Translated form (`run\native-cache-x20\shader\dxil\fddf2431….dxil`, disassembled with the SDK's dxc
+  -dumpbin): 572 lines, **no loop, no step counter** (no `@steps`, no back edge; NumThreads (8,4,1)). Verified.
+- What it does (console code, verified by reading): N = dword 0x588 of the constant buffer at table 0 entry
+  +0x280 (s62); group id x divided by (N*N/32) gives a probe index p and a 32-thread tile in the probe; it
+  reads p's packed (x, y) from the typed buffer at table 0 +0x0, copies 6 values per thread from the typed
+  buffer at +0x60 into the one at +0x100, one thread per group also copies 3 per-probe values (+0x20, +0x40,
+  +0x80 into +0xe0, +0x120, +0x140), then it reads one texel of the 2D texture at +0xa0 and writes it (with
+  the probe's one-texel border, by exec masks on the edge threads) into the 2D UAV at +0x180. Fixed work per
+  thread; the group count is the only thing that scales its time.
+- A division by zero when N = 0 (constant buffer unwritten): GFX10 v_rcp of 0 then cvt gives 0xFFFFFFFF, a
+  wrong probe index, not a loop (inferred from the ISA; the translated form uses udiv: DXIL defines udiv by 0
+  as 0xFFFFFFFF). Not a hang either way.
+- **So "the card is in pipeline 191" means its ONE indirect dispatch has a group count far past what the
+  frame needs.** Direct list (type 0), so the signature is DISPATCH, not 0x69 (X-450: 0x69 only on compute
+  lists). The PC's limit is 65,535 groups a dimension (`D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION`,
+  d3d12.h, 10.0.26100.0; verified); an indirect count is not checked by the runtime and past the limit the
+  behaviour is undefined (inferred: Direct3D 12 documents the limit for Dispatch; ExecuteIndirect's
+  arguments are read by the card). A count like 0xFFFF0076 groups x 32 threads is ~1.4e11 threads: the card
+  busy for minutes to hours, no fault, no device removal (consistent with lanes4: three stall reports agree,
+  no removal).
+
+### F2. The census's reads of these buffers do NOT show what the card read (a fault of my instrument)
+- Every argument buffer in lanes4.indirect.tsv is `custom heap (CPU pages 3)` = write-back custom heap (the
+  game's slot-26 heap properties, kept as CUSTOM by slot 24; verified in round 2). My round-2 rule reads
+  those **by the processor** at submit and when done, not by a card copy before the call.
+- For an argument buffer the card itself writes earlier in the same submission (culling output, X-452),
+  "at submit" is BEFORE the writer ran, and "as the card left it" in a stall is whatever the memory held
+  before the writer, if the writer has not run. So [0xFFFF0076, 0xFFFF0077, 0xFFFF0078] at site +0x248cdf5 on
+  "game list 518" (not begun by the card) is the buffer's **old** content, not proof of what the 0x69
+  dispatch will read. And [0,0,0] "read at submit and when done" in finished submissions is likewise
+  inconclusive for card-written records. Verified from the code path (argcensus.rs `how`: Custom(3) ->
+  Processor) and from lanes4 line 93653 (list 518 "not begun by the card").
+- The pattern itself is a lead: 0xFFFF0000 | 118, 119, 120 are three consecutive small indices with a
+  0xFFFF high half, not three group counts (a dispatch's x, y, z are not consecutive integers). Inferred:
+  the bytes at that offset are some other record (an index list with a marker half), so either the game's
+  writer has not written the record yet, or the offset points at the wrong place (see F3, open).
+- Fix (below, being made): a custom heap with write-back pages is copied **by the card** right before the
+  call like every other kind (no barrier: an untracked buffer, common or generic read; the copy promotes to
+  copy source beside the call's indirect-argument promotion, both read states). Then every sample is what
+  the card read, and a stall report can show the arguments of the dispatch the card is in.
+
+### F3. The meaning of the 0x69 words on the console (from the driver; verified on 8092, round 2)
+- `D3d12XboxComputeCommandList_ExecuteIndirect` 0x180020cb0: one PM4 DISPATCH_INDIRECT packet (type-3
+  opcode 0x16) with the argument address = **offset + the resource's GPU address** (`param_5 +
+  [[param_4 + 0x20]]`) and a dispatch initiator; MaxCommandCount and the count buffer are not used. The
+  initiator ORs in the signature's dispatch flags (signature +0x10) when signature +0x6d bit 0 is set.
+- So the three words are read by the command processor as DISPATCH_INDIRECT's x, y, z: **group counts**,
+  unless the initiator's USE_THREAD_DIMENSIONS bit is set from the signature's flags, when they are thread
+  counts (X-699 for the flag's meaning). No count, offset or clamp is applied by the driver beyond the
+  address sum. Which signatures carry the flag: gfx logs each 0x69 signature's dispatch flags at slot 41
+  ("console indirect argument type 0x69 (stride …, dispatch flags …)"); read that line in lanes4. OPEN.
+- Ours answers 0x69 as a plain D3D12 DISPATCH signature (lib.rs `dev_create_command_signature`): if a 0x69
+  signature has the thread-dimension flag, our card reads thread counts as group counts (x group size more
+  work) — a candidate cause, to be checked against the slot-41 line.
+
+### F6 (task 4). What a `VICTORY_D3D_GBV=1` run should be read for
+- How it is on (verified, lib.rs device step ~line 486): only with the debug layer on (not
+  `VICTORY_D3D_DEBUG=0`); the log says "GPU-based validation on (VICTORY_D3D_GBV=1)". Its messages go
+  through the debug-layer ledger: each distinct one in full in the log its first three times
+  (`d3d12 <sev> <id>: ...`), all of them in `<run>.d3d-messages.tsv` (count, first and last present, first
+  full text). Our lists carry names ("game list N type T", "cut list N type T"), so a GBV message names
+  the list, and the draw or dispatch by its index in it.
+- Read it for, in this order:
+  1. Any message naming the lists of the light-probe chain: "cut list 103" (184, 186, 185, 183) and
+     "game list 62" (215, 191), or whichever lists hold pipelines 183/185/191 in that run (the stall
+     report names them). Kinds that matter: a descriptor uninitialised / of the wrong kind / past the
+     heap at table 0 +0x0 (the counters 183 reads, typed) or +0x20 (the records 183 writes, raw), or at
+     185's table +0xe0 (the counters it adds to): a null or wrong view there is F4's "x = 0" or "record
+     never written" case.
+  2. A resource-state message at an ExecuteIndirect (the argument buffer not in INDIRECT_ARGUMENT, or
+     still a UAV): 183's write and 191's read are in different lists of one submission; a missing
+     transition shows here.
+  3. Messages at the counters' reset, once it is found (F4.3).
+  4. Everything else by count in the tsv, new ids first against a run without GBV.
+- What it does NOT catch: an indirect count past 65,535 groups (nothing checks indirect arguments), a
+  long or endless loop, a counter that is wrong but in bounds, raw-buffer reads past a view's end (GBV
+  checks descriptors and states, not buffer bounds). So a clean GBV run does not clear F4.
+- Expect the card many times slower with GBV (every shader instrumented): the stall, if it comes, may
+  come at another submission; read the stall report's last-call line (F5) the same way.
+
+### OPEN for the orchestrator's items 1 and 3
+- Item 1, 191's call site: the census frames are offset by one (frame 1 is our listener), so "from" is
+  the wrapper's return: +0x248cbc1 object form (X-446), +0x248cd0f arena form (X-447), +0x248cdf5 the 0x69
+  arena form. Which of them issued 191's call, its buffer and offset: the next run's last-call line (F5).
+  The game's own caller (frame 3) is not captured; the wrapper names the form, which is what X-447 needs.
+- Item 3, the arena form's offset (X-447: offset = record GPU address - [0x1475df140]): ours takes the
+  (resource, offset) the wrapper passes and maps it by `part_at` (indirect.rs `execute`). It is right if
+  the base the game holds at [0x1475df140] is the GPU address we answered for that arena resource. Not
+  checked here (needs the exe); the last-call line's offset against 183's places settles it for 191.
+
+### Still to do (in order)
+1. (Done: T2 result at the end.)
+2. Who resets the light-probe counters each frame (F4.3): needs the run's resource identities; the next
+   run's last-call line (F5) says first whether that is the case at all.
+3. lanes1's three slow passes (776, 777, 794): written below in the round-3 notes; the per-pass group
+   counts orch now logs will give their sizes.
+
+## ROUND-3 TASKS 1-2 (lanes1: pipelines 776, 777, 794; submission 9251)
+
+### T1. The three slow compute passes of lanes1, both halves
+Console program: kit listing by container (`gdkx\2026.10\dumps\<container>.lst`), loops by
+`lanes\i2-r3-loops.py` and by hand. Ours: `run\native-cache-x20\shader\dxil\<key>.dxil`, dxc -dumpbin.
+- **777** `water_tessellation:CS_IndirectDrawInfo_Reset` (key 9001604c19935e3d70b1f20fb108734e). Console:
+  group 1x1x1; two loops with constant bounds (16 and 5), 320 zero stores a group. Ours: the same bounds,
+  plus the translator's caps (4,096 a loop, 2^20 steps in all). It cannot run away. Verified.
+  Its 223 ms for 2 dispatches can only come from the group count; it ran on async compute queue 4, cut
+  list 17. No dispatch over 65,535 groups a side in lanes1 (the dispatch-in-parts counter never fired;
+  verified in lanes1.log). The group counts per pass were not logged in lanes1; orch now logs them.
+- **776** `water_compressed_simulation_rendertarget:CS_MinMax_Float_DualPlane` (key d83d89bf6c050d538da65517276a6967).
+  Console: group 16x16; loops N x N, N x N and N^2 with N = constant-buffer dword 2 (s34, through a table
+  entry); N = 0 skips them. Ours: same loops, capped. Cost scales with N^2 per thread: a data trip count.
+  The WARP hostile run (below) shows it slow on random bytes only (4,019-4,089 ms a group), as the
+  console's code would be on those words: named, not a translation fault. Verified (listing + WARP run).
+- **794** `WindNew:CS_ApplyAeroWakesToWindField` (key 77e8be7372d9290dc5d8d955217b43c9). Console: group
+  4x4x4; outer loop up to a root constant (s6), each pass reading a 0x31c-byte record from a table-entry
+  constant buffer; inner loop counted down from a record word (signed: zero or negative skips it). Ours:
+  same, capped. lanes1's contract lines for its bindings: table 1 entry 0 expected 200 bytes, found 96;
+  entry 1 expected a buffer, found a texture. So its records may be read past a 96-byte view (zeros on
+  the PC: the loops skip) or from the wrong resource (a texture where a buffer is: words of the wrong
+  thing feed the counts). Inferred: the binding contract fault is the lead for 794, not the loop.
+- Fix by class (done in the test tree): `compute_reference.rs` `compute_programs_survive_hostile_data_on_warp`
+  runs each compute program one group under random bytes, root limit 0, a 16-byte root view, no table
+  views, all ones, all zeros; a group past 2 s on missing data (zeros, null views, short views) fails, a
+  group slow on random or all-ones words alone is named as a data trip count. On the three: ran, 776 named
+  (random bytes), no failure.
+
+### T2. Submission 9251 (lanes1)
+- Its only wait is on fe08, whose fence is at 4,620: satisfied. Its value write of fef8 is at its end.
+  The waits on fe98 and ff00 are in 9252. So the card was inside 9251's own work, not blocked at a wait.
+  Verified (lanes1 stall report, cells line).
+- Its compute programs: 386 keys (`lanes\i2-r3-keys.txt`, made by `lanes\i2-r3-keys.py` from lanes1's last
+  stall report; 946 passes, marks at 77, 730, 945; 647 compute rows). Each run under the hostile cases on
+  WARP (T1's test with `VICTORY_HOSTILE_KEYS`): result below when it ends.
+
+### T2 result: the WARP hostile run over 9251's 386 compute programs (verified; log `lanes\i2-r3-hostile-9251.txt`)
+- 2,327 s, one seed. **Ran 100, failed 17, not run 266** (the harness cannot bind them: 146 a TextureCube
+  heap view, 71 "the parameter is incorrect", 35 wave64 programs WARP cannot make (its lane count), 14 a
+  root view without its console buffer). So this covers about a quarter of the submission.
+- No program was slow on some cases and fast on zeros/null views (the "loop the missing data does not end"
+  shape). The slow ones are slow on **every** case alike, zeros and no-views included (2-18 s a group):
+  dba59a0d / ebeb3c5e ScreenProbes_ActivateProbes(Target) (88,917 / 88,485 instructions: size),
+  dd607f04 ClusterLightsWorldSpace (2,345, 14 loops), 72620bc8 GenerateShadowMasks (5,650, 6 loops), three
+  RaytracingResolve variants 7a917a50 / bbbeae40 / 88e59aeb (about 5,300, 39 loops), 5983aac1 FinalGather_0
+  (2,172, 7 loops, 15-19 s), cfbf6573 SSSDilateFull_MipMaps (831, 8 loops). Uniform time means no trip
+  count from the words; size explains the first two; for the rest, a loop that runs to the translator's
+  2^20-step cap under any data is not ruled out (inferred; the listing per program says which).
+- 8 lost WARP's process: exit 2173 (the debug layer's exit) for a1cc15ea weapon / 9971d766 / 90044b1b
+  RaytracingResolve, 0fd3e17b Prop_BatchCull_ImposterOnly, 6f6e175b FinalGather_1, 4760171541 TemporalResolve2
+  _Water; access violation in WARP (0xc0000005) for eb1c062c IrradianceCache_IntegrateIrradianceSH and
+  0f42d8e0 ScreenProbes_Inject. Not read further (WARP faults, not shown to be ours).
+- None of these is in the light-probe chain of F4 except eb1c062c (IntegrateIrradianceSH, lost on WARP).
+- The test's rule (committed): a slow group fails only on "every word zero" or "no table views"; slowness
+  where random or all-ones words remain is named as the data's trip count. On the three slow passes it
+  passes (776 named).
+- The mesh hostile test on WARP (lane G's) loses the same two programs (001776f8, 0019e77b; exit 2173) on
+  orch's test file and on mine: pre-existing, not from these edits (verified by running both).
