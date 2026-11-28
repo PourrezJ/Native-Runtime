@@ -110,7 +110,8 @@ Dumps: one line per call, oldest first, lines `gfx: trace:   <i>: ...` under a h
    - The dispatch `FUN_140056a20` and its two siblings `FUN_14248ca90`, `FUN_14248cbe0` call the compute flush and then
      mark the graphics mask 0x700000f0ff dirty: the game treats a compute bind on a direct list as disturbing the
      graphics side (gfx keeps the two apart, as Direct3D 12 does; harmless). [verified: code; meaning inferred]
-4. **What gfx does now** (engine.rs `ListState`): nothing is dropped at a signature change (the console's rule; the
+4. **Superseded by Task E (below):** gfx now keeps root arguments by place, and the "carried" marking below is gone.
+   **What gfx did after Task B** (engine.rs `ListState`): nothing is dropped at a signature change (the console's rule; the
    PC's rule, every argument stale, would be wrong here). `signature(s)` records the title signature per side; when it
    changes, every argument bound before is marked carried (`since` bits, per parameter); a bind marks its parameter.
    The same signature set again marks nothing (same places). [verified: tests]
@@ -141,7 +142,9 @@ Per kind (gate6w2 count): what a hit proves; what else can make it fire.
 - ROOT_UNBOUND (8): the program's `.bind` names root view p and the list holds no address for p since its reset (or
   0). Else: the `.bind` numbering of root parameters differs from the game's record (a bind-file error); the game passing
   0 on purpose. Samples: pipelines 696, 608 compute, root SRV 3.
-- ROOT_CARRIED (new): p was bound only before the signature last changed. Else: nothing; it is wrong only where the new
+- ROOT_CARRIED, TABLE_CARRIED, CONSTANTS_CARRIED: **Superseded by Task E (below):** removed; replaced by OTHER_KIND, and the unbound and unset kinds
+  now mean "a place nothing on the list wrote".
+- ROOT_CARRIED (as handed back after Task B): p was bound only before the signature last changed. Else: nothing; it is wrong only where the new
   signature's place differs.
 - ROOT_NO_BYTES (197): `root_view` found no home for the address in `mem`, or under 16 bytes. Else: an address that is
   a stale or carried one; memory the game owns that `mem` does not register (WENT ON "root view ... no home": 1,295).
@@ -199,7 +202,9 @@ Per kind (gate6w2 count): what a hit proves; what else can make it fire.
 New `crates\host\src\verdict.rs`: `ROWS` (counter, the counter of its path) with a comment per group of rows, not
 per row as the brief asked (each row's name says what it counts; say if you want one per row), `FAMILIES`
 (`WENT ON `, `gfx: contract: `: any fired counter with that prefix and no row gets one). Rows: every contract kind,
-null fills, sink binds, unset tables and views and carried arguments, zero-bound root tables, skipped and cut draws,
+null fills, sink binds, unset tables and views and carried arguments (**Superseded by Task E (below):** the carried row is now "a place another kind
+wrote", plus rows for signatures with no place map and binds past a signature's parameters; the gate time-out rows are
+now the fence rows of lane W's `sched.rs`, its 10 s limits having been deleted), zero-bound root tables, skipped and cut draws,
 gate time-outs, Direct3D errors (total and distinct, path: the new `gfx: devices whose debug-layer messages reach the
 log`), stream read-backs failed and sends dropped, ray tracing before the builder. Written by `stop_counts()` (every
 stop, crash, stall report, quit-now, dry run) and by `exit()` (the game's entry returning; gate6w2 ended this way, its
@@ -232,11 +237,165 @@ draw of a pipeline is checked even after four fresh ones.
 
 ## Not done or not proven
 
-- The console's place map (made by `xbsc_xs.dll`'s `XBSC_CompileRootSignature`, outside xgs12_10.dll; Task B 2) is not
-  read. So `ListState` follows the console's clearing rule exactly (nothing cleared) but not its storage rule (by place):
+- **Superseded by Task E (below):** the place map is read and modelled there. (As handed back after Task B:) The console's place map (made by
+  `xbsc_xs.dll`'s `XBSC_CompileRootSignature`, outside xgs12_10.dll; Task B 2) is not read. So `ListState` follows the console's clearing rule exactly (nothing cleared) but not its storage rule (by place):
   it cannot say whether a carried value is right, only that it is carried. Keying it by place needs the compiler's rule.
 - Who sets bit 17 of the compute mask (ctx+0x20), i.e. when the game does re-send cached compute tables: not read.
 - ENTRY_LAYOUT is inexact by construction (above); not fixed.
 - Nothing proven in the game. The run that would: any engine run of the door (gate6w2's setup) with this diag build;
   read `grep -a "^gfx: trace:" <log>` for pipeline 165 and 147 and the `VERDICT` block / `<run>.verdict.md`; compare
   the new `..._CARRIED` counts with ENTRY_* counts.
+
+# Task E: the console's place map
+
+Branch `lane2/i1-trace`, on `orch` 447fbe9 (merged after the commit, re-tested):
+
+| Commit | What |
+|---|---|
+| `d316f6d` | gfx: root arguments kept by place, as the console keeps them |
+| `3459ae8` | merge of `orch` 447fbe9 (lane S), no conflicts |
+| `5f163c5` | gfx: the heap bases a root signature set writes at its own places |
+| `8ec5332` | merge of `orch` d0d9f15 (lane S task 2, lane W's sched.rs), no conflicts |
+| `17a6709` | host: the verdict's wait rows follow the waits made real fences (sched.rs) |
+
+Test result lines at `17a6709` (`--profile diag --offline -j 6`): gfx, three runs, each
+`test result: ok. 49 passed; 0 failed; 7 ignored`; host `test result: ok. 34 passed`. Every verdict row name was checked
+again against the source (86 rows, 0 missing: the merge had removed three wait counters, now replaced). [verified]
+
+## 1. Reading the compiler [verified]
+
+No server held `xbsc_xs.dll`. The kit project `C:\Claude\tools\ghidra-projects-kit` (analysed 2026-11-27, `kit-analyze.cmd`)
+has it with its symbols. I read it with Ghidra 12.2 headless, `-readOnly -noanalysis`, through a small post-script that
+decompiles or disassembles by name or address (`scratch\port\lanes\i1-tools\DecompByName.java`). The chain:
+- `XBSC_CompileRootSignature` 0x180009c80 (makes an IMalloc from the caller's `XBSC_Allocators`) → `XBSC_CompileRootSignatureImpl`
+  0x18000aa30 → `xbox::ConvertRootSignatureForNewbeGfx10` 0x18002ef60 (fills the caller's 128-byte place array with 0xff) →
+  `xbox::ConvertRootSignatureToGfx10` 0x180033430 → `SC_ConvertRootSignatureToSCInputs_Specialized<gfx10::traits, DxilRootSignatureDesc1>`
+  0x1800339e8, or its `DxilRootSignatureDesc` (1.0) twin at 0x180034048 for a version-1 description. **The console takes the
+  1.0 path** (xgs12_10.dll `CompileSCRootSignature` hands the compiler version 1). I read the 1.1 body first, then diffed
+  the two decompiles: they are the same function apart from the range record (20 bytes, no flags field, against 24); the
+  place code is identical.
+- `ConvertRootSignatureToGfx10` (disassembly 0x180033444..0x18003347b) makes a {cursor, cap} pair. Graphics (the compute
+  flag false): cursor 8, cap 32. Compute: cursor 4, cap 16. When the "extra inputs" flag is set the cursor starts at the
+  cap. `CompileSCRootSignature` in xgs12_10.dll (0x180074b90) passes extra inputs only when the signature's flags have
+  0x1000000.
+- `SC_Convert...` walks the parameters in order. A table takes 1 dword, 32-bit constants their `Num32BitValues`, a root
+  CBV, SRV or UAV 2. For each: `place = cap if cursor < cap < cursor + n, else cursor`; `cursor = place + n`; the place
+  byte goes to the next byte of the array. Visibility changes a flag in the compiler's resource record, never the cursor.
+  The heap-indexing flags 0x400 and 0x800 each add one place after the parameters (the heap bases), not in the array.
+- `XBSC_GetCompiledRootSignature` 0x180009d40 returns {table desc, `pParameterMapping`, `parameterMappingCount`}. Those are
+  the 128 bytes xgs12_10.dll copies to sig+0x24 (graphics) and sig+0xa4 (compute) (Task B 2).
+
+## 2. The rule, and its check [verified]
+
+**Rule:** on each side, a title root parameter's place is the sum of the dword sizes of the parameters before it (table 1,
+constants their count, root view 2), counted from 8 (graphics) or 4 (compute). A parameter that would cross the register
+end (32 graphics, 16 compute) starts at the end. With flag 0x1000000 every parameter starts there. Places under the end
+are user-data registers; those at or past it are the spill table (xgs12_10.dll `CRootSignature::Initialize` builds the
+register or spill header from the byte: Task B 2).
+
+**Check, by the console's own compiler rather than by hand:** the kit's `bin\Scarlett\xbsc_xs.dll` is a PC x64 DLL.
+`scratch\port\lanes\i1-tools\places_oracle.py` loads it with ctypes (no game, no card) and calls `XBSC_CompileRootSignature`
+over each title root signature of gate6w2, for both graphics and compute, **with version-1 descriptions (the console's
+path) and again with version 1.1**. The input is `logs\native\gate6w2.roots.tsv`,
+taking the game's own parameters (every one not in our space 900). It compares the compiler's place bytes with the rule:
+- **87 of 87 game signatures, 174 of 174 passes equal, in both versions** (27 distinct shapes; the commonest are
+  [table, table], [table, table, constants x1] and [table]).
+- 303 more signatures: three hand-made past the register end, and 300 random ones with 1-40 parameters of every kind and
+  size and visibilities all/vs/ps/ms. **606 of 606 equal, in both versions**, including straddles (a root view at compute 15 moved to 16;
+  constants x40 moved to 32 and 16).
+- Flag 0x1000000 (extra inputs): [table, SRV, constants x3, table] gives graphics 32, 33, 35, 38 and compute 16, 17,
+  19, 22, equal to the rule (run with version 1.1).
+- An independent reading agrees: ledger X-541 (lane D, verified) counts a pixel program's user data as "8 + root params
+  (table 1, constants n, root SRV/UAV 2) + heap flags".
+- A first run of the oracle had the parameter union one field off (constants read as 0 dwords). The random cases showed
+  it; it was fixed, and all of the above was run again.
+- The game sets no root-signature flag above 0xfff in gate6w2 (pcrange's drop line never logged), so its places always
+  start at 8 and 4. [verified: log]
+
+Six of the game's real signatures, of six different shapes, places by the rule (graphics; compute), each equal to the
+compiler's:
+- `e84f58767c1b80b2` [SRV]: 8; 4.
+- `fd4cb32bf832b74c` [SRV, constants x2]: 8, 10; 4, 6. Its parameter 1 is at 10/6.
+- `e4effe333dcfb811` [table, constants x2]: 8, 9; 4, 5. Here parameter 1, also constants x2, is at 9/5: the same parameter
+  index at another place.
+- `998da1b037223822` [table, table]: 8, 9; 4, 5.
+- `63133649e5c76a9b` [table, table, SRV, constants x1]: 8, 9, 10, 12; 4, 5, 6, 8.
+- `6b67283e315b9f99` [table, table, table, SRV, constants x3]: 8, 9, 10, 11, 13; 4, 5, 6, 7, 9.
+
+Across gate6w2's signatures, one parameter index lands at different places (compute: parameter 1 at 5 or 6, parameter 3
+at 7 or 8), and different kinds share a place (compute place 5 holds parameter 1, a table in one shape and constants in
+another). So the console really does read one argument through another parameter's place: the table bound at parameter 1
+of [table, table] is what parameter 1 of [table, constants x2] reads as its first constant. [verified: the rule over the tsv]
+
+## 3. ListState follows the console's storage rule [verified: code and tests]
+
+It follows the rule as read, with two points inferred, not read (the graphics spill kept like registers; binds before a list's first signature): see "Not done" below.
+
+
+- `crates\gfx\src\places.rs` (new): the rule (`of`). `roots::serialize` makes the places of each title description from
+  the game's own parameters and flags, before ours are added. They are kept by the serialized blob's hash and handed to
+  the root-signature object at `dev_create_root_signature` (`Pre::places`). A blob gfx did not serialize has none: that is
+  counted, and its arguments are kept by parameter as before. In gate6w2 every signature went through `serialize`: all
+  87 rows of its tsv show our space 900.
+- `ListState` (engine.rs) keeps the user data by place for each side: 320 dwords, each with its value, the kind that wrote
+  it, and a table handle's high half. The store is allocated at the first bind and kept across resets.
+  - A bind writes its dwords at its parameter's place under the signature set then.
+  - `signature(s, places)` reads every parameter of the new signature out of the places. A table read from dwords another
+    kind wrote takes the heap's high half for its handle.
+  - The same signature set again changes nothing.
+  - Binds made before the list's first signature with places are placed by that signature (counted).
+  - A signature with no place map keeps the arguments by parameter.
+- Counters:
+  - `gfx: engine draws reading a root argument through a place written under an earlier root signature (right by the
+    console's place map)`: no fault, so not a verdict row.
+  - `gfx: engine draws reading a root argument at a place another kind of argument wrote (the console reads those dwords
+    as it)`: a verdict row. The matching contract kind `a root argument the program reads at a place another kind of
+    argument wrote` also writes a trace dump.
+  - A place nothing on the list wrote: the unbound and unset contract kinds and draw counters now say exactly that (their
+    texts are changed).
+  - `title root signatures with no place map`, and `title root arguments bound at a parameter the root signature set
+    does not have`.
+- Removed: the three "carried" contract kinds and the per-draw carried counter. A carried value is now judged by place.
+- **The heap bases** (`5f163c5`): with flags 0x400 and 0x800 (the heaps indexed directly) the compiler gives the view and
+  sampler heap bases one place each after the parameters (`SC_Convert...`, after its parameter loop), and the driver writes
+  them there at every signature set (`SetDynamicResourcesToShaderInputs`, Task B 2). The game's descriptions carry these
+  flags: ledger X-327 (verified) finds 0x400 in 22,520 of the 26,503 root signatures in the game's containers. So
+  `places::of` takes the flags and places the heap bases after the parameters, and every signature set marks those places
+  as written by a heap base: a later signature's parameter there is counted as "a place another kind wrote", as the
+  console would read a heap base. Test: `a_heap_base_the_signature_set_wrote_is_another_kind_to_a_later_parameter`. The
+  heap places themselves are read from the decompile, not checked by the oracle (the compiler's output array holds
+  parameters only). [verified: decompile, X-327; their values: not modelled, only that they are written]
+- Tests:
+  - `places::places_as_the_console_compiler_gives_them` (the compiler's outputs above).
+  - `places::the_title_description_serialized_gives_its_creation_the_places`.
+  - Four `engine::list_state_tests`:
+    - the same places are read across a change;
+    - with other places each parameter is read at its own place, another kind's dwords are named, and going back to the
+      first signature restores its values;
+    - compute places past the registers;
+    - binds before a signature are placed by it, a signature with no map keeps them by parameter, and a reset clears them.
+  - The WARP test: with the same places nothing is named. With a shifted layout, table 13 and the constants are named at
+    places nothing wrote, and the root view at a place two other arguments wrote.
+
+`lib.rs` changes: `mod places`; `Pre::places`; `dev_create_root_signature` (recall); `places_of` (new);
+`list_compute_root_signature` and `list_graphics_root_signature` (they hand the side's places to `ListState::signature`).
+Elsewhere: `roots.rs` `serialize` (remember), `engine.rs`, `engine\contract.rs`, `tests.rs`, host `verdict.rs` (rows).
+
+## Not done, not proven, and a question
+
+- [inferred] The graphics spill: the compute list keeps its spill in the list object until it is written again
+  (`WriteComputeDataToRootSignatureVirtualizedSpace`, Task B 2). For the graphics list I read only the place headers, not
+  where its spill dwords are kept between draws. gfx models them as kept, like registers.
+- [inferred] Binds before any signature: the console writes them at whatever map the list held, which I did not read
+  after a reset. gfx places them by the first signature and counts it.
+- **The list-side wiring is exercised by no test**: `places_of` → `ListState::signature` runs only in engine runs, which
+  the suite never turns on (the tests call `ListState::signature` directly, and the serialize → create hand-over is
+  tested alone). A run must show `gfx: title root signatures with no place map` at 0 (or absent) and `gfx: engine title
+  root signatures changed on a list` above 0.
+- Nothing was tried in the game. The run that would show it: any engine run of the door with this diag build. Read the
+  new counters and the contract kinds' trace dumps (pipelines 147 and 165), and check whether ENTRY_UNWRITTEN and the
+  other ENTRY_* kinds go down now that tables come from the right place.
+- **For the orchestrator:** the rule is written out in `places.rs` (its header comment, and the numbers 8/32, 4/16,
+  0x1000000 in its code). It is the console's interface behaviour as read from the kit's compiler, and AGENTS.md says
+  nothing from the console kit enters the repository. It is your call whether that comment stays as it is or points to a
+  ledger id only; the facts want a lane X id either way.

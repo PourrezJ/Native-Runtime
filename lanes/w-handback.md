@@ -1,20 +1,34 @@
 # Lane W hand-back: the console's waits and end-of-pipe writes as PC fences (2026-11-28)
 
-Branch `lane2/w-waits` in `native-lanes\e-stream`, based on `orch` 708f2c7 (`git merge orch`: already up to date).
+Branch `lane2/w-waits` in `native-lanes\e-stream`. It started at `orch` 708f2c7 and has `orch` 447fbe9 (lanes I1 and S
+applied) merged in. The merge conflicts:
+- `engine.rs` (I1): both sides added a `ListState` method; both are kept.
+- `lib.rs` `list_reset` (S): S's `states::reset` is kept, followed by `sched::reset`. The old stand-in and wait block
+  that S's side still carried is gone.
 
 | Commit | What |
 |---|---|
 | 72e6c1e | gfx: the console's waits on memory and bottom-of-pipe values as PC fences, no time limits (sched.rs) |
+| 90578d7 | gfx: sched review fixes. Bytes that already pass let a wait through; cell waits are pruned at each wait; the same root signature set again keeps its place; root arguments are not kept in engine runs |
+| 50183e8 | Merge orch (lane I1 applied) into lane2/w-waits |
+| 6064451 | Merge orch (lane S applied). Also, a cut returns the list's buffers to COMMON as a close does (`states::close` in `sched::cut`) |
 
-## Test result lines (gfx suite, `cargo test --profile diag -p gfx --offline -j 6`, judged by the result line only)
+## Test result lines (judged by the result line only), at 6064451 (after the merge of orch 447fbe9)
+gfx (`cargo test --profile diag -p gfx --offline -j 6`), three runs:
 ```
-test result: ok. 37 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 1.00s
-test result: ok. 37 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.99s
-test result: ok. 37 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.97s
+test result: ok. 41 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.98s
+test result: ok. 41 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 1.00s
+test result: ok. 41 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.99s
 ```
-36 passed before this work; the new one is `tests::waits_and_writes_keep_the_consoles_order_on_warp`.
-`cargo build --profile diag -p app --offline` finished with no errors (verified). Only gfx was tested. stream and host
-were not run: this change touches only gfx's own files.
+stream (`cargo test --profile diag -p stream --offline -j 6`), once:
+```
+test result: ok. 68 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 7.53s
+```
+After the I1 merge alone, gfx read `ok. 41 passed` three times and stream `ok. 68 passed` once.
+- Before the merge, gfx read `ok. 37 passed` three times on both of my commits; 36 passed before my work.
+- The new test is `tests::waits_and_writes_keep_the_consoles_order_on_warp`.
+- `cargo build --profile diag -p app --offline` finished with no errors after the merge (verified).
+- The host suite was not run: this change does not touch host.
 
 ## What it does (verified by the tests, on WARP with the debug layer and no debug errors)
 - **One PC fence per cell.** A cell is an address that a slot 74 waits on or a slot 72 flags-0 call writes. Each
@@ -117,6 +131,22 @@ Addresses are va (image base 0x140000000).
 4. **Tests:** (a), (c), (e) and (f). On the PC the flush is the queue Signal (a fence makes the work before it visible
    to the queue that waits); inferred from Direct3D's fence rules.
 
+### The cells behind the pass objects (obj+0x50): who makes and writes them (verified, decompiled on 8089)
+- Pass sync objects are made by `FUN_1415ddf70` → `FUN_1415ddfa0`. That allocates 0x58 bytes with
+  `FUN_144f97130`, sets +0x48/+0x49, and calls `FUN_1415de070`.
+- `FUN_1415de070` takes a slot from a free list (head `[0x1475e7290]`, next links `[0x1475e7090]`; int3 past 0x7f, so
+  at most 128 slots). It writes **0** into `[0x1475e6ef8] + slot × 8` and stores that address at obj+0x50.
+- Example: the object at `[0x148769d30]` is made once at start (`FUN_140cbd110`) and used by `FUN_1406c6580`, which
+  calls both the writer wrapper `FUN_145378ae0` and the waiter wrapper `FUN_145207e20`.
+- So the cells are a fixed table of 128 u64 slots: their addresses are stable, and `CELLS` is bounded by 128 plus the
+  frame gate.
+- The processor's one write is the zero when a slot is taken.
+  - A slot taken again keeps its fence at the last frame number written.
+  - Every wait asks for the current frame number `[0x14a9437ac]`, which is higher, so no wait passes early.
+  - It is inferred that the frame number only rises (X-442's counter is a different word).
+- 15 callers make such objects. I read the one above, not all 15, so it is not proven that every object is made at
+  start rather than each frame. If they are made each frame, slots are reused, but the table stays at 128.
+
 ### List slot 72, flags 1 (timestamps)
 The form is unchanged (X-439). Delivery moved from "the signal held until the card is past" to delivery when the fence
 is observed (slots 8, 9, 12). The only readers of the timestamp are on the processor (X-468, verified static).
@@ -186,6 +216,23 @@ tests do. Queue 16 is never held. Queue 35 is shown above.
 Outside lib.rs: `engine.rs` `ListState::new_pc_list` (3 lines), plus the tests.
 
 ## Not done or not proven
+0. **Ordering and coverage:**
+   - Tests (a)–(c) were written after the stand-ins were replaced, so they never ran against the old code. The brief
+     asked for them first.
+   - The ledger needs two corrections:
+     - X-439 names only the flags-1 site of slot 72; the two flags-0 sites above should be added.
+     - X-440's "no game code waits on either" is wrong for flags 0: the compute and direct slot-74 sites wait on those
+       cells.
+   - Lane S: a game list is now several ExecuteCommandLists, so the debug layer's buffer states also go back to
+     COMMON at every cut.
+     - `sched::cut` therefore calls `states::close(l)` before it closes the PC list, as the game's close does. The next
+       part then starts with an empty state table.
+     - Covered by the suite (lane S's tests and mine pass together). There is no test of a cut in the middle of a
+       buffer's use with S's barriers on both sides.
+   - Non-engine runs: at a root-signature change the kept arguments are dropped, which mirrors the PC list before the
+     cut. I1 has since recorded that the console keeps them; engine runs keep them in `Pre`.
+   - The keep thunks take a mutex and a linear `retain` on every kept state call (20–24, 32, 47, 48, 50, 70, 126,
+     127; 33–46 only outside engine runs), whether or not the list is ever cut. The cost is not measured.
 1. **The frame-gate site is not added** (see above). No run has been made.
 2. **Engine mode is not covered by a test** (tests run without `VICTORY_SHADERS=engine`). A cut's invalidation of the
    engine root signature cache, the fade form and the variant is inferred from reading `engine.rs` `before_draw`
