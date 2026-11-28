@@ -13,9 +13,10 @@ Start with `PLAN-NEXT.md` (the approved plan, with expected outcomes in section 
 | `sites\` | the named patch sites (addresses and hashes, no game bytes) |
 | `*.sh` | the run scripts used on the owner's PC (they need the owner's own dump; nothing here can run the game) |
 
-Held back on purpose (on the owner's PC only): the game's files and shaders, decompiler output, everything from
-the console kit (40 ledger rows are marked so, and the lanes' hand-back notes that cite it), logs, caches and
-the large generated tables. Ask the owner if you need one of them.
+Held back on purpose (on the owner's PC only): the game's files and shaders, decompiler output, the console
+kit's own files (headers, libraries), logs, caches and the large generated tables. Notes that rest on the kit
+(ledger rows, `GDK-KIT.md`, `exe\kit\kit-slots.tsv`, `exenswers\`, the lanes' hand-backs) are included by the
+owner's decision of 2026-11-28: keep this repository private.
 
 This branch is refreshed by the orchestrator from the owner's PC; do not push to it. Proposals go as pull
 requests against `orch`, or as an issue.
