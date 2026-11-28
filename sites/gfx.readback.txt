@@ -1,0 +1,35 @@
+# The game's texture/buffer lock (lane X, X-704, 2026-11-28). Hex exe offsets (rva) and byte offsets.
+# Every processor map of a game texture or buffer goes through one function (FUN_145121690, rva below):
+# it gets the subresource's layout from XG (FUN_145121980) and calls resource slot 8 Map with the range
+# [subresource offset, offset + subresource size]. It does not wait on any fence itself.
+lock_fn 0x5121690
+# resource Map return addresses inside it: the texture path (resource +0x10 & 0x1f80 == 0x980) and the
+# buffer path
+map_ret_texture 0x5121894
+map_ret_buffer 0x512176e
+# its frame: 8 pushes + sub rsp,0x6f8. At entry to our Map (the game's `call [rax+0x40]`), the return
+# address into the lock's own caller (the reader) is u64 [entry rsp + caller_ret]
+caller_ret 0x740
+# Map's 4th argument (r9, the out pointer) is the lock record itself; its fields:
+#   +0x00 u64 data pointer (written by Map), +0x30 u64 the engine texture/buffer object,
+#   +0x38 u32 subresource, +0x3c u8 lock mode (1 = read; callers set 2, 3 = 2|1, 4, 5 from their
+#   flags 2/1/8/0x10: FUN_1443a4ba0)
+lock_object 0x30
+lock_subresource 0x38
+lock_mode 0x3c
+# the engine object: +0x20 the D3D resource, +0x38 the layout desc XG reads, +0x3f format, +0x42 levels
+object_resource 0x20
+object_desc 0x38
+# Read-mode (mode 1) lock callers and the return address of their lock call (the value u64 [entry rsp +
+# caller_ret] takes for each), to tell the reader at a STOP:
+#   0x13a0dc2  FUN_1413a0840: draws a pass, copies it (FUN_1452dd400) into a two-slot ring and locks the
+#              other slot (index flips each call: one frame late by design), result kept per frame
+#   0x3a0871e  FUN_143a07f30: copies (FUN_1452dd400) then locks and reads 32-byte rows (a small block)
+#   0x051aae3  FUN_14051aab0: locks and returns the first u64 (a single value)
+#   0x1336551  FUN_1413363b0
+# Write-mode (2) callers: the Bink frame buffers (FUN_14442f760, returns 0x442f7e3/844/8ab/912/979,
+# pointer kept after the unlock), the upload copy (FUN_1404f4210), and others.
+reader_ring 0x13a0dc2
+reader_block 0x3a0871e
+reader_value 0x051aae3
+reader_other 0x1336551

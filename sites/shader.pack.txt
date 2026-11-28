@@ -1,0 +1,28 @@
+# shader.pack.txt: what lane D's extractor (shader-tool extract) reads from the exe and the packs.
+# Every entry: exe: X-50..X-61 (verified by lane X; request D-01).
+pack_magic              0x52504639   # exe: X-50..X-61  RPF9, checked in FUN_141fb2600
+header_context_select   4            # exe: X-50..X-61  byte +0x2e >> 1 selects the header context (FUN_140a349a0)
+header_key_id           0x10000001   # exe: X-50..X-61  that context's key id
+header_iv               0x1462fd470  # exe: X-50..X-61  that context's 16-byte IV
+cipher_kind             0x10         # exe: X-50..X-61  the table cipher (FUN_1419056f0); other kinds are refused
+key_table               0x1466e5900  # exe: X-50..X-61  {u64 map key, u64 blob, u64 length} x entries (FUN_1456c9600)
+key_table_entries       24           # exe: X-50..X-61
+key_map_decrypt         0x02000000   # exe: X-50..X-61  low half of the map key for decryption (FUN_140575a70, flags 2)
+key_blob_magic          0x4e3b9b8e   # exe: X-50..X-61  checked in FUN_1455dc660
+cipher_in_tables        0x146036f30  # exe: X-50..X-61  16 x 256 bytes (FUN_145642c50)
+cipher_round_tables     0x146037f30  # exe: X-50..X-61  16 x 256 u32 (FUN_145642c50)
+column_entry            0x33f70dfaf2c50989  # exe: X-50..X-61  offset / stored size / size (FUN_1400c6950, FUN_141330ad0, FUN_141331670)
+column_name             0x73bcb72dce74f11f  # exe: X-50..X-61  64-bit name hash (FUN_145520ac0)
+column_chunked          0xe0c12d7a5d4884c5  # exe: X-50..X-61  present = chunked zlib (FUN_1428cd3b0)
+store_magic             0x09005350   # from the data: "PS\0\t" at the start of the program store entry
+# Program containers (request D-03; verified by lane X).
+sgd_magic               0x35444753   # exe: X-280  entries 1 and 2 of shaders.rpf start with this
+wrap_magic              0xdce7       # exe: X-162, X-280  u16 that starts each wrapped container
+wrap_codec_deflate      13           # exe: X-281  codec byte for raw DEFLATE
+priv_tag                0xe2dc       # exe: X-163, X-284  u16 at the start of the PRIV chunk's data
+# Cipher kind 0x11, the per-entry cipher of encrypted pack entries (request D/X-667; verified by lane X on 149/149 entries of common.rpf).
+cipher11_kind           0x11         # exe: X-706  FUN_144c11250 case 0x11 -> FUN_14171fd00; CTR (FUN_1455dc010), block FUN_1456437c0
+cipher11_in_tables      0x146040f30  # exe: X-706  16 x 256 bytes
+cipher11_round_tables   0x146041f30  # exe: X-706  16 x 256 u32; forward rounds (see X-706)
+key11_blob_magic        0x2718ce5d   # exe: X-706  checked in FUN_1455dc890; key ids 0x10000029..0x10000030, same key table and map-key low half
+column_crypt            0x286030a358a789fb  # exe: X-706  entry encryption column: u32 id, u16 kind, 16-byte IV, u16 pad, u64 head, u64 unit, u64 gap

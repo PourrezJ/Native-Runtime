@@ -1,0 +1,12 @@
+# Lane F walk queries (game facts), derived by plan_fixed_rule_sites
+83d624e6d85999be 3d38-4908 va=s20 origin=v10,v12,v13 dir=v7,v8,v9 extent=v16 mask=ff closest hit=v35 far=v28 vzero=v34  # 10eff0c331f4510154ed5d7bad935e30
+9771ab4915fdd5e3 57a0-6370 va=s12 origin=v11,v8,v10 dir=v9,v6,v7 extent=v12 mask=ff closest hit=v33 far=v13 vzero=v32  # 14ac2e00b996ed96f618b46912c32513
+7118f495493c73af 170-cc8 va=s12 origin=v1,v2,v3 dir=v6,v9,v11 extent=v4 mask=d5 closest hit=v7 vzero=v14  # 1b162bb6595195ba8df42cf48ff8289a
+ff5720cadef5461a 14a8-20ac va=s4 origin=v11,v14,v13 dir=v28,v20,v59 extent=v15 mask=c0 closest hit=v17 vzero=v24  # 2de7e73ada987e417f2c07f7ca6419d7
+4c7ff153361024c7 1810-2030 va=s20 origin=v33,v35,v42 dir=v32,v34,v37 extent=v26 mask=ff closest hit=v30 far=v27 vzero=v48  # 4bd75c0f14c9088ffd183d15d10df788
+027b5c340a1d62d5 3c0-ad0 va=s16 origin=v16,v41,v46 dir=v24,v40,v23 extent=v12 mask=c0 closest hit=v10  # 5ff0756d9a070e17cabf849a1d4c93ad
+742e86c88fc4e186 bf60-cb28 va=s12 origin=v11,v9,v10 dir=v8,v6,v7 extent=v12 mask=ff closest hit=v16 far=v13 vzero=v26  # 9201635f1dc69e6822dab56cbc1e9d3e
+8cfa1517f0f10047 2fe8-3818 va=s20 origin=v34,v36,v43 dir=v33,v35,v38 extent=v16 mask=ff closest hit=v31 far=v28 vzero=v49  # bef8fca6d8285cf87ee304bfdbe78210
+8cfa1517f0f10047 39f0-4220 va=s20 origin=v36,v38,v45 dir=v35,v37,v40 extent=v28 mask=ff closest hit=v33 far=v30 vzero=v51  # bef8fca6d8285cf87ee304bfdbe78210
+89fed0de157642e7 1b50-2720 va=s20 origin=v10,v12,v13 dir=v7,v8,v9 extent=v26 mask=ff closest hit=v32 far=v27 vzero=v34  # ed5e35f28ee985eea5fab82f9aa90164
+a750838d37b454ba 3f8-fc0 va=s16 origin=v24,v23,v22 dir=v37,v36,v35 extent=v25 mask=d5 closest tmin=v26 hit=v28 kind=v18 vzero=v33  # ff111c5d26a88ffc3b2d5e5562c91a14

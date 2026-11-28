@@ -1,0 +1,5 @@
+# mem.patches.txt: hash-checked patch sites of lane B (read by host; game-derived, outside the tree).
+# name rva length fnv1a64 [replacement]  # X-id
+# The two calls of the graphics heap's chunk pool pop: after each, mem places the chunk in the card ring.
+mem_chunk_pop_a 0x4e9b49c 5 bc8e2153d2e781d6 call-hook  # X-248, X-249: call of the pool pop (in the refill)
+mem_chunk_pop_b 0x50b898c 5 043dece394befb8c call-hook  # X-248, X-249: call of the pool pop (the second taker)

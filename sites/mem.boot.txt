@@ -1,0 +1,76 @@
+# mem.boot.txt: the boot sequence of memory calls the exe makes, replayed by crates\mem\tests\boot.rs.
+# Read from the exe by lane B (request scratch\port\exe\requests\B-01.md; the item behind each block is named).
+# Sizes the exe computes at run time (the boot size table, the heap parts, the placeholder count) are the
+# figures in PLAN section 3 and native-memory.md, split where the split is not known; a run's log replaces them.
+#
+# Lines:  name = va <addr> <size> <type> <flags> <protect>    XMemVirtualAlloc
+#         free <addr> <size> <freetype>                       the game's own VirtualFree (straight to Windows)
+#         name = pages <flags> <size>                         XMemAllocatePhysicalPages (size / 64 KiB pages)
+#         map <addr> <size> <pages>[+<size>] | 0              XMemMapPhysicalPages (0 = unmap)
+#         mapeach <addr> <size> <pages>[+<size>]              one XMemMapPhysicalPages of 1 page per 64 KiB
+#         scatter <addr> <size> <pages>[+<size>] | 0          XMemMapPhysicalPagesScatter, one entry per 64 KiB
+#         stats <selector> | tools | transfer <dir> <bytes> | alloc <size> <attrs>
+# <addr> is 0, a name, or name+size. Sizes take K, M, G (binary).
+
+# X-74 (B-01.10): boot. The pair (Series X: 24 GiB), then the size table's pools (X-170: the Series X row).
+cpu = va 0 24G 0x20402000 0x21 0x4
+gpu = va 0 24G 0x20402000 0x3 0x801
+coh0 = va 0 1172M 0x20003000 0x183 0x22004
+wo = va 0 2199M 0x20003000 0x283 0x2404
+coh4 = va 0 563M 0x20003000 0x183 0x22004
+coh5 = va 0 596M 0x20003000 0x183 0x22004
+
+# X-75 (B-01.11): the graphics heap, 185 MiB in five parts, sizes as the card run gate1f made them
+# (10, 1, 27, 47, 100 MiB; lane X: p0..p2 = 38 MiB from the view heap's 1,245,184 slots of 32 bytes).
+gh = va 0 185M 0x42000 0x7 0x1
+free gh 10M 0x8002
+free gh+10M 1M 0x8002
+free gh+11M 27M 0x8002
+free gh+38M 47M 0x8002
+p0 = va gh 10M 0x20406000 0x27 0x1004
+p1 = va gh+10M 1M 0x20406000 0x27 0x1404
+p2 = va gh+11M 27M 0x20406000 0x27 0x8404
+p3 = va gh+38M 47M 0x20406000 0x27 0x2404
+p4 = va gh+85M 100M 0x20406000 0x27 0x2004
+ghp = pages 0x280 185M
+map p3 47M ghp
+map p4 100M ghp+47M
+map p0 10M ghp+147M
+map p1 1M ghp+157M
+map p2 27M ghp+158M
+
+# X-76 (B-01.12): the streaming pool (the device exists by then: linear view form), 6,236 MiB, its linear view mapped once, then a few tiles in the CPU half.
+sp = pages 0x380 6236M
+lin = va 0 6236M 0x20402000 0x23 0x2004
+map lin 6236M sp
+scatter cpu 1M sp+64K
+scatter cpu+512K 512K 0
+
+# B-01.13: an object-pool window and its on-demand pages, one page per map.
+opw = va 0 256M 0x20402000 0x21 0x4
+odp = pages 0x180 64M
+mapeach opw 4M odp
+
+# B-01.14: the placeholder area (3,378 MiB in several indices; four here), its pages aliased one page per map.
+php = pages 0x280 512M
+ph0 = va 0 1024M 0x20402000 0x23 0x2404
+ph1 = va 0 1024M 0x20402000 0x23 0x2404
+ph2 = va 0 1024M 0x20402000 0x23 0x2404
+ph3 = va 0 306M 0x20402000 0x23 0x2404
+mapeach ph0 512M php
+mapeach ph1 512M php
+mapeach ph2 64M php+64M
+mapeach ph3 64M php+128M
+
+# B-01.15: the small commits.
+c50 = va 0 50M 0x20003000 0x283 0x2004
+c64 = va 0 64K 0x20401000 0x283 0x42404
+cpa = va 0 20M 0x20403000 0x181 0x4
+cpb = va 0 20M 0x20403000 0x181 0x4
+
+# B-01.6-8: the memory questions and the audio allocation.
+stats 0x2000000a
+stats 0x20000001
+tools
+transfer 1 16M
+alloc 30M 0xf0814000

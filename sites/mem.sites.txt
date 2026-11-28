@@ -1,0 +1,5 @@
+# mem.sites.txt: game addresses mem reads or writes at run time (game-derived; outside the tree).
+# One per line: <name> <address> # <ledger id>: <what>
+loader_budget_word 0x149C3E060 # X-30, X-143 (the loader refuses a load when the word is below its running total plus the load): the streaming pool's size and the loader's byte limit, written once at start
+loader_total_word 0x1498D26D8 # X-245: the loader's running total of bytes held, compared with the word
+chunk_size_word 0x1475df1cc # X-242, X-250: the graphics heap chunk size (a fence trailer of 0x18 sits inside it)

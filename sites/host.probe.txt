@@ -1,0 +1,15 @@
+# Diag probes (VICTORY_PROBE=1, diag build): name rva len fnv1a64 probe max item...
+# gate3a trap (X-660, lane B B-16): the Archive module's place, FUN_1423d8e70.
+# At the open-from-memory call (slot 1 of the RPF9 handle): r9 = VirtualBase (the TOC buffer), r8 = 2 (from memory);
+# rbx = the module's slot table, rdi = slot id * slot stride (the entry is rbx+rdi). Hit n = place calls so far.
+place_open    0x23d8ecc 8 58e3654e98e3a3d0 probe 20000 rcx r8 r9 rbx rdi @r9:0x30 book:r9
+# Just after it: rsi = &out; out null is the trap.
+place_out     0x23d8ecf 8 b386b9247b378f4f probe 20000 [rsi]
+# In FUN_140fc2540: the return of FUN_141fb2600 (mode 2: the 'RPF9' magic test) and of FUN_1408ec200 (the TOC check), al.
+toc_magic     0xfc2642 8 2b3a206486842623 probe 20000 rax
+toc_verify    0xfc2669 8 19473dcb2164d446 probe 20000 rax
+# The load watchdog's trap (X-695, lane X to lane E, 2026-11-28): at the int3 (the game's own; read
+# from the crash context, never armed) Rsp is FUN_142279a30's frame: [rsp+0x2c] entries found,
+# [rsp+0x88] capacity, [rsp+0x8c] ids kept, [rsp+0x90 + 4i] the streaming entry ids (state 5); the
+# two flag bytes 0x147446278 and 0x14ab731e0 (exe-relative).
+load_watchdog 0x2279daa 8 7744bed985be1777 probe 1 rsp @rsp+0x2c:0x4 @rsp+0x88:0x8 @rsp+0x90:0x1000 @exe+0x7446278:0x1 @exe+0xab731e0:0x1

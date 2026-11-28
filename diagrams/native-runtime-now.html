@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Victory native runtime: how it works right now</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#eef2f7;color:#1b2536;font:13px/1.35 "Segoe UI",system-ui,Arial,sans-serif}
+.wrap{width:1320px;max-width:100%;margin:0 auto;padding:18px}
+h1{font-size:27px;margin:0 0 2px}
+.sub{font-size:15px;color:#33415a;margin:0 0 3px}
+.note{font-size:12px;color:#55627a;margin:0 0 12px}
+.strip{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:12px}
+.cell{background:#fff;border:1px solid #cfd8e6;border-radius:9px;padding:8px 11px}
+.cell b{display:block;font-size:12.5px}
+.cell span{font-size:12px;color:#44526b}
+.cols{display:grid;grid-template-columns:2.1fr 1fr;gap:14px;align-items:start}
+.panel{background:#fff;border:1px solid #cfd8e6;border-radius:11px;overflow:hidden;margin-bottom:14px}
+.ph{background:#1f3355;color:#fff;padding:9px 14px}
+.ph b{font-size:16px}.ph div{font-size:12px;opacity:.9}
+.pb{padding:11px 12px}
+.layer{display:grid;grid-template-columns:104px 1fr;gap:10px;align-items:center;background:#f5f7fb;border:1px solid #d9e0ec;border-radius:9px;padding:8px 10px;margin-bottom:8px}
+.layer>b{font-size:13px}
+.chips{display:grid;gap:7px}
+.c4{grid-template-columns:repeat(4,1fr)}.c5{grid-template-columns:repeat(5,1fr)}
+.chip{background:#fff;border:1px solid #cfd8e6;border-radius:7px;padding:6px 8px;font-size:11.6px;color:#3a4860}
+.chip b{display:block;font-size:12.2px;color:#1b2536}
+.box{border-radius:9px;padding:9px 12px;border:1px solid}
+.box h3{margin:0 0 3px;font-size:14.5px}
+.box p{margin:0;font-size:12px}
+.game{background:#fde4e9;border-color:#e59aaa;text-align:center}
+.host{background:#dce9fc;border-color:#8eb2e8;text-align:center}
+.cpu{background:#e4effd;border-color:#9dbfee}
+.gfx{background:#e3f5e4;border-color:#8ecb92}
+.sys{background:#efe7fb;border-color:#b9a0e6}
+.rt{background:#f1f2f5;border-color:#aab3c2}
+.mem{background:#fdecd1;border-color:#e6b060;text-align:center}
+.arrow{text-align:center;color:#44536b;font-size:12px;line-height:1;margin:5px 0}
+.three{display:grid;grid-template-columns:repeat(3,1fr);gap:9px}
+.box ul{margin:4px 0 0;padding:0;list-style:none}
+.box li{background:#fff;border:1px solid rgba(0,0,0,.12);border-radius:6px;padding:4px 7px;margin-top:4px;font-size:11.6px;text-align:left}
+.tag{display:inline-block;font-size:10.5px;font-weight:600;border-radius:9px;padding:1px 7px;margin-left:4px;vertical-align:1px;color:#fff}
+.ok{background:#1f8a3b}.warn{background:#c77700}.bad{background:#c62828}.off{background:#6f7b8e}
+.flow{display:grid;grid-template-columns:30px 1fr;gap:8px;align-items:center;border:1px solid #d9e0ec;border-radius:8px;padding:6px 8px;margin-bottom:6px;background:#f8fafd}
+.num{width:26px;height:26px;border-radius:50%;color:#fff;font-weight:700;display:flex;align-items:center;justify-content:center}
+.flow b{display:block;font-size:12.5px}.flow span{font-size:11.6px;color:#44526b}
+.kv{display:grid;grid-template-columns:1fr auto;gap:5px 8px;font-size:12px}
+.kv b{font-weight:700;text-align:right}
+.verdict{margin-top:8px;background:#fff4d6;border:1px solid #e6c15f;border-radius:7px;padding:6px 8px;font-size:12px;font-weight:600}
+.st{display:grid;grid-template-columns:13px 1fr;gap:7px;align-items:start;margin-bottom:7px;font-size:11.9px}
+.dot{width:11px;height:11px;border-radius:50%;margin-top:3px}
+.st b{display:block}
+.st span{color:#44526b}
+ul.f{margin:6px 0 0;padding:0;list-style:none}
+ul.f li{position:relative;padding-left:14px;margin-bottom:4px;font-size:11.8px}
+ul.f li:before{content:"";position:absolute;left:1px;top:5px;width:7px;height:7px;background:#c62828;border-radius:1px}
+h4{margin:10px 0 2px;font-size:12.5px}
+.alt h3{margin:0;font-size:14px}
+.alt .ph div{font-size:11.6px}
+.chain{display:grid;gap:0;align-content:start}
+.chain div{background:#f5f7fb;border:1px solid #b9c4d6;border-radius:6px;padding:5px 7px;text-align:center;font-size:11.6px;font-weight:600}
+.chain i{font-style:normal;text-align:center;color:#44536b;font-size:10px;line-height:1.2}
+.two{display:grid;grid-template-columns:1fr 1.25fr;gap:10px}
+ul.pc{margin:0;padding:0;list-style:none;font-size:11.7px}
+ul.pc li{margin-bottom:5px;padding-left:18px;position:relative}
+ul.pc li:before{position:absolute;left:0;top:-1px;font-weight:700}
+ul.pc li.y:before{content:"\2713";color:#1f8a3b}
+ul.pc li.n:before{content:"\2717";color:#c62828}
+ul.pc li.o:before{content:"\25CB";color:#c77700}
+.foot{font-size:11.3px;color:#55627a;margin-top:2px}
+@media(max-width:900px){.cols,.three,.strip,.two{grid-template-columns:1fr}.c4,.c5{grid-template-columns:1fr 1fr}}
+</style></head><body><div class="wrap">
+
+<h1>Victory native runtime: how it works right now</h1>
+<p class="sub">The owner's Series X build of the game, run as a Windows program on this PC</p>
+<p class="note">State of branch <b>orch 708f2c7</b>, last run <b>gate6w2</b>, 2026-11-28. Every figure is from the code or a run log. Green = seen working in a run, amber = built but partial or unproven, red = broken or open, grey = switched off.</p>
+
+<div class="strip">
+  <div class="cell"><b>Target platform</b><span>Windows 11 · RTX 3080 10 GB · Ryzen 9 5950X · 64 GB</span></div>
+  <div class="cell"><b>Game build</b><span>Series X dump: game_scarlett_master.exe + 16 DLLs, x86-64</span></div>
+  <div class="cell"><b>Goal</b><span>The Series X picture at 30 fps, then ultrawide and 4K</span></div>
+  <div class="cell"><b>Approach as built</b><span>Our own platform layer under the game's console API calls, plus 8 patches in its code</span></div>
+</div>
+
+<div class="cols">
+<div>
+<div class="panel">
+  <div class="ph"><b>Architecture as built: the native runtime</b><div>New Rust workspace <b>native\</b>: 9 crates, about 154,000 lines, 1,559 commits since 2026-11-27</div></div>
+  <div class="pb">
+
+    <div class="layer"><b>Application layer</b>
+      <div class="chips c4">
+        <div class="chip"><b>victory-native.exe</b>the program (crate app)</div>
+        <div class="chip"><b>Launch and switches</b>cardrun.sh, follow.sh, VICTORY_* switches</div>
+        <div class="chip"><b>Logs and measures</b>a line a second, scorecard, stall reports, stills, PresentMon</div>
+        <div class="chip"><b>Exe research</b>xscan, Ghidra, the console kit's headers</div>
+      </div>
+    </div>
+
+    <div class="box game"><h3>The game: Series X build</h3>
+      <p>x86-64 code · console system APIs · console Direct3D 12 (d3d12_xs.dll) · DirectStorage · ray-tracing builder DLL<br>Runs unmodified at its own address; its logic is not touched. 587 imports.</p></div>
+    <div class="arrow">&#9660; imports and interface calls</div>
+
+    <div class="box host"><h3>host: loader and binder <span class="tag ok">works</span></h3>
+      <p>Maps the exe and its DLLs, relocations, exception tables, thread-local storage · binds the exe's 587 imports: <b>427 straight to real Windows</b>, 62 to the game's own DLLs, <b>98 answered by us</b> (65 console-only functions in all) · <b>8 hash-checked patch sites</b> in the game's code · call listener, meter, crash and stall reports · 7,200 lines</p></div>
+    <div class="arrow">&#9660;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&#9660;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&#9660;</div>
+
+    <div class="three">
+      <div class="box cpu"><h3>CPU execution <span class="tag ok">works</span></h3>
+        <ul><li><b>Native x86-64</b>: no translation, no recompiler</li>
+        <li>The game's own threads, made by real Windows calls</li>
+        <li>Game core numbers mapped to physical cores; 1 ms timer</li>
+        <li>One registry read answered "Series X"</li></ul></div>
+      <div class="box gfx"><h3>Graphics: gfx <span class="tag bad">wrong answers</span></h3>
+        <ul><li><b>Console D3D12 objects</b> (device, lists, queues) as tables in the console's slot order: 227 methods called, 0 unwritten</li>
+        <li>Each call becomes <b>the same Direct3D 12 call at once</b>, on the game's thread</li>
+        <li>Console-only behaviour rebuilt by us: views at GPU addresses, the view ring, end-of-pipe writes, GPU waits, list re-runs, depth twins</li>
+        <li>Pipeline library, 16 workers · flip swap chain 3840x2160, paced at 33.3 ms · 18,700 lines</li></ul></div>
+      <div class="box sys"><h3>System services: sys <span class="tag warn">partial</span></h3>
+        <ul><li>Runtime services, task queues, async blocks</li>
+        <li>Saves, user, store, package: fixed offline answers</li>
+        <li>Keyboard, mouse, controller</li>
+        <li>Audio: the game's own mixer to Windows; decode commands partly silent</li>
+        <li>Network answered "no connectivity" · 7,100 lines</li></ul></div>
+    </div>
+    <div style="height:9px"></div>
+    <div class="three">
+      <div class="box gfx"><h3>Shaders: xlate <span class="tag warn">bindings open</span></h3>
+        <ul><li><b>xlate</b> (69,000 lines) is the old fork's translator: console GPU code to DXIL</li>
+        <li>All done ahead of time: cache x20 holds 25,985 programs and their bind files</li>
+        <li>gfx binds what each program expects; a contract check counts the mismatches</li>
+        <li>shader (30,500 lines, new lifter to HLSL): off the critical path</li></ul></div>
+      <div class="box rt"><h3>Ray tracing: rt <span class="tag off">off in runs</span></h3>
+        <ul><li>Answers the builder DLL's 7 names with <b>hardware</b> structure builds</li>
+        <li>The game's ray walks become inline hardware ray queries</li>
+        <li>Proven only on the software renderer and card probes</li>
+        <li>Every world run so far: VICTORY_RT_OFF=1 · 3,200 lines</li></ul></div>
+      <div class="box sys"><h3>Streaming: stream <span class="tag ok">loads complete</span></h3>
+        <ul><li>DirectStorage objects answered by our own reads on workers</li>
+        <li>zlib inflate and a new texture-codec (BCPack) decoder</li>
+        <li>Console texture layout to PC layout; textures go to the card as tiles</li>
+        <li>96,769 requests in a load, all finished · 11,500 lines</li></ul></div>
+    </div>
+    <div class="arrow">&#9660;</div>
+
+    <div class="box mem"><h3>Memory and resources: mem <span class="tag warn">slow form in use</span></h3>
+      <p><b>No second copy of game memory</b>, no write watching, no copy-back. Every game GPU address has a "home": a Direct3D 12 resource and an offset.<br>
+      Write-only pool 2.2 GB: card memory by design, <b>PC memory opened for the card in today's runs</b> (VICTORY_MEM_POOL_IN_PC=1) · Read-back pools 2.3 GB · Graphics heap 185 MB as one resource · Streaming pool 6,236 MB in PC memory, two windows · Budget follows Windows' figure for the card (about 9.2 GB) · 6,700 lines</p></div>
+    <div class="arrow">&#9660;</div>
+
+    <div class="layer"><b>Windows frameworks</b>
+      <div class="chips c5">
+        <div class="chip"><b>Direct3D 12</b>shader model 6.8, mesh shaders, enhanced barriers, ray queries</div>
+        <div class="chip"><b>DXGI</b>flip-model present</div>
+        <div class="chip"><b>Win32</b>threads, files, timers: the real calls</div>
+        <div class="chip"><b>Windows audio</b>spatial audio output</div>
+        <div class="chip"><b>Input</b>keyboard, mouse, pad</div>
+      </div>
+    </div>
+    <div class="layer" style="margin-bottom:0"><b>Hardware</b>
+      <div class="chips c4">
+        <div class="chip"><b>RTX 3080 10 GB</b>32-lane waves, 1,000,000-view heap limit</div>
+        <div class="chip"><b>Ryzen 9 5950X</b>16 cores, the game's code runs on them directly</div>
+        <div class="chip"><b>64 GB RAM</b>holds the streaming pool and read-back pools</div>
+        <div class="chip"><b>SSD</b>the game's packs, read as they are</div>
+      </div>
+    </div>
+  </div>
+</div>
+</div>
+
+<div>
+<div class="panel">
+  <div class="ph"><b>Data flow today</b></div>
+  <div class="pb">
+    <div class="flow"><div class="num" style="background:#6f7fd8">1</div><div><b>Load</b><span>host maps the exe, binds its imports, applies 8 patches</span></div></div>
+    <div class="flow"><div class="num" style="background:#3b8ee6">2</div><div><b>Run the game's own code</b><span>natively, on its own threads</span></div></div>
+    <div class="flow"><div class="num" style="background:#e3a21a">3</div><div><b>Answer the console platform</b><span>system, memory and streaming calls go to sys, mem, stream</span></div></div>
+    <div class="flow"><div class="num" style="background:#3aa657">4</div><div><b>Answer the console graphics API</b><span>each call becomes the PC call at once; shaders come from the cache made ahead</span></div></div>
+    <div class="flow" style="margin-bottom:0"><div class="num" style="background:#8a5fd0">5</div><div><b>Present</b><span>the game's 3840x2160 surface is copied to the swap chain and flipped</span></div></div>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="ph"><b>Where we meet the game</b><div>checked in the code and the last run's log</div></div>
+  <div class="pb">
+    <div class="kv">
+      <span>Console-only functions answered</span><b>65</b>
+      <span>Console D3D12 object methods called</span><b>227</b>
+      <span>Patches in the game's own code</span><b>8</b>
+      <span style="color:#55627a">6 inlined descriptor copies, 2 chunk-pool calls</span><b></b>
+      <span>Engine's own graphics back end (138 functions)</span><b>mapped, not replaced</b>
+    </div>
+    <div class="verdict">This is the console API layer, the same layer ALFRED answers. It is not a hook inside the engine.</div>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="ph"><b>Current status and faults</b></div>
+  <div class="pb">
+    <div class="st"><div class="dot" style="background:#1f8a3b"></div><div><b>Boot to first picture: 4.9 s</b></div></div>
+    <div class="st"><div class="dot" style="background:#1f8a3b"></div><div><b>Start screen: 30 fps</b><span>33.3 ms a frame, our layer about 1 ms of it</span></div></div>
+    <div class="st"><div class="dot" style="background:#c77700"></div><div><b>Loading: 185 to 265 s to the world</b><span>the reference build needs 62 s on this PC</span></div></div>
+    <div class="st"><div class="dot" style="background:#c62828"></div><div><b>First world frames: 2.6 s to 44 s each, then a stall</b><span>the card stays 100 % busy; cause not proven</span></div></div>
+    <div class="st"><div class="dot" style="background:#c62828"></div><div><b>Steady frame rate in the world: none yet</b><span>no still of a world frame found in five door runs</span></div></div>
+    <div class="st"><div class="dot" style="background:#6f7b8e"></div><div><b>Ray tracing: off</b></div></div>
+    <h4>Wrong answers counted in the last run</h4>
+    <ul class="f">
+      <li><b>65,357</b> table entries a program reads were given an empty view</li>
+      <li><b>38,415</b> texture views at an address with no texture there</li>
+      <li><b>24,316</b> buffers bound in another form than the program reads</li>
+      <li><b>25</b> Direct3D errors: buffer states, texture layouts across queues</li>
+      <li><b>10</b> GPU waits not opened in 10 s, sent on without them</li>
+      <li>50 million answers nobody checked against what the game expects; 47 checked</li>
+      <li>Contract tables say MATCH where only a unit test exists</li>
+    </ul>
+  </div>
+</div>
+</div>
+</div>
+
+<div class="panel" style="margin-bottom:6px">
+  <div class="ph"><b>Three ways to put a PC under this game</b><div>Only the first two exist. Both sit at the same layer.</div></div>
+  <div class="pb">
+    <div class="three">
+      <div class="box" style="border-color:#cfd8e6;background:#fbfcfe"><h3>ALFRED / VIctory line <span class="tag ok">runs</span></h3>
+        <div class="two" style="margin-top:6px">
+          <div class="chain"><div>The game</div><i>&#9660;</i><div>Console API answered</div><i>&#9660;</i><div>Calls written down, translated on its threads</div><i>&#9660;</i><div>Copies of game memory kept in step</div><i>&#9660;</i><div>Direct3D 12</div></div>
+          <ul class="pc"><li class="y">Reaches the world in 62 s and stays there</li><li class="y">DLSS, frame generation, 1440p, settings menu</li><li class="y">22 to 25 fps on its RTX 5090 (their figure)</li><li class="n">On this PC: 149 ms median in the world (its base, one run, 4K output)</li><li class="n">Ray-traced light replaced by a stand-in; 330 to 350 draws dropped a frame</li></ul>
+        </div></div>
+      <div class="box" style="border-color:#8ecb92;background:#f4fbf4"><h3>Our native runtime <span class="tag bad">not in the world yet</span></h3>
+        <div class="two" style="margin-top:6px">
+          <div class="chain"><div>The game</div><i>&#9660;</i><div>Console API answered (same layer)</div><i>&#9660;</i><div>Each call made at once</div><i>&#9660;</i><div>Game memory used in place</div><i>&#9660;</i><div>Direct3D 12</div></div>
+          <ul class="pc"><li class="y">No copies and no preparing thread, by design</li><li class="y">Every shader converted before the game starts</li><li class="o">Hardware ray tracing built, never run in the world</li><li class="n">No steady world frame; tens of thousands of wrong answers a run</li><li class="n">Two days old; no PC features yet</li></ul>
+        </div></div>
+      <div class="box" style="border-color:#aab3c2;background:#f6f7f9"><h3>Engine-level port <span class="tag off">not built</span></h3>
+        <div class="two" style="margin-top:6px">
+          <div class="chain"><div>The game's logic</div><i>&#9660;</i><div>Engine's graphics back end replaced by PC functions</div><i>&#9660;</i><div>Direct3D 12</div></div>
+          <ul class="pc"><li class="o">What "intercepting the engine directly" would mean</li><li class="o">138 back-end functions mapped; 35 to 40 hard spots named</li><li class="o">Today: 8 patch sites only</li><li class="o">A later step, once the API-level answers are right</li></ul>
+        </div></div>
+    </div>
+  </div>
+</div>
+<p class="foot">Sources: native\crates\gfx\src\lib.rs (header and exports), scratch\port\sites\gfx.patches.txt and mem.patches.txt, logs\native\gate6w2.log, logs\native\ref3.presentmon.csv and ref3.err.txt (the reference build VIctory-NVIDIA 63b902f on this PC), ALFRED's README of 2026-11-28, scratch\port\PLAN.md.</p>
+</div></body></html>

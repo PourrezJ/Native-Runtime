@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>ALFRED and our native runtime, side by side</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#eef2f7;color:#1b2536;font:13px/1.38 "Segoe UI",system-ui,Arial,sans-serif}
+.wrap{width:1320px;max-width:100%;margin:0 auto;padding:18px}
+h1{font-size:27px;margin:0 0 2px}
+.sub{font-size:15px;color:#33415a;margin:0 0 3px}
+.note{font-size:12px;color:#55627a;margin:0 0 12px}
+.panel{background:#fff;border:1px solid #cfd8e6;border-radius:11px;overflow:hidden;margin-bottom:14px}
+.ph{background:#1f3355;color:#fff;padding:9px 14px}
+.ph b{font-size:16px}.ph div{font-size:12px;opacity:.9}
+.pb{padding:11px 12px}
+.same{display:grid;grid-template-columns:repeat(4,1fr);gap:9px}
+.chip{background:#f5f7fb;border:1px solid #cfd8e6;border-radius:8px;padding:7px 9px;font-size:12px;color:#3a4860}
+.chip b{display:block;color:#1b2536;font-size:12.6px}
+.grid{display:grid;grid-template-columns:150px 1fr 1fr;gap:0;border:1px solid #cfd8e6;border-radius:9px;overflow:hidden}
+.grid>div{padding:8px 11px;border-top:1px solid #dfe5ef;font-size:12.2px}
+.grid>.h{border-top:0;font-weight:700;font-size:14px;color:#fff}
+.grid>.rl{background:#f5f7fb;font-weight:700}
+.grid>.a{background:#f4f8ff}.grid>.o{background:#f3fbf5}
+.grid>.h.l{background:#44536b}.grid>.h.a{background:#3b62a8}.grid>.h.o{background:#2c8a4b}
+.tag{display:inline-block;font-size:10.5px;font-weight:600;border-radius:9px;padding:1px 7px;margin-left:4px;vertical-align:1px;color:#fff}
+.ok{background:#1f8a3b}.warn{background:#c77700}.bad{background:#c62828}.off{background:#6f7b8e}
+.pipes{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.pipe{border-radius:9px;border:1px solid;padding:10px 12px}
+.pipe h3{margin:0 0 6px;font-size:14.5px}
+.pa{background:#f4f8ff;border-color:#9db9ea}.po{background:#f3fbf5;border-color:#8ecb92}
+.step{display:grid;grid-template-columns:1fr;gap:0}
+.step div{background:#fff;border:1px solid #b9c4d6;border-radius:6px;padding:6px 9px;font-size:12px}
+.step div b{display:block}
+.step div.cost{border-color:#c62828;background:#fff5f5}
+.step div.gain{border-color:#1f8a3b;background:#f2fbf4}
+.step i{font-style:normal;text-align:center;color:#44536b;font-size:10px;line-height:1.5}
+table{border-collapse:collapse;width:100%;font-size:12.2px}
+th,td{border:1px solid #d5dce8;padding:6px 9px;text-align:left;vertical-align:top}
+th{background:#f0f3f8}
+td.a{background:#f4f8ff}td.o{background:#f3fbf5}
+.g{color:#1f8a3b;font-weight:700}.r{color:#c62828;font-weight:700}.y{color:#b36a00;font-weight:700}
+.lim{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+ul.f{margin:4px 0 0;padding:0;list-style:none}
+ul.f li{position:relative;padding-left:14px;margin-bottom:4px;font-size:12px}
+ul.f li:before{content:"";position:absolute;left:1px;top:6px;width:7px;height:7px;background:#c62828;border-radius:1px}
+.verdict{background:#fff4d6;border:1px solid #e6c15f;border-radius:9px;padding:10px 13px;font-size:13px}
+.verdict b{font-size:13.5px}
+.foot{font-size:11.3px;color:#55627a;margin-top:8px}
+@media(max-width:900px){.same,.pipes,.lim{grid-template-columns:1fr}.grid{grid-template-columns:96px 1fr 1fr}}
+</style></head><body><div class="wrap">
+
+<h1>ALFRED and our native runtime, side by side</h1>
+<p class="sub">The same game on the same layer, answered in two different ways</p>
+<p class="note">ALFRED: github.com/ZSlayerHQ/VIctory-ALFRED at 68cf2d7 (docs read in full, source read at module level). Ours: branch orch 708f2c7. Measured rows are from this PC's own logs; "their figure" marks what ALFRED's README states for its RTX 5090.</p>
+
+<div class="panel">
+  <div class="ph"><b>What both do the same</b><div>Neither is an engine-level port, an emulator of the console, or a rewrite of the game</div></div>
+  <div class="pb"><div class="same">
+    <div class="chip"><b>Run the game's own code</b>x86-64, unmodified, on the PC's processor</div>
+    <div class="chip"><b>Answer the console's API</b>d3d12_xs.dll object tables, memory, DirectStorage, runtime services</div>
+    <div class="chip"><b>Force every draw to a call</b>the list's buffer is kept "full", so each command arrives as a method call</div>
+    <div class="chip"><b>Translate the GPU programs</b>console GPU code to DXIL, with the same translator family</div>
+  </div></div>
+</div>
+
+<div class="panel">
+  <div class="ph"><b>One frame through each</b><div>Red boxes are where time goes; green boxes are where our design removes a cost</div></div>
+  <div class="pb"><div class="pipes">
+    <div class="pipe pa"><h3>ALFRED / VIctory line</h3>
+      <div class="step">
+        <div><b>The game makes 45,000 to 60,000 list calls a frame</b>on five recording threads</div><i>&#9660;</i>
+        <div><b>Each call is written down</b>its arguments go into a stream; ALFRED's own threads translate the stream</div><i>&#9660;</i>
+        <div class="cost"><b>Game memory is copied for the card</b>host copies of the game's buffers, kept in step by write watching: refreshed before each submission, copied back after it</div><i>&#9660;</i>
+        <div class="cost"><b>One thread prepares and sends each submission</b>their README: "the limit is one processor thread", not the card</div><i>&#9660;</i>
+        <div class="cost"><b>Ray tracing runs as ordinary compute</b>off by default with a stand-in light; hardware ray tracing "not yet"</div><i>&#9660;</i>
+        <div><b>Direct3D 12 on the card</b></div>
+      </div></div>
+    <div class="pipe po"><h3>Our native runtime</h3>
+      <div class="step">
+        <div><b>The same calls from the same game threads</b></div><i>&#9660;</i>
+        <div class="gain"><b>Each call becomes the Direct3D 12 call at once</b>on the thread that made it; nothing is recorded for later</div><i>&#9660;</i>
+        <div class="gain"><b>Game memory is used in place</b>every GPU address has a home resource; no second copy, no write watching, no copy-back</div><i>&#9660;</i>
+        <div class="cost"><b>The console's rules have to be rebuilt on PC rules</b>resource states, waits in the middle of a list, end-of-pipe writes, lists run twice: this is where today's faults are</div><i>&#9660;</i>
+        <div class="gain"><b>Ray tracing on the card's ray-tracing hardware</b>built, proven only in tests; switched off in every world run so far</div><i>&#9660;</i>
+        <div><b>Direct3D 12 on the card</b></div>
+      </div></div>
+  </div></div>
+</div>
+
+<div class="panel">
+  <div class="ph"><b>Part by part</b></div>
+  <div class="pb"><div class="grid">
+    <div class="h l"></div><div class="h a">ALFRED</div><div class="h o">Ours</div>
+
+    <div class="rl">Where it meets the game</div>
+    <div class="a">Console imports and D3D12.X object tables. Patches in the game's code for the frame rate, the upscaler path (DLSS, frame generation), the output size, and write sites it finds while running.</div>
+    <div class="o">Console imports (65) and D3D12 object tables (227 methods). 8 patches: six inlined descriptor copies, two chunk-pool calls. The engine's own graphics back end is mapped, not replaced.</div>
+
+    <div class="rl">Memory</div>
+    <div class="a">Copies kept in step (shadow, watch, land): about 100 to 120 MB copied a frame in the reference run. An in-place form exists behind a switch, off by default.</div>
+    <div class="o">In place from the start. Today's runs keep the 2.2 GB pool in PC memory opened for the card (the slower form); the card-memory form is built and switched off in the run recipe.</div>
+
+    <div class="rl">Shaders</div>
+    <div class="a">Translated when the game makes a pipeline, with an optional preload. About 222 of roughly 25,800 do not translate (their figure).</div>
+    <div class="o">All converted before the game starts: 25,985 programs in the cache. The translator is the old fork's (the same family as ALFRED's); the binding side is new and is where the mismatches are.</div>
+
+    <div class="rl">Ray tracing</div>
+    <div class="a">The game's own walks as compute: about 12 ms more on an RTX 5090 (their figure). Default is a stand-in light.</div>
+    <div class="o">Hardware builds and ray queries. Never run in the world. Unproven.</div>
+
+    <div class="rl">PC features</div>
+    <div class="a">DLSS, DLSS and FSR 3 frame generation, 1440p output, settings menu, frame-rate cap, PS4 and PS5 pads, frame record and replay tool.</div>
+    <div class="o">None yet beyond an overlay, stills and logs.</div>
+
+    <div class="rl">Age and size</div>
+    <div class="a">A long line of public work (VIctory, foxhound, VIctory-NVIDIA) with many contributors; 264 source files, 9.6 MB.</div>
+    <div class="o">Two days. About 54,000 lines of new platform code, 69,000 of translator, 30,500 of a new lifter that is off the critical path.</div>
+  </div></div>
+</div>
+
+<div class="panel">
+  <div class="ph"><b>Measured</b><div>This PC: RTX 3080 10 GB, Ryzen 9 5950X, 64 GB, Series X profile, the same save</div></div>
+  <div class="pb">
+  <table>
+    <tr><th style="width:24%"></th><th style="width:38%">ALFRED's base on this PC at 3840x2160 output (VIctory-NVIDIA 63b902f, run ref3, one run)</th><th>Ours on this PC (run gate6w2 and the runs before it)</th></tr>
+    <tr><td><b>Launch to first picture</b></td><td class="a"><span class="g">2.2 s</span></td><td class="o"><span class="g">4.9 s</span></td></tr>
+    <tr><td><b>Start screen</b></td><td class="a"><span class="g">30 fps</span> (33.3 ms)</td><td class="o"><span class="g">30 fps</span> (33.3 ms)</td></tr>
+    <tr><td><b>Launch to the world</b></td><td class="a"><span class="g">62 s</span></td><td class="o"><span class="y">185 to 265 s</span></td></tr>
+    <tr><td><b>Frame time in the world</b></td><td class="a"><span class="r">149 ms median</span> over 235 s (302, 108 and 225 ms by stretch; worst 4.6 s); about 4 frames a second on average</td><td class="o"><span class="r">No steady frames.</span> A few world frames shown at 2.6 s to 44 s each, then a stall with the card 100 % busy</td></tr>
+    <tr><td><b>What that picture contains</b></td><td class="a">About 10,500 draws a frame, <span class="r">330 to 350 dropped</span> for want of a pipeline; the game's ray-traced light <span class="r">replaced by a stand-in</span></td><td class="o">Ray tracing off. No still of a world frame found in five door runs. 65,357 empty views and 38,415 texture views with no texture in the last run</td></tr>
+    <tr><td><b>Card memory</b></td><td class="a">9,231 MB counted against its own line of 8,463 MB: <span class="r">over</span></td><td class="o">About 1.1 GB over the budget late in the load, ray tracing off</td></tr>
+    <tr><td><b>Not measured here</b></td><td class="a">ALFRED's head at its own default (2560x1440 output with DLSS). Others report 15 to 27 fps on an RTX 3080 at 1080p output without ray tracing and 8 to 11 with it (fork issue reports, not ours)</td><td class="o">Anything in the world</td></tr>
+    <tr><td><b>On an RTX 5090 with 32 GB</b></td><td class="a"><span class="y">40 to 45 ms</span> (22 to 25 fps); 54 to 56 ms with the game's ray-traced light (their figure, not ours)</td><td class="o">Never run there</td></tr>
+  </table>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="ph"><b>What holds each one back</b></div>
+  <div class="pb"><div class="lim">
+    <div><b>ALFRED, on a 10 GB card and this processor</b>
+      <ul class="f">
+        <li>Card memory: developed on 32 GB; "video memory on smaller cards: not yet measured" (their README)</li>
+        <li>One thread that copies and prepares: 40 to 45 ms on their machine, whatever the resolution</li>
+        <li>Ray tracing as compute, so the real light is switched off to reach its numbers</li>
+        <li>Its own task list names the cures as open work: buffers written straight into card memory, a native memory model, ray work on ray-tracing hardware, memory that follows the card's budget</li>
+      </ul></div>
+    <div><b>Ours</b>
+      <ul class="f">
+        <li>Correctness at the binding boundary: tens of thousands of wrong answers a run, counted but not fixed</li>
+        <li>Nothing is validated against the game: 50 million answers unchecked, contract tables that say MATCH on the strength of a unit test</li>
+        <li>PC rules the console does not have: 25 Direct3D errors a run, waits that time out</li>
+        <li>The card runs away on the first world frames; cause not proven</li>
+        <li>Speed in the world, and hardware ray tracing, are designs: not one measured frame supports them yet</li>
+      </ul></div>
+  </div></div>
+</div>
+
+<div class="verdict"><b>In one line.</b> ALFRED works today and is the better program right now. Its base gave about 4 frames a second here in one run at 4K output with the real lighting switched off; others report 8 to 27 on an RTX 3080 at lower output; nothing shows it at 30 with the real lighting on a 10 GB card, and its own roadmap lists as open work the three things our design starts from. Ours has the right shape for a 10 GB card and this processor and has proven none of it in the world yet.</div>
+
+<p class="foot">Sources: ALFRED README, KNOWN-FAULTS.md, TASKS.md, victory\docs\architecture.md and replay.md, and the heads of victory-gpu\src\lib.rs, shadow.rs, watch.rs, list.rs, list\thin.rs, port.rs, titlewrite.rs, victory-loader\src\frame_rate.rs and write_sites.rs, apps\victory\src\upscaler_patch.rs and native_1440p.rs. Ours: native\crates\gfx\src\lib.rs, the two patch-site files, logs\native\gate6w2.log, logs\native\ref3.presentmon.csv and ref3.err.txt.</p>
+</div></body></html>

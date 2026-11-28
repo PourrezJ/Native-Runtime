@@ -1,0 +1,28 @@
+# Lane F walk plans (game facts; lift/rt.rs reads them): key region-first-last hit=<reg> far=<reg>  # routine, hit form
+080724300ffa4c6e 3610-3d24 hit=v17 far=v31  # short Closest
+0c7886eb90b6caee 1d6c-2474 hit=v18 far=v31  # short Closest
+0dda186fbcf3a0a9 82cc-89d4 hit=v14 far=v32  # short Closest
+19f1e90d92e77ebb 1e58-4830  # hybrid First
+20599579287fef13 1434-1b44 hit=v10  # short First
+259f172cd01ec8e9 1e88-4910  # hybrid First
+267b89b9fae47e13 1ea8-4880  # hybrid First
+357e363c7a4790f6 170-cbc hit=v7  # hybrid Closest
+461bbf0fc23e9d68 1d6c-2474 hit=v18 far=v31  # short Closest
+4ab13a8a1b89fb09 16e4-1df8 hit=v13  # short First
+4fcab7d42f36060e 1e3c-2544 hit=v19 far=v33  # short Closest
+6abbcc996c7403a9 af40-b680 hit=v15 far=v35  # short Closest
+70499a627d52a141 7af4-81f8 hit=v19 far=v40  # short Closest
+79590f3a3d6339e1 3708-3e1c hit=v18 far=v33  # short Closest
+920bd5699a9abae5 3610-3d24 hit=v17 far=v31  # short Closest
+ad9c741c877c4a78 1ab0-264c hit=v35  # hybrid First
+ad9c741c877c4a78 3af8-4694 hit=v19  # hybrid First
+ad9c741c877c4a78 4828-53c4 hit=v19  # hybrid First
+ae18620627c9bbb6 54f8-5c30 hit=v15 far=v35  # short Closest
+b59c0a97a5e27a89 14a8-20a8 hit=v17  # hybrid First
+ca0409d30505e170 1db0-4778  # hybrid First
+cda5b8cc84a548cd 6c0-1214 hit=v14  # hybrid First
+cda5b8cc84a548cd 12c0-1e1c hit=v13  # hybrid First
+d2a8f47702b90733 46c-b44 hit=v12  # short First
+d2a8f47702b90733 c24-1350 hit=v11  # short First
+d47154a2c710d6da 41f8-490c hit=v14 far=v32  # short Closest
+eb0085d166482781 3e8-abc hit=v9  # short First

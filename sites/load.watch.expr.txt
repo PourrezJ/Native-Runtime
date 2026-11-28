@@ -1,0 +1,29 @@
+# host::loadwatch (VICTORY_LOAD_WATCH) reads this file: load.watch.txt's layout written as expressions
+# (lane A, 2026-11-28). Format: host/src/loadwatch.rs header. exe = the image's base, so a va
+# 0x14xxxxxxx is exe + (va - 0x140000000).
+
+# The loader object; the loop runs while it is not null.
+loop [exe+0x7455e68]
+
+# The three required lists: u32 count, then the element pointer; an element is 12 bytes, its first
+# u32 the handle (index bits 0..16, pool type bits 17..21, generation bits 22..31).
+list A [loop+0x4e0] [loop+0x4dc].4 b+i*12
+list B [loop+0x4f0] [loop+0x4ec].4 b+i*12
+list C [loop+0x500] [loop+0x4fc].4 b+i*12
+# No resident test yet: the lists show their sizes. When lane X gives the object's streaming entry,
+# the object from a handle h = [b+i*12].4 is
+#   [[exe+0xabbe7c0+(h/0x20000&0x1f)*8]] + (h&0x1ffff)*[[exe+0xabbe7c0+(h/0x20000&0x1f)*8]+8].4
+# and these keys go here:  entry <from o>   id <from e>   flags <from e>   resident <from e, f; 0 = resident>
+
+# Class thresholds f32[class], classes 0..6 (the escalation raises 5, 1, 2, 3, 4, 6 to 6.0).
+threshold exe+0x9f36104 7
+escalations [loop+0xdfc].4
+noprogress [loop+0xdf0].4
+blocker [exe+0x7446278].1
+
+flag steps [loop+0xdf4].4
+flag asked_new [loop+0x518].4
+hex escalation_bits [loop+0xe00].4
+flag flush [exe+0xab731e0].1
+flag paused [loop+0x4c5].1
+flag sublists [loop+0x4cc].4

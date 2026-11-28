@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>The plan: from today's layer to a real PC port</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#eef2f7;color:#1b2536;font:13px/1.38 "Segoe UI",system-ui,Arial,sans-serif}
+.wrap{width:1320px;max-width:100%;margin:0 auto;padding:18px}
+h1{font-size:27px;margin:0 0 2px}
+.sub{font-size:15px;color:#33415a;margin:0 0 3px}
+.note{font-size:12px;color:#55627a;margin:0 0 12px}
+.cols{display:grid;grid-template-columns:1.25fr 1fr;gap:14px;align-items:start}
+.panel{background:#fff;border:1px solid #cfd8e6;border-radius:11px;overflow:hidden;margin-bottom:14px}
+.ph{background:#1f3355;color:#fff;padding:9px 14px}
+.ph b{font-size:16px}.ph div{font-size:12px;opacity:.9}
+.pb{padding:11px 12px}
+.box{border-radius:9px;padding:9px 12px;border:1px solid;text-align:center}
+.box h3{margin:0 0 3px;font-size:14.5px}
+.box p{margin:0;font-size:12px}
+.feat{background:#fff3d9;border-color:#e6b060}
+.game{background:#fde4e9;border-color:#e59aaa}
+.sga{display:inline-block;background:#fff;border:1px dashed #c0506a;border-radius:7px;padding:4px 9px;margin-top:6px;font-size:12px;font-weight:600}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.a{background:#e3f5e4;border-color:#8ecb92}
+.b{background:#dce9fc;border-color:#8eb2e8}
+.svc{background:#f5f7fb;border-color:#b9c4d6}
+.card{background:#f1f2f5;border-color:#aab3c2}
+.arrow{text-align:center;color:#44536b;font-size:12px;line-height:1;margin:5px 0}
+.tag{display:inline-block;font-size:10.5px;font-weight:600;border-radius:9px;padding:1px 7px;margin-left:4px;vertical-align:1px;color:#fff}
+.now{background:#1f8a3b}.next{background:#3b62a8}.later{background:#6f7b8e}.risk{background:#c62828}
+.chips{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:6px}
+.chip{background:#fff;border:1px solid rgba(0,0,0,.14);border-radius:6px;padding:4px 7px;font-size:11.6px;text-align:left}
+.chip b{display:block;font-size:12px}
+.alf{border:1px solid #9db9ea;background:#f4f8ff;border-radius:9px;padding:9px 12px;margin-top:10px}
+.alf b{font-size:13.5px}
+.alf ul{margin:5px 0 0;padding-left:18px;font-size:12px}
+.phase{display:grid;grid-template-columns:34px 1fr;gap:9px;border:1px solid #d9e0ec;border-radius:8px;padding:7px 9px;margin-bottom:7px;background:#f8fafd}
+.num{width:30px;height:30px;border-radius:50%;color:#fff;font-weight:700;display:flex;align-items:center;justify-content:center;font-size:14px}
+.phase b{font-size:13px}
+.phase span{display:block;font-size:11.8px;color:#3a4860}
+.phase i{display:block;font-style:normal;font-size:11.8px;color:#1f5f33;font-weight:600;margin-top:2px}
+.gate{background:#fff4d6;border:1px solid #e6c15f;border-radius:9px;padding:10px 13px;font-size:12.6px}
+.gate b{font-size:13.5px}
+.g2{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:7px}
+.g2 div{border-radius:7px;padding:7px 9px;font-size:12px}
+.pass{background:#e6f6e9;border:1px solid #8ecb92}.fail{background:#fde8e8;border:1px solid #e59a9a}
+.foot{font-size:11.3px;color:#55627a;margin-top:8px}
+@media(max-width:900px){.cols,.two,.g2{grid-template-columns:1fr}.chips{grid-template-columns:1fr 1fr}}
+</style></head><body><div class="wrap">
+
+<h1>The plan: from today's layer to a real PC port</h1>
+<p class="sub">Our chassis, ALFRED's useful parts, and the engine-level layer you were told about, in the order they can be proven</p>
+<p class="note">For approval; nothing here is started. Full text: scratch\port\PLAN-NEXT.md. Green = now, blue = next, grey = later.</p>
+
+<div class="cols">
+<div>
+<div class="panel">
+  <div class="ph"><b>Where the layers end up</b><div>The game's own code never changes on disk; every change is made in memory at load, at named and hash-checked places</div></div>
+  <div class="pb">
+    <div class="box feat"><h3>PC port features <span class="tag later">phase 5</span></h3>
+      <p>What a player sets, over the game's own settings and tunables</p>
+      <div class="chips">
+        <div class="chip"><b>Resolution</b>native 4K (the game's 2/3 factor), DLSS, FSR</div>
+        <div class="chip"><b>Frame rate</b>60 and above through the game's own rate setting</div>
+        <div class="chip"><b>Ultrawide</b>output size, projection, HUD: research first</div>
+        <div class="chip"><b>Quality knobs</b>level of detail, texture scales, shadows, reflections, ray-tracing options</div>
+        <div class="chip"><b>Budgets</b>the streaming pool word, sized to the card's memory</div>
+        <div class="chip"><b>Loose files</b>overrides through the engine's own local file device</div>
+      </div></div>
+    <div class="arrow">&#9660;</div>
+    <div class="box game"><h3>The game: logic and engine, x86-64, unchanged</h3>
+      <p>361,367 functions run as they are</p>
+      <div class="sga">Its graphics back end: 138 functions, called from 943 places in the engine</div></div>
+    <div class="arrow">&#9660; two roads down, used side by side &#9660;</div>
+    <div class="two">
+      <div class="box a"><h3>Road A: the console API <span class="tag now">phases 1 to 3</span></h3>
+        <p>The back end calls the console's Direct3D 12 as it does today, and our gfx answers each call with the PC call at once. Made correct first, because all 227 methods already exist.</p></div>
+      <div class="box b"><h3>Road B: the engine seam <span class="tag next">phase 4</span></h3>
+        <p>Back-end functions are replaced by ours, hard spots first (waits, pipelines, present, constants, resources). We get what the engine means, not the console's way of saying it. One switch each; road A stays as the fallback.</p></div>
+    </div>
+    <div class="arrow">&#9660;</div>
+    <div class="box svc"><h3>What both roads share</h3>
+      <div class="chips">
+        <div class="chip"><b>Memory in place</b>no copies kept in step, no write watching</div>
+        <div class="chip"><b>Shader translator</b>stays on either road: the programs are console GPU code</div>
+        <div class="chip"><b>Hardware ray tracing</b><span class="tag risk" style="margin-left:0">risk</span> never run in the world yet</div>
+        <div class="chip"><b>Streaming</b>our own reads and decoders</div>
+        <div class="chip"><b>System services</b>saves, input, audio</div>
+        <div class="chip"><b>All pipelines built ahead</b>28,164 before the game starts</div>
+      </div></div>
+    <div class="arrow">&#9660;</div>
+    <div class="box card"><h3>Direct3D 12 on the card</h3><p>the card busy with the game's frame, not waiting for a preparing thread</p></div>
+
+    <div class="alf"><b>The merger: what comes from ALFRED, and what does not</b>
+      <ul>
+        <li><b>Taken:</b> its three engine patches (frame rate, the upscaler path for DLSS, output size), written for exactly this build of the game; two of them are DexNom's fork's, credited there</li>
+        <li><b>Taken only where it does better:</b> its translator, program by program (an earlier copy measured behind ours); later its DLSS glue and menu as references</li>
+        <li><b>Used as the answer key:</b> it reaches the world on this PC; what a frame runs, its targets, bound textures and indirect arguments can be set beside ours</li>
+        <li><b>Left out:</b> its core (copies of game memory, one preparing thread): that is the slipping tire</li>
+      </ul></div>
+  </div>
+</div>
+</div>
+
+<div>
+<div class="panel">
+  <div class="ph"><b>Phases, each with its proof</b><div>Later work may be prepared early; only the proofs are ordered</div></div>
+  <div class="pb">
+    <div class="phase"><div class="num" style="background:#1f8a3b">0</div><div><b>Instruments</b><span>The reference as answer key; capture and replay of our own frames; one verdict table per run; contracts checked against the kit, the console's driver and the exe</span><i>Proof: a captured door frame replays with no game</i></div></div>
+    <div class="phase"><div class="num" style="background:#1f8a3b">1</div><div><b>A correct world frame, ray tracing off</b><span>One-to-one view slots, texture views, buffer forms and states, texture layouts, waits as real fences, every pipeline built ahead</span><i>Proof P1 (the frame is right): steady frames, verdict table at zero</i></div></div>
+    <div class="phase"><div class="num" style="background:#3b62a8">2</div><div><b>30 fps, ray tracing off</b><span>The pool in card memory, our layer at 3 ms or less, loading no longer tied to frames, card memory inside its budget (on a 10 GB card that needs a choice of yours first)</span><i>Proof P2 (the chassis is fast): median 33.3 ms, standing and walking</i></div></div>
+    <div class="phase"><div class="num" style="background:#3b62a8">3</div><div><b>Ray tracing on the card's hardware</b><span>The Series X picture complete</span><i>Proof P3: the same rows with ray tracing on, and your look</i></div></div>
+    <div class="phase"><div class="num" style="background:#6f7b8e">4</div><div><b>The engine seam</b><span>Back-end functions replaced one at a time, each behind a switch</span><i>Proof P4: same picture, same or better frame split, per function</i></div></div>
+    <div class="phase"><div class="num" style="background:#6f7b8e">5</div><div><b>PC port features</b><span>Settings, native 4K and DLSS, 60 fps and above, ultrawide, quality knobs, loose files, AMD and Intel, 8 to 24 GB cards</span><i>Proof: each feature on and off against the phase 3 picture</i></div></div>
+    <div class="phase" style="margin-bottom:0"><div class="num" style="background:#6f7b8e">6</div><div><b>Beyond the console</b><span>Larger budgets and draw distance, more rays, improved shaders</span><i>Proof: the frame split shows the headroom being used</i></div></div>
+  </div>
+</div>
+
+<div class="gate"><b>The gate at P2 decides the chassis</b> (P1 only says the frame is right: today's runs keep the pool in PC memory, a form already known to be slow)
+  <div class="g2">
+    <div class="pass"><b>Pass:</b> with the pool on the card, the card and our layer are inside the budget, or the gap has a fixable cause. Continue on our chassis.</div>
+    <div class="fail"><b>Fail for a structural reason:</b> stop, and take the other road: ALFRED's chassis with our parts.</div>
+  </div>
+</div>
+</div>
+</div>
+
+<p class="foot">Facts behind this picture: the back end's size and call counts (ledger X-605 to X-610); the view ring folded 108 chunks onto 54 (run gate6w2, ledger X-715); the game's own settings file names level of detail, texture scales, shadow and ray-tracing options; the scene is drawn at 2/3 of the output (X-641); ALFRED's patches name the same build hash its own log printed for this exe.</p>
+</div></body></html>

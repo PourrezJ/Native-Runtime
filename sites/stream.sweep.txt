@@ -1,0 +1,11 @@
+# stream.sweep.txt: what stream's offline sweep (examples\sweep.rs) reads beyond shader.pack.txt.
+# Values from lane X's ledger; the sweep reads both files.
+column_resource         0xba180afb232d1b4b  # exe: X-711  20-byte resource location form (tried first)
+column_location3        0x4eaa16dd829995bc  # exe: X-711  third location form (tried last)
+column_crypt            0x286030a358a789fb  # exe: X-706  entry encryption column: u32 id, u16 kind, 16-byte IV, u16 pad, u64 head, u64 unit, u64 gap
+cipher11_kind           0x11                # exe: X-706  per-entry cipher kind, CTR over the forward rounds
+cipher11_in_tables      0x146040f30         # exe: X-706  16 x 256 bytes
+cipher11_round_tables   0x146041f30         # exe: X-706  16 x 256 u32
+key11_blob_magic        0x2718ce5d          # exe: X-706
+ext_table               0x1462fcd38         # exe: X-714  pointers to extension names; an entry's type byte is 1-based into it
+ext_table_entries       64                  # read until the first pointer that is not a short name

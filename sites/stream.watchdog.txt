@@ -1,0 +1,21 @@
+# Lane E's load-watchdog walk (stream::watchdog; lane X, X-695 and X-697, 2026-11-28). Hex values.
+# trap: the watchdog's int3 (exe rva). ids_kept, ids: in its frame (from Rsp at the trap).
+trap 0x2279daa
+ids_kept 0x8c
+ids 0x90
+max_ids 0x20
+# The streaming manager M = u64 [exe+manager]; its live half h = u32 [M+half].
+manager 0x764b240
+half 0x14
+# A record: bucket = id % buckets; B = M + bucket*bucket_stride + h*half_stride; count u32 [B+count], records u64 [B+records].
+buckets 0x1f7
+bucket_stride 0xa0
+half_stride 0x10
+count 0x24
+records 0x28
+record 0x1c
+# Its request: u64 [M + request_table + (u16 [rec+slot] & 0x1f)*8], next u64 [R+next]; dump bytes of R.
+slot 0x1a
+request_table 0x16718
+next 0x80
+dump 0xa8

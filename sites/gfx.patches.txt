@@ -1,0 +1,9 @@
+# gfx patch sites: the six inlined 32-byte descriptor copies (VMOVUPS ymm0,[src]; VMOVUPS [off+base],ymm0).
+# Each becomes a call to gfx_copy_record(src, off, base, 0): it makes the same copy in game memory, then the host copy.
+# name rva len fnv1a64 kind export src-reg off-reg base-reg  # ledger
+gfx_copy_a1 0x4d9f055 9 43d24255fc317ee3 inline-call gfx_copy_record rax rcx rsi  # X-241, C-03
+gfx_copy_a2 0x4d9f113 9 43d24255fc317ee3 inline-call gfx_copy_record rax rcx rsi  # X-241, C-03
+gfx_copy_a3 0x4d9f1a3 11 6c49e826d9d14def inline-call gfx_copy_record r10 r9 rsi  # X-241, C-03
+gfx_copy_b1 0x4eec964 10 c0f3d62f6948db53 inline-call gfx_copy_record rax r9 r8  # X-241, C-03
+gfx_copy_b2 0x4eeca0e 10 630f50904c4b0333 inline-call gfx_copy_record rsi rdi r8  # X-241, C-03
+gfx_copy_b3 0x4eeca89 10 c0f3d72f6948dd06 inline-call gfx_copy_record rax r10 r8  # X-241, C-03

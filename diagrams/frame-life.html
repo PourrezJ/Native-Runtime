@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>What happens to one frame: ALFRED's line and our native runtime</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#eef2f7;color:#1b2536;font:13px/1.38 "Segoe UI",system-ui,Arial,sans-serif}
+.wrap{width:1320px;max-width:100%;margin:0 auto;padding:18px}
+h1{font-size:27px;margin:0 0 2px}
+.sub{font-size:15px;color:#33415a;margin:0 0 3px}
+.note{font-size:12px;color:#55627a;margin:0 0 12px}
+.panel{background:#fff;border:1px solid #cfd8e6;border-radius:11px;overflow:hidden;margin-bottom:14px}
+.ph{background:#1f3355;color:#fff;padding:9px 14px}
+.ph b{font-size:16px}.ph div{font-size:12px;opacity:.9}
+.pb{padding:11px 12px}
+.grid{display:grid;grid-template-columns:150px 1fr 1fr;border:1px solid #cfd8e6;border-radius:9px;overflow:hidden}
+.grid>div{padding:8px 11px;border-top:1px solid #dfe5ef;font-size:12.2px}
+.grid>.rl{background:#f5f7fb;font-weight:700}
+.grid>.a{background:#f4f8ff}.grid>.o{background:#f3fbf5}
+.grid>.h{border-top:0;font-weight:700;font-size:14px;color:#fff}
+.grid>.h.l{background:#44536b}.grid>.h.a{background:#3b62a8}.grid>.h.o{background:#2c8a4b}
+.grid>.same{grid-column:2 / span 2;background:#fbfcfe;text-align:center}
+.n{display:inline-block;width:20px;height:20px;border-radius:50%;background:#44536b;color:#fff;font-weight:700;font-size:11.5px;text-align:center;line-height:20px;margin-right:6px}
+.cost{display:inline-block;background:#fde8e8;border:1px solid #e59a9a;border-radius:9px;padding:0 7px;font-size:11.3px;font-weight:600;color:#9b1c1c;margin-left:4px}
+.gain{display:inline-block;background:#e6f6e9;border:1px solid #8ecb92;border-radius:9px;padding:0 7px;font-size:11.3px;font-weight:600;color:#1f5f33;margin-left:4px}
+.open{display:inline-block;background:#fff4d6;border:1px solid #e6c15f;border-radius:9px;padding:0 7px;font-size:11.3px;font-weight:600;color:#7a5200;margin-left:4px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.bar{display:flex;height:26px;border-radius:6px;overflow:hidden;border:1px solid #b9c4d6;margin:6px 0 4px;font-size:11.5px;font-weight:600;color:#fff}
+.bar div{display:flex;align-items:center;justify-content:center;white-space:nowrap;overflow:hidden}
+.k{font-size:11.8px;color:#3a4860}
+h3{margin:0 0 2px;font-size:14px}
+table{border-collapse:collapse;width:100%;font-size:12.2px;margin-top:6px}
+th,td{border:1px solid #d5dce8;padding:5px 9px;text-align:left}
+th{background:#f0f3f8}
+.g{color:#1f8a3b;font-weight:700}.r{color:#c62828;font-weight:700}
+.foot{font-size:11.3px;color:#55627a;margin-top:8px}
+@media(max-width:900px){.two{grid-template-columns:1fr}.grid{grid-template-columns:96px 1fr 1fr}}
+</style></head><body><div class="wrap">
+
+<h1>What happens to one frame</h1>
+<p class="sub">ALFRED's line (measured here as its base, VIctory-NVIDIA 63b902f) beside our native runtime, step by step</p>
+<p class="note">Measured figures are from this PC (RTX 3080 10 GB, Ryzen 9 5950X), Series X profile, the same save. Red = a cost that step carries, green = a cost that step does not have, amber = not working or not proven yet.</p>
+
+<div class="panel">
+  <div class="ph"><b>The frame's road, stage by stage</b><div>The game's part is identical; everything below it is where the two differ</div></div>
+  <div class="pb"><div class="grid">
+    <div class="h l">Stage</div><div class="h a">ALFRED's line</div><div class="h o">Our native runtime</div>
+
+    <div class="rl"><span class="n">1</span>The game issues the frame</div>
+    <div class="same">The game's own code runs on the processor as it is. Five recording threads make 45,000 to 60,000 list calls a frame (ALFRED's own count), about 5,000 to 10,500 of them draws.</div>
+
+    <div class="rl"><span class="n">2</span>What one call does</div>
+    <div class="a">The call only writes its arguments into a stream. Eight threads of ALFRED's translate the stream afterwards, in order, onto its own lists. <span class="cost">a second pass over every call</span></div>
+    <div class="o">The call becomes the Direct3D 12 call at once, on the game's thread. Binding calls are kept in a small record; a draw sets the root signature, the program's words and the draw. <span class="gain">no second pass</span></div>
+
+    <div class="rl"><span class="n">3</span>Memory the card reads</div>
+    <div class="a">Before each submission, its copies of the game's buffers are brought up to date from game memory (write watching finds the changed pages). <span class="cost">15 ms, 78 MB a frame</span></div>
+    <div class="o">Nothing is copied. A view at a game address points at the resource that is that memory. <span class="gain">0 MB</span> <span class="open">today's runs keep the big pool in PC memory, the slow form</span></div>
+
+    <div class="rl"><span class="n">4</span>Views and tables</div>
+    <div class="a">The game's view slots are remapped into a host heap; indirect arguments are clamped by compute passes of its own before they run.</div>
+    <div class="o">Each view is written to a mirror heap and copied to the card's heap; shaders find it through a slot table. <span class="open">the ring is folded 108 chunks onto 54 on this card</span></div>
+
+    <div class="rl"><span class="n">5</span>Pipelines</div>
+    <div class="a">Made when the game first uses one, with a warm-up beforehand. A draw whose pipeline is missing is dropped. <span class="cost">about 310 draws dropped every frame</span></div>
+    <div class="o">Every shader is converted before the game starts; pipeline objects are made by 16 workers. <span class="open">a cold pipeline's draws are skipped today; the plan builds all 28,164 before start</span></div>
+
+    <div class="rl"><span class="n">6</span>Submission</div>
+    <div class="a">Submissions wait in a line served by one thread, which goes on when their translation is done and their copies are ready. <span class="cost">the card stands idle meanwhile</span></div>
+    <div class="o">Each queue has a worker that submits in the game's order. The game's waits on the card and its end-of-pipe writes are rebuilt as holds. <span class="open">holds time out after 10 s at the first world frames</span></div>
+
+    <div class="rl"><span class="n">7</span>On the card</div>
+    <div class="a">The game's passes, plus ALFRED's own (compare and hash passes over its copies, the clamps, a stand-in for the ray-traced light). <span class="cost">146 ms a frame</span></div>
+    <div class="o">The game's passes only. <span class="open">on the first world frames the card stays 100 % busy for tens of seconds; the cause is not proven</span></div>
+
+    <div class="rl"><span class="n">8</span>After the card</div>
+    <div class="a">What shaders wrote is copied back into game memory. <span class="cost">24 ms, 23 MB a frame</span></div>
+    <div class="o">Nothing, except the read-backs the game itself asks for. <span class="gain">0 MB</span></div>
+
+    <div class="rl"><span class="n">9</span>Present</div>
+    <div class="same">The finished picture is copied into the window's buffer and shown. Ours holds the game to its own 33.3 ms interval; the reference shows frames as soon as they are ready.</div>
+  </div></div>
+</div>
+
+<div class="two">
+<div class="panel">
+  <div class="ph"><b>ALFRED's line: where one world frame goes</b><div>Its own figures in the run of 2026-11-28 at its 1440p output (ref1440a): 207 ms a frame</div></div>
+  <div class="pb">
+    <div class="bar">
+      <div style="width:16.2%;background:#c77700">prepare 34</div>
+      <div style="width:70.6%;background:#c62828">on the card 146 ms</div>
+      <div style="width:11.5%;background:#8a5fd0">back 24</div>
+      <div style="width:1.7%;background:#6f7b8e"></div>
+    </div>
+    <div class="k">PresentMon for the same run: 189 ms between presents in the world (median), about 5 frames a second; 5,140 draws a frame, 314 dropped; the game's ray-traced light off.</div>
+    <table>
+      <tr><th>Run of the reference</th><th>World frame</th></tr>
+      <tr><td>This PC, 3840x2160 output (ref3)</td><td><span class="r">149 ms median</span>, about 10,500 draws</td></tr>
+      <tr><td>This PC, 2560x1440 output (ref1440a)</td><td><span class="r">189 ms median</span>, about 5,100 draws (another view)</td></tr>
+      <tr><td>Their RTX 5090 32 GB (their figure)</td><td>40 to 45 ms</td></tr>
+    </table>
+  </div>
+</div>
+<div class="panel">
+  <div class="ph"><b>Ours: where one frame goes today</b><div>Run gate6w2 and the runs before it</div></div>
+  <div class="pb">
+    <h3>Start screen: 33.3 ms a frame</h3>
+    <div class="bar">
+      <div style="width:4%;background:#2c8a4b"></div>
+      <div style="width:96%;background:#9fb3c8;color:#1b2536">waiting for the next 33.3 ms tick (the game's own pace)</div>
+    </div>
+    <div class="k">Our layer works about 1 ms of each frame there; the card under 1 ms.</div>
+    <h3 style="margin-top:10px">World: no steady frame yet</h3>
+    <div class="bar">
+      <div style="width:100%;background:#c62828">2.6 s to 44 s for each of the few frames shown, then a stall</div>
+    </div>
+    <div class="k">So the green boxes above are design, proven only at the start screen. Phase 1 of the plan makes the world frame right; phase 2 measures whether it is fast.</div>
+  </div>
+</div>
+</div>
+
+<p class="foot">Sources: ALFRED's list\thin.rs, shadow.rs and watch.rs module notes; the reference's own frame lines and PresentMon captures (logs\native\ref3.*, ref1440a.*); our gfx lib.rs, engine.rs and views.rs; our run gate6w2. The reference's two runs are one run each; its 1440p run was its first at that output.</p>
+</div></body></html>
