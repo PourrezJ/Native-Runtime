@@ -27,3 +27,7 @@ gfx_output_block 0x247ad59 8 8b139ddd9f0363ed inline-call gfx_output_block rdi r
 # The game's hang handler (FUN_1423cf620, set by the main loop's wait for the render thread, X-716) at its deliberate write to address 0
 # (c7 04 25 00000000 21d48b4d): not made on the PC; the handler returns (add rsp,0x48; ret follow). Bytes and hash checked by the orchestrator (run 46).
 gfx_hang_trap 0x23cf683 11 b2bf551c1d210ff0 inline-call gfx_hang_trap  # X-731
+# The watchdog thread's own trap (run 47: after the handler above returned, +0x2215c35 `mov dword [0],0; int3` ended the run): the thread ticks each
+# second, 30 ticks without the heartbeat [0x1471b6338] changing -> the handler [0x1471b6348], then this write. Replaced by the same counted call; the
+# code after it (+0x2215c41: ebp = ebx, back to the loop) is the loop's own continuation. Bytes and hash checked by the orchestrator.
+gfx_hang_trap2 0x2215c35 12 45c60ee1aeb13a0f inline-call gfx_hang_trap  # X-731
