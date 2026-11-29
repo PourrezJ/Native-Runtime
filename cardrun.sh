@@ -38,11 +38,14 @@ rm -f "$L/$run.presentmon.csv"
 sleep 2
 env VICTORY_UNWRITTEN=continue VICTORY_LISTEN=1 VICTORY_MISSING_PROGRAMS=skip VICTORY_SOUND=1 VICTORY_STILLS=300,1500,4000,8000,12000,16000,20000,30000,40000,60000 \
     VICTORY_CACHE='C:\Claude\Victory 30FPS Playable\run\native-cache-next' VICTORY_RUN="$run" "$@" \
-    timeout "$secs" ./target/diag/victory-native-run.exe $GAME_ARGS >/dev/null 2>&1 &
+    timeout "$secs" ./target/diag/victory-native-run.exe $GAME_ARGS >/dev/null 2>"$L/$run.stderr.txt" &
 gp=$!; sleep 6; wpid=$(tasklist 2>/dev/null | grep -i "victory-native-run" | awk '{print $2}' | head -1)
 # The owner's order (2026-11-28): the game runs at above-normal priority, never the launching shell's (a background shell is below normal).
 powershell -NoProfile -Command "Get-Process victory-native-run -ErrorAction SilentlyContinue | ForEach-Object { \$_.PriorityClass = 'AboveNormal' }; (Get-Process victory-native-run -ErrorAction SilentlyContinue | Select-Object -First 1).PriorityClass" 2>/dev/null | tr -d '' | sed 's/^/game priority: /'
-wait $gp; echo "run $run exit $? (process id $wpid)"
+# (run 26: the process vanished with no crash line and no Windows report) the process's real exit status, read
+# through a handle taken while it lives, and what it wrote to its standard error.
+[ -n "$wpid" ] && powershell -NoProfile -Command "\$p=Get-Process -Id $wpid -ErrorAction SilentlyContinue; if (\$p) { \$null=\$p.Handle; \$p.WaitForExit(); 'exit status 0x{0:x8}' -f \$p.ExitCode }" > "$L/$run.exitcode.txt" 2>&1 &
+wait $gp; echo "run $run exit $? (process id $wpid)"; sleep 2; cat "$L/$run.exitcode.txt" 2>/dev/null; tail -c 600 "$L/$run.stderr.txt" 2>/dev/null
 # (run 19: the process vanished with the machine out of commit) what the machine has free once the game is gone.
 echo "commit free at exit: $(free) GB"; sleep 30; echo "commit free 30 s after exit: $(free) GB"
 sleep 2; "$PM" --terminate_existing_session --session_name "victory_$run" >/dev/null 2>&1; sleep 3

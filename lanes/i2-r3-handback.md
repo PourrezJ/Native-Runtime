@@ -1,9 +1,423 @@
-COUNT FAMILY DIAG READY 476e22b (F23 FIRST): the card-side read-back of 88's count rows and 89's records is built (F21's 02fb1c9, widened in 476e22b to every buffer home: run21b's records live in a custom heap of PC memory, where the processor's words at the title address are not the card's). SWITCH: VICTORY_WATCH_PROGRAM with the seven keys in F23 (x23 keys; no other change). On paper: no translator word lies inside any program's allocation (the bound is lds_size x 512 = 3,584; the words start at dword 896). The chain's other two LDS users (ClearRaster 48 bytes, WriteRasterClassificationResults 3,300) are bounded the same way. Each exchange syncs twice with a groupshared fence. So F19 closed that path. Run21b's x values are u32(ceil(a float sum near 2^30)), multiples of 128 (0x393CA880, 0x7AB23400, 0x3C827580, 0x7C311080). So the rows held words of about 1e8-1e9, float bits read as counts as in runs 16-18: other data in the rows (stale memory, or another pass's writes there). No fix: not shown. Branch lane3/i2-frame (= lane3/i2-passes at 476e22b), orch d24e8d0 merged; gfx suite ok three times on d1ea3aa (one commit before; watch tests ok on 476e22b; no cargo since: CARD-RUN up). ROW D DIAG READY 944f065 (F21 FIRST, then F22; F20 is the frame-time hand-back you already applied). Row D's records are made in the same frame by the game's shader-binning chain, which runs with ray tracing off: ClearShaderBins, the tracers, then GenerateShaderBinOffsets writes x = umax(ceil(count / s7)) and y += 1 per bin (F12, listings). y = 22 / 1 / 19 says the records were filled this frame or were never cleared. Both point at a word the offsets pass reads, which the watch could not see. NO FIX YET (no class shown). Diag built: the watch's card-side read-back (no new switch: VICTORY_WATCH_PROGRAM now copies card-memory entries on the card). One run, keys in F21. F22: run19's 17,628 MB shared segment = stream's staging 11,968 MiB (187 chunks, never given back: ours, and 12 GB of the machine's commit at the out-of-memory end) + mem's opened game pools ~5,500 (the game's) + ~170. Branch lane3/i2-frame (= lane3/i2-passes at 944f065), orch 85d8f4e merged; gfx suite ok three times on 944f065 at idle priority: 73 passed, 9 ignored. F20 READY fffaa8d (F20 FIRST): "card ms" is not card time. Run18's "card ms 1,390-1,600" adds every queue's submission brackets. The compute queues stand at the game's cell waits in parallel with the direct queue, and those gates are 5,584 of the 10,001 ms. So the waits are not the bulk of the frame. A world frame is 372-795 ms of issuing, the card done 209-356 ms past the present call, then 0.1-1.8 s with nothing issued, while the world was still streaming in. OURS IN MEMORY: stream keeps every 64 MiB staging upload chunk it ever made (173 = 11,072 MiB of PC memory, all of the shared segment's growth), and up to ~2 GB of tile-heap slack. Demotion is not shown either way. Diag built: <run>.worldpasses.tsv, shared-segment gauges each second, the card's own memory logged. One measuring run asked (keys in F20). PRIORITY: my builds ran at NORMAL priority (my idle wrapper did nothing). The last one, ~22:03-22:04, overlapped run 20 (CARD-RUN 22:02:41); its timing there is suspect. The final suite ran at idle (checked). Orch's note that three compilers died of out-of-memory as run 19 ended may be my builds: mine ran from ~21:40 at normal priority with -j 6. Branch lane3/i2-frame (= lane3/i2-passes at fffaa8d). Orch 17c4fab already holds the first F20 commit (a4525c5); the follow-up is 14100f7, five files over orch 9946c32: idle rows name the game's own queue waits and their signalling queue, the file is made anew per process, and mem logs the card's own memory. Orch 9946c32 merged; gfx suite ok three times on fffaa8d at idle priority: 71 passed, 8 ignored; mem's new test ok. A104 READY f1aa121 (F19 FIRST): a console program's LDS accesses are now bounded by its own allocation, never the translator's words after it. CS_CalcRasterClassificationListCounts (wave64, 3,300 bytes, rounded to 3,584) clears 4,096 bytes, and on our 32-lane host the last 512 landed in xlate's own wave64 exchange. XLATE CHANGE: the engine cache must be rebuilt (the source hash changes; x22 with lane I1's merge). Branch lane3/i2-passes, orch cac859b merged; gfx suite ok three times on f1aa121: 70 passed, 8 ignored; xlate lib on WARP: 404 passed, 10 ignored. A104: WRITER FOUND + DIAG READY a5bd351, NO FIX YET (F18 FIRST). The record writer is cascadeshadows_classify:CS_CopyShadowTileCounts (run16 pipeline 89): x = ceil(sum of a per-class count column x a factor), and 104's factor is 1.0. So 0x48AF2000 means the counts it summed held the float 358,656.0. Which input holds it is not in run16's log: one watch run, keys in F18 (watch lines now give a direct dispatch's group counts). Branch lane3/i2-passes, orch b50e2e3 merged; gfx suite ok three times on a5bd351: 67 passed, 8 ignored. RING SIZE READY bfefa2a (F17 FIRST): the host ring has no fixed size. Host chunks grow down from the top of the heap while the persistent slots, twins and gfx's own (from the bottom) leave room, up to the game's 108, and free top chunks go back. Includes 00d8711 (strays) and 8f94f0b (watch test). WARNING: orch 8d96957 "wip lane3/i2-passes" has the new ring.rs with the OLD views.rs (GameTokens has no room()): it does not build alone; take bfefa2a. Branch lane3/i2-passes, orch 8d96957 merged; gfx suite ok three times on bfefa2a: 67 passed, 8 ignored. RETIRE READY 8f94f0b (F16 FIRST): host ring chunks come back by the game's own rule. Site gfx_chunk_retired reads each retired record's chunk, token and takes; the host chunk is given back once that token has completed on its queue's fence (-1: at once), and kept if the game takes the record again. No list holds, no 10 s wait, no time limit. NEEDS two things from you: W's three patch lines, and ONE sites line, fence_table, in a new gfx.sites.txt (F16) (branch lane3/i2-passes, orch 605448b merged; gfx suite ok three times on 8f94f0b: 65 passed, 8 ignored). WORD VIEWS READY 7706c29 (F15 FIRST): runs 11/13 [0xFC000000, 1, 1] = the light probes' counter read through an R8G8B8A8_UNORM view we made for a title structured view of 4-byte elements: a 0xFF byte became 1.0 = 0x3F800000, times N*N/32 = 8 (N = 16). Such views are now typed R32_UINT (VICTORY_WORD_VIEWS_UNORM=1 = old). Includes RING READY 2f0816b (F14) and the watch at 512 words (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 7706c29: 61 passed, 8 ignored). RING READY 2f0816b (F14 FIRST): the host view ring no longer folds two live game chunks onto one host chunk. A host chunk is given per game chunk at its first use and taken back only once no list that bound it is left recording or on the card. VICTORY_RING_FOLD=1 = the old fold (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 2f0816b: 61 passed, 8 ignored). Not proven to be run10's cause: the stopped chain's own chunk had no live partner in the traces; see F14. RUN9: HYPOTHESIS KILLED + TEST f74d0b8, WATCH WORKS (F13 FIRST). A typed title view and its raw twin cover the same bytes (code and a WARP test). The watch printed 96 lines in run9 (the log is binary: grep -a). Next run: watch the light-probe chain, keys in F13 (branch lane3/i2-passes, orch 15df64d merged; gfx suite ok three times on f74d0b8: 52 passed, 8 ignored). A1: WRITER FOUND + DIAG READY 8478556, NO FIX YET (F12 FIRST). The record writer and its formula are read, but which input is wrong is not proven from the log; the diag VICTORY_WATCH_PROGRAM prints the inputs at the stall (branch lane3/i2-passes, orch 2c248e5 merged; gfx suite ok three times on 8478556: 52 passed, 8 ignored). Run line in F12.
+F27 READY (no code; run32's range lines read, F27 FIRST): run32 cannot show the dropped barrier's signature, by construction: the bisect puts a full barrier before every call of every list. What it does show: the cascade chain is sound (ClearRaster clears, CopyShadowTileCounts writes counts, no other call in any list touches the block). The ScreenProbes block's record word is cleared and regenerated by sr_tracing's ray-bin pair (ClearRayBins 855, GenerateRayBinOffsets 852) in three direct lists of one frame, each to a different count. Compute-queue lists change it at the same time: memory the game shares between passes and queues. The dropped barrier (lane S, a0200ba) explains a reader seeing its writer's previous words. It does not explain run24's floats or run22's sort pairs, which no frame of those writers writes. F25/F26 UPDATE 28cd485 (lane3/i2-frame = lane3/i2-passes at 28cd485; it differs from orch 37f3088 only by the test commit e1f2e93; gfx suite ok three times on e1f2e93 (before orch 37f3088's merge) at idle priority, 80 passed, 9 ignored; NOT yet run on 28cd485: CARD-RUN was up): orch 0151ea9 merged (the run31 1331 fix; it equals 7a902cd's, kept mine without the dead variables). 7a902cd also has the direct-list WARP test (it reproduced 1331 before the fix), programs in each change line, and our timestamp writes' own slot. New test-only commit: the write watch's tests run one at a time; my F24 range test's write was counted in the older test's WRITES (one suite in three failed after the merge). Run 32 carries orch's rangewatch (no programs in its lines): read pipelines through run32.pipelines.tsv; the cascade writer is CopyShadowTileCounts, key d697dc71 (run24 pipeline 98), which should set w16 = 0x26f2. F26 READY 2266eff (F26 FIRST): lane W's cut-view lead, checked per family. It is killed for two families (verified, from the writer's own address) and for three more (inferred, from their offsets), and undecided for run29's meshlet record. Every cut line in runs 19-30 is the same 12 views, twice each. Every logged address lies in the write-only placeholder area, and none in the write-only pool. In PC-memory form the pool is plain committed memory that no area address reaches. The cascade (+0x4c4dfc30) and ptfx-prerender (+0x8040ef60) writers' views are pool addresses (0x1fc2cdfc30, 800 bytes; 0x1ff6c0ef40), so they were not cut (verified). The resolve (+0x5987f470, run30 +0x59c707a0), ptfx draw (+0x7a2fcb3c) and ScreenProbes (+0x4fe0fee0) records lie at offsets above the area's section (710 MiB at most), so they are not in the area, and their writers' views were not cut (inferred: no cut view exists outside the area). The meshlet record (+0x35f8f80) fits both the pool and the area. Run30: the write watch has no writer line in 12 world frames. The ptfx chain held real counts this time, and its records are ceil(c/64) of them, so the run22 sort pairs did not come back. Nothing in run30 speaks for (a). F25 READY 2266eff (F25 FIRST): the card bisect is built. SWITCH: VICTORY_WATCH_RANGE=0x1fc2cdfc30,800;0x1fc660fe00,512 plus VICTORY_WRITE_WATCH_AT=0x1fc2cdfc30,800 (F25 has the run). Before every draw, dispatch, indirect call and copy, and at each list's start and close, the card copies the block between two global barriers; the stall report prints every call after which the words changed (call, kind, pipeline, list, type, present, old->new), changes between lists, and where the card stopped copying. Run24 from the bytes: after CopyShadowTileCounts (key d697dc71, the F18-F23 '89'; run24 pipeline 98) the cascade records were not its words (class 2 is (0,1,1) where its total is 9,970; floats at classes 1, 10, 12), and the rows still hold 89's prefixes, so the block was rewritten after 89 or 89's store never landed there. A read running ahead of its writer does not explain that: the write would still land. The writer is not named yet; the bisect names it. Indirect sync (code, verified): ExecuteIndirect and Console69 add no barrier of ours after a writer's dispatch; the only sync is the game's own. Class (a) is killed (lane W), and F24's "favoured" is withdrawn. Branch lane3/i2-frame (= lane3/i2-passes at 2266eff), orch 367a932 (lane W r3m) merged; gfx suite ok three times on 2266eff at idle priority (80 passed, 9 ignored). F24 READY 269c351 (F24 FIRST): run22's ptfx stop is read to the word. The HUGE x 49,778,233 = 0x2F78E39 = ceil(0xBDE38E39 / 64), PreRenderBegin's formula (listing) applied to a buffer that two programs read as per-emitter counts but that holds a sort's (float key, index) pairs. Class (c) is OUT for run22: the write-only pool was the game's PC memory (VICTORY_MEM_POOL_IN_PC=1, one copy), and the family still came. (b) is not in our views: both programs' address 0x1ff6718800 is the game's own, and no watched UAV covers it. (a) was open then (KILLED since by lane W; F24's 'favoured' is withdrawn, F25). One run settles it: the new VICTORY_WRITE_WATCH_AT (processor writers of that range, with presents) plus the watch keys in F24. No fix yet. Branch lane3/i2-frame (= lane3/i2-passes at 269c351), orch c0d7214 merged; gfx suite ok three times on 269c351 at idle priority (22:59, before run 26): 76 passed, 9 ignored. COUNT FAMILY DIAG READY 476e22b (F23 FIRST): the card-side read-back of 88's count rows and 89's records is built (F21's 02fb1c9, widened in 476e22b to every buffer home: run21b's records live in a custom heap of PC memory, where the processor's words at the title address are not the card's). SWITCH: VICTORY_WATCH_PROGRAM with the seven keys in F23 (x23 keys; no other change). On paper: no translator word lies inside any program's allocation (the bound is lds_size x 512 = 3,584; the words start at dword 896). The chain's other two LDS users (ClearRaster 48 bytes, WriteRasterClassificationResults 3,300) are bounded the same way. Each exchange syncs twice with a groupshared fence. So F19 closed that path. Run21b's x values are u32(ceil(a float sum near 2^30)), multiples of 128 (0x393CA880, 0x7AB23400, 0x3C827580, 0x7C311080). So the rows held words of about 1e8-1e9, float bits read as counts as in runs 16-18: other data in the rows (stale memory, or another pass's writes there). No fix: not shown. Branch lane3/i2-frame (= lane3/i2-passes at 476e22b), orch d24e8d0 merged; gfx suite ok three times on d1ea3aa (one commit before; watch tests ok on 476e22b; no cargo since: CARD-RUN up). ROW D DIAG READY 944f065 (F21 FIRST, then F22; F20 is the frame-time hand-back you already applied). Row D's records are made in the same frame by the game's shader-binning chain, which runs with ray tracing off: ClearShaderBins, the tracers, then GenerateShaderBinOffsets writes x = umax(ceil(count / s7)) and y += 1 per bin (F12, listings). y = 22 / 1 / 19 says the records were filled this frame or were never cleared. Both point at a word the offsets pass reads, which the watch could not see. NO FIX YET (no class shown). Diag built: the watch's card-side read-back (no new switch: VICTORY_WATCH_PROGRAM now copies card-memory entries on the card). One run, keys in F21. F22: run19's 17,628 MB shared segment = stream's staging 11,968 MiB (187 chunks, never given back: ours, and 12 GB of the machine's commit at the out-of-memory end) + mem's opened game pools ~5,500 (the game's) + ~170. Branch lane3/i2-frame (= lane3/i2-passes at 944f065), orch 85d8f4e merged; gfx suite ok three times on 944f065 at idle priority: 73 passed, 9 ignored. F20 READY fffaa8d (F20 FIRST): "card ms" is not card time. Run18's "card ms 1,390-1,600" adds every queue's submission brackets. The compute queues stand at the game's cell waits in parallel with the direct queue, and those gates are 5,584 of the 10,001 ms. So the waits are not the bulk of the frame. A world frame is 372-795 ms of issuing, the card done 209-356 ms past the present call, then 0.1-1.8 s with nothing issued, while the world was still streaming in. OURS IN MEMORY: stream keeps every 64 MiB staging upload chunk it ever made (173 = 11,072 MiB of PC memory, all of the shared segment's growth), and up to ~2 GB of tile-heap slack. Demotion is not shown either way. Diag built: <run>.worldpasses.tsv, shared-segment gauges each second, the card's own memory logged. One measuring run asked (keys in F20). PRIORITY: my builds ran at NORMAL priority (my idle wrapper did nothing). The last one, ~22:03-22:04, overlapped run 20 (CARD-RUN 22:02:41); its timing there is suspect. The final suite ran at idle (checked). Orch's note that three compilers died of out-of-memory as run 19 ended may be my builds: mine ran from ~21:40 at normal priority with -j 6. Branch lane3/i2-frame (= lane3/i2-passes at fffaa8d). Orch 17c4fab already holds the first F20 commit (a4525c5); the follow-up is 14100f7, five files over orch 9946c32: idle rows name the game's own queue waits and their signalling queue, the file is made anew per process, and mem logs the card's own memory. Orch 9946c32 merged; gfx suite ok three times on fffaa8d at idle priority: 71 passed, 8 ignored; mem's new test ok. A104 READY f1aa121 (F19 FIRST): a console program's LDS accesses are now bounded by its own allocation, never the translator's words after it. CS_CalcRasterClassificationListCounts (wave64, 3,300 bytes, rounded to 3,584) clears 4,096 bytes, and on our 32-lane host the last 512 landed in xlate's own wave64 exchange. XLATE CHANGE: the engine cache must be rebuilt (the source hash changes; x22 with lane I1's merge). Branch lane3/i2-passes, orch cac859b merged; gfx suite ok three times on f1aa121: 70 passed, 8 ignored; xlate lib on WARP: 404 passed, 10 ignored. A104: WRITER FOUND + DIAG READY a5bd351, NO FIX YET (F18 FIRST). The record writer is cascadeshadows_classify:CS_CopyShadowTileCounts (run16 pipeline 89): x = ceil(sum of a per-class count column x a factor), and 104's factor is 1.0. So 0x48AF2000 means the counts it summed held the float 358,656.0. Which input holds it is not in run16's log: one watch run, keys in F18 (watch lines now give a direct dispatch's group counts). Branch lane3/i2-passes, orch b50e2e3 merged; gfx suite ok three times on a5bd351: 67 passed, 8 ignored. RING SIZE READY bfefa2a (F17 FIRST): the host ring has no fixed size. Host chunks grow down from the top of the heap while the persistent slots, twins and gfx's own (from the bottom) leave room, up to the game's 108, and free top chunks go back. Includes 00d8711 (strays) and 8f94f0b (watch test). WARNING: orch 8d96957 "wip lane3/i2-passes" has the new ring.rs with the OLD views.rs (GameTokens has no room()): it does not build alone; take bfefa2a. Branch lane3/i2-passes, orch 8d96957 merged; gfx suite ok three times on bfefa2a: 67 passed, 8 ignored. RETIRE READY 8f94f0b (F16 FIRST): host ring chunks come back by the game's own rule. Site gfx_chunk_retired reads each retired record's chunk, token and takes; the host chunk is given back once that token has completed on its queue's fence (-1: at once), and kept if the game takes the record again. No list holds, no 10 s wait, no time limit. NEEDS two things from you: W's three patch lines, and ONE sites line, fence_table, in a new gfx.sites.txt (F16) (branch lane3/i2-passes, orch 605448b merged; gfx suite ok three times on 8f94f0b: 65 passed, 8 ignored). WORD VIEWS READY 7706c29 (F15 FIRST): runs 11/13 [0xFC000000, 1, 1] = the light probes' counter read through an R8G8B8A8_UNORM view we made for a title structured view of 4-byte elements: a 0xFF byte became 1.0 = 0x3F800000, times N*N/32 = 8 (N = 16). Such views are now typed R32_UINT (VICTORY_WORD_VIEWS_UNORM=1 = old). Includes RING READY 2f0816b (F14) and the watch at 512 words (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 7706c29: 61 passed, 8 ignored). RING READY 2f0816b (F14 FIRST): the host view ring no longer folds two live game chunks onto one host chunk. A host chunk is given per game chunk at its first use and taken back only once no list that bound it is left recording or on the card. VICTORY_RING_FOLD=1 = the old fold (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 2f0816b: 61 passed, 8 ignored). Not proven to be run10's cause: the stopped chain's own chunk had no live partner in the traces; see F14. RUN9: HYPOTHESIS KILLED + TEST f74d0b8, WATCH WORKS (F13 FIRST). A typed title view and its raw twin cover the same bytes (code and a WARP test). The watch printed 96 lines in run9 (the log is binary: grep -a). Next run: watch the light-probe chain, keys in F13 (branch lane3/i2-passes, orch 15df64d merged; gfx suite ok three times on f74d0b8: 52 passed, 8 ignored). A1: WRITER FOUND + DIAG READY 8478556, NO FIX YET (F12 FIRST). The record writer and its formula are read, but which input is wrong is not proven from the log; the diag VICTORY_WATCH_PROGRAM prints the inputs at the stall (branch lane3/i2-passes, orch 2c248e5 merged; gfx suite ok three times on 8478556: 52 passed, 8 ignored). Run line in F12.
 
 # Lane I2 round 3 hand-back (findings first, newest at the top)
 
 Branch `lane3/i2-passes` from `orch` 5710231. Nothing committed yet. Statements are marked verified (read
 here, with where) or inferred.
+
+## F27. Run32's range lines: what the two blocks show, and what the dropped barrier can and cannot explain (no code)
+- **What the bisect does to the question (verified, code: rangewatch.rs):** before every call of every
+  direct and compute list it puts a global barrier, sync all, UAV and copy-destination writes made
+  visible, then copies the block.
+  - So within a list, run32 had a full sync before every call. A reader that runs after its writer in
+    the same list could not see the old words in this run, whatever the game's own barrier did.
+  - **So run32 cannot show the dropped barrier's signature.** It is the run with that class held down.
+  - Caveat (inferred): the barriers' AccessAfter names copy source, UAV and copy destination, not
+    INDIRECT_ARGUMENT. Direct3D 12 does not promise the argument fetch sees the writes through it,
+    though on this card a sync-all barrier drains and flushes.
+  - **Facts against the barrier class here:** run32 ran 67 world frames, the longest yet. The stop
+    was on a compute list: GpuParticleUpdate:CS_UpdateParticles (194, a7541a2c), Console69 at
+    +0x7ff10860, [16742483, 1, 1], with the barriers in that list too.
+    - A writer on another queue is not ordered by barriers, only by fences and the game's cell waits.
+      So a compute-list stop with full barriers points at another queue's writer, or at no writer.
+    - Lane W's planner patch and lane I1's hold were in the same run, so the 67 frames are not the
+      barriers' alone.
+- **Range 1, the cascade records (verified, run32.log 65469-65783 and the second report at 89244;
+  pipelines by run32.pipelines.tsv and the x23 index):**
+  - Inside game list 97 (recording 19068), call 59, pipeline 87 = cascadeshadows_classify:
+    CS_ShadowUnifiedClearRaster (81935bbf), zeroes w16, w24, w144 and w152.
+  - Call 74, pipeline 89 = CS_CopyShadowTileCounts (d697dc71), writes w16 0x27a6 (class 2: 10,150
+    tiles), w24 0x37 (class 3), w144 0x17f (class 18) and w152 0x2c8 (class 19). The y and z words
+    stay 1.
+  - No other call of any list wrote the block. The last words the card copied are counts (second
+    report: class 2 0x2765, class 5 0x105). No float, no HUGE in this block.
+  - **The ~50 "BETWEEN LISTS" lines alternate between two frames' values** (0x2692 and 0x27a6 at w16).
+    That is the instrument's order, not writes: lists are compared in recording order, and the game
+    records lists on several threads and submits them in its own order. A list run before list 97 sees
+    the old frame, one run after it the new.
+  - Unexplained, and likely the instrument's: inside game list 73 (one recording, 2,000+ calls), the
+    slot before call 1735 (an indirect mesh dispatch, pipeline 1925) alone holds the new values;
+    1734's and 1736's hold the old ones.
+    - Range 2 flips at the same two calls, and two blocks cannot be rewritten together by one mesh
+      draw.
+    - I suspect that slot (list 73 is a list the game runs again, under lane I1's hold, or the mesh
+      path copies at another time). Not resolved: no code changed for it.
+- **Range 2, the ScreenProbes block (0x1fc660fe00; run25's record at +0x4fe0fee0 is w56) (verified,
+  the second report's change lines):**
+  - w56 (run25's record x) is cleared and regenerated by indirect_diffuse_lighting:CS_ClearRayBins
+    (218) then CS_GenerateRayBinOffsets (219) in cut list 36: 0x24d5 -> 0 -> 0x2159.
+  - **w64, the next record, is cleared and regenerated by sr_tracing:CS_ClearRayBins (855) then
+    CS_GenerateRayBinOffsets (852) three times in one frame on the direct queue**, each to its own
+    count:
+    - cut list 36: 0x1d -> 0 -> 0x8e;
+    - cut list 127: 0x8e -> 0 -> 0xc6;
+    - game list 89: 0xc6 -> 0 -> 0x26.
+  - w72 to w96 are cleared and set by sr_tracing:CS_Tiling_Clear (845) and CS_Tiling_Generate_Alpha
+    (844) in game list 89.
+  - **Compute-queue lists change w64 in the same frame:**
+    - cut list 142: 0 -> 0xc4 -> 0xc6, at water_shading passes 997 and 993;
+    - cut list 48: 0x8e -> 0, at WindNew:CS_PostProjection 1039, across a cut;
+    - game list 519: 0x8e -> 0 -> 0xc6, at ptfx lightAtlas 452, both indirect;
+    - the start of cut lists 204, 18, 205, 250, 114 and 10.
+    - The direct and compute queues run at the same time, so a change inside a compute list may be a
+      concurrent direct call: 0xc6 is also 852's value in cut list 127. The compute passes named are
+      not proven writers.
+  - **So (verified):** one record address carries several binning instances' records in one frame,
+    and its words change while lists of both queues run.
+    - On the console that is safe only in the game's order: each instance's reader before the next
+      instance's clear, across queues through its cell and fence waits.
+    - A reader that runs after the next instance's ClearRayBins or Generate reads a count that is not
+      its own: (0,0,1) or another instance's x.
+    - Run25's ScreenProbes x 520,580,705 is no ray-bin count of any instance here (w56 values are
+      about 0x2159). So run25's record held foreign words, as the cascade's floats and run22's sort
+      pairs did.
+- **The arming lines confirm the offsets (verified, run32):** both ranges are "home in PC memory" of
+  one resource, 0x2be564849c0: range 1 at +0x4c4dfc30, range 2 at +0x4fe0fe00. So the census's "+off of
+  its buffer" is the pool offset for the ScreenProbes record too, which F26 had only inferred.
+- **What the dropped barrier explains (lane S's a0200ba) (inferred):**
+  - A reader fetching its arguments before its writer's words land sees what the record held before
+    that writer: the record's earlier words. These are the clear's (0,1,1) or (0,0,1), or the previous
+    instance's or frame's counts. That fits run19's empty-bin records and a small-but-wrong x.
+  - It does not give words no frame of the writer writes:
+    - run24: 0x3E701FC0, 1.0 and 26.68 in CopyShadowTileCounts' records (it writes
+      `v_cvt_u32(v_ceil(...))`, integers);
+    - run22: (float key, index) sort pairs in PreRenderBegin's count buffer;
+    - run25: 520,580,705 in a ray-bin record.
+  - Those need another writer of that memory. The memory the game shares between passes, shown above
+    on two queues, is where one comes from: a pass of another subsystem writing an aliased range out of
+    the console's order.
+- **On "run24 voided":** F25's run24 reading did not rest on the program watch's card copies. With the
+  pool in PC memory, the processor's words at the stall are the memory the card reads.
+  - F25 named the one caveat itself: the card's caches might still have held the writer's words. That
+    caveat is what the dropped barrier makes real, so run24 no longer shows the write never landed.
+  - It still shows the reader got floats, and the barrier class cannot make those.
+- **Side effects of the instrument in run32 (orchestrator's counts):** Direct3D 1047 26,135 times and
+  one black world frame (present 2088).
+  - 1047 is the risk F25 named: the copies hold the pool's home as a copy source on both queues, so a
+    write on the other queue is refused.
+  - For a future bisect run: read through a second buffer over the same memory, so the game's home
+    keeps no state of ours. Not built.
+- **What would settle the shared-memory class:**
+  1. Run33 (lane S's fix, every watch off): if the float, sort-pair and foreign-count families still
+     come, the barrier was not their cause.
+  2. The bisect needs the execution order across lists to order its between-lists lines. That is each
+     list's queue and fence value at submission (passes.rs already has them in `Sub`). With it, a
+     between-lists change gets its queue and time, and the compute-queue writers above can be proven
+     or cleared.
+     - About 30 lines in rangewatch.rs and passes.rs. I build it on your word.
+
+## F26. Lane W's cut-view lead per family, and run30's write watch and ptfx bytes (no code; reading of runs 19-30)
+- **The cut lines (verified, the ten logs):**
+  - Runs 19, 21, 21b, 22, 24, 25, 26, 28, 29 and 30 each have exactly 24 lines "gfx: a buffer view of
+    N bytes ... over a home that holds M". In every run they are the same 12 views, twice each, with
+    the same N and M.
+  - Every address logged (runs 22 on) lies in the write-only placeholder area: run30 at 0x18b54de0000,
+    3,622,400 KiB; run22 at 0x248b7060000.
+    - The kept parts are at section 0 offsets 0x3c90000 to 0x277b0000 (+4.5 MB).
+    - Runs 19-21b log no address, but N and M are the same.
+  - **None lies in the write-only pool** (0x1f76800000, 2200 MiB, in PC memory in all ten runs).
+  - Every cut is logged (verified, lib.rs):
+    - `title_first` takes a view only when it fits its home, and every other buffer view goes through
+      `raw_span`, which logs the cut before cutting.
+    - A view the cache already holds is not made again, so each distinct cut view is logged when it is
+      made.
+- **The pool is not the area's memory (verified, mem card.rs):** with `VICTORY_MEM_POOL_IN_PC=1`, the
+  pool is its reserved range committed with VirtualAlloc. It is plain process memory, not section
+  pages.
+  - So no area address (those map section pages) reaches pool memory.
+  - A view at a pool address is over the pool's one region home, contiguous to the pool's end. Hence no
+    pool cut in any run.
+- **The area's sections:**
+  - mem makes one section per `XMemAllocatePhysicalPages` call (pages.rs `alloc`: "one section", its
+    number the push order) (verified, code).
+  - Run30's calls, in order (verified, log): 11,360 pages (710 MiB) flags 0x280; 2,960 pages (185
+    MiB) flags 0x280; 99,776 pages (6,236 MiB) flags 0x380. So section 0 is 710 MiB = 0x2C600000.
+  - The area's pages come from a 0x280 allocation (lane W r3m section 6). Every cut line's section
+    offset is below 0x2C600000.
+  - A home's byte is its section offset: the cut line itself prints "byte 0x258e0000 of it ... section
+    0 offset 0x258e0000" (verified).
+  - The census's "+off of its buffer" is the byte in the record's real buffer (`part_at`). So a record
+    at an offset above both 0x280 sections (710 and 185 MiB) cannot lie on an area page (inferred).
+  - More directly: the only lost writes are in the tails of the 12 cut views, and no cut view exists
+    outside the area.
+  - For two families the offset is verified to be pool base + off: the writer's title address.
+- **Per family: was the writer's unordered view cut before the record?**
+
+  | Family (run) | Record | Writer's view | Cut? |
+  |---|---|---|---|
+  | Cascade (21b, 24) | +0x4c4dfc30.. (pool 0x1fc2cdfc30) | ClearRaster/89 table 0 entry 61, Uav Raw at 0x1fc2cdfc30, 800 bytes (run24 watch lines, verified) | **No** (verified): a pool view, and no pool cut |
+  | Resolve (19; 30: +0x59c70500..+0x59c707a0) | +0x5987f470.. | 589 ClearShaderBins / 591 GenerateShaderBinOffsets, not watched | **No** (inferred): the offset is above both of the area's sections (710, 185 MiB), so not an area page; no cut outside the area |
+  | ptfx draw (19) | +0x7a2fcb3c | not named | **No** (inferred): as above |
+  | ptfx prerender (22) | +0x8040ef60 (pool 0x1ff6c0ef60) | PreRenderBegin table 0 entry 3, Uav Raw at 0x1ff6c0ef40 (run22 watch lines, verified) | **No** (verified) |
+  | ScreenProbes (25) | +0x4fe0fee0 | not watched | **No** (inferred): as resolve |
+  | Meshlet culling Console69 (29, compute list, site +0x248cdf5) | +0x35f8f80 | not watched | **Undecided:** 56 MB fits both the pool (0x1f79df8f80) and section 0 |
+
+  - For the meshlet record, if it is in the area, its section offset 0x35f8f80 lies in none of the 12
+    cut views' kept parts, so the logs cannot place it in a lost tail either.
+  - It is decided by lane W's cut-kind lines (the live resource each cut view lies in), or by the
+    F25 bisect's arming line for pool address 0x1f79df8f80 ("home in PC memory +off of <res>": the pool
+    if the offset is 0x35f8f80 there).
+- **So:** W's lead (records written through a cut view, read through the parts) does not explain the
+  cascade and ptfx-prerender families (verified), nor the resolve, ptfx-draw and ScreenProbes families
+  (inferred, from their offsets).
+  - W's area fix is still right for the area's own 12 views: screen-sized buffers, with 8,294,400 =
+    1920 x 1080 x 4.
+  - Those families need their writer named. That is the F25 bisect (`VICTORY_WATCH_RANGE`).
+- **Run30's write watch (verified, run30.log line 616):** the only line is "gfx: write watch: watched
+  address range armed at 0x1ff6718000, 8192 bytes (protection 0x4)". There is no writer line and no
+  first-writes line in 12 world frames (sec 94-107).
+  - So the processor wrote nothing into PreRenderBegin's entry 0 and its neighbour page.
+  - Caveat (prove the zero): the arming's VirtualProtect result is not logged. The unit test shows a
+    write there faults and is recorded in our process, but not that this run's pages were made
+    read-only. If the zero ever matters, the next build logs the protect result.
+- **Run30's ptfx bytes (verified: the 12 kept uses of 279b577b, pipeline 447, all alike; the pool is
+  PC memory, so these are the card's bytes):**
+  - Entry 0 (0x1ff6718800, Srv Structured of 8) holds (count, id) pairs this time: (0, 0x2000000), (0,
+    0x6000003), (0, 0xc00001c), (0x26, 0x1000001c), (5, 0x14000042), (3, 0x18000047), (0xa,
+    0x1c00004a), (0xc, 0x1e000054), (3, 0x2100000), (0x19, 0x6100003), then zero counts with ids.
+    These are not run22's (float key, index) sort pairs.
+  - Entry 3's records (0x1ff6c0ef40) are (0,1,1) three times, (1,1,1) seven times, then (0,1,1). That
+    is ceil(c / 64) of those counts, exactly PreRenderBegin's formula on real counts.
+  - So the chain was sound in run30, and the ptfx family did not come. Run30 stopped on the resolve
+    family instead (orchestrator's line: pipeline 781, +0x59c707a0, [88270125, 140, 1]).
+- **What it says about (a):**
+  - Nothing for it: the processor wrote none of the block, and the card's words were the writer's
+    counts.
+  - Lane W's code reading had already killed (a).
+  - Still not named: who wrote run22's sort pairs into the count buffer. It was not a cut view (the
+    pool views are whole) and not the processor in run30 (run22 had no watch). It did not come back in
+    run30, where the layout model and the release fix were in.
+- **No fix:** no family's writer is named yet. The F25 bisect names it on the next stop of any of
+  these families.
+
+## F25. Run24's cascade stop from the bytes, the indirect calls' sync, and the card bisect VICTORY_WATCH_RANGE (committed 1139910 and 7a902cd, merge 2266eff)
+- **The classes now:**
+  - (a), the game told too early that the card passed: **killed by lane W.** There is no early fence
+    or cell path: slot-72 values reach game memory only after the submission completes. F24's "(a)
+    open and favoured" is withdrawn; both F24 places say so now.
+  - (c), a card copy against a PC copy: out for runs 22 and 24 (one copy: `VICTORY_MEM_POOL_IN_PC=1`).
+  - Lane S holds the missing-barrier class (a UAV table write, then an indirect or other read, with no
+    barrier between).
+- **Names:** "88" and "89" are the program names F18-F23 used: 88 = CalcRasterClassificationListCounts
+  (72adc02d), 89 = CopyShadowTileCounts (d697dc71). Every other number below is run24's own pipeline
+  number (106 = ShadowRenderTiledMisc), and pipeline numbers change per run: in run24, pipeline 89 is
+  BalanceRTCost. The bisect prints the run's pipeline number with its programs in brackets, so read
+  passes by key.
+- **What the readers saw (the bytes):**
+  - Run 23 had no stall and no watch lines, so there is nothing to read there. Run 25 had no watch on.
+  - **Run 22, ptfx (verified, F24):** the count buffer held a sort's (float key, index) pairs, the same
+    in all 17 reports. No frame of a count writer writes those, so they are not an earlier frame's
+    counts (inferred).
+  - **Run 24, cascade (verified words; the pool was PC memory, so the processor's words are the
+    card's memory):**
+    - 89 ran. Its totals buffer (0x1fcccdfd00) holds class 1 = 0 and class 2 = 9,970, and the rows
+      (0x1fc91df540) hold its exclusive prefixes.
+    - At the stall, the records (0x1fc2cdfc30, 32 bytes a class) read (0,1,1) for class 0 and for most
+      classes from 2 up, including class 2, where 89 makes x = ceil(9,970) = 9,970.
+    - Classes 1, 10 and 12 hold float x words: 0x3E701FC0 (0.2345, read by 106 as 1,047,535,552),
+      0x3F800000 (1.0) and 0x41D56D00 (26.68). 89's x is `v_cvt_u32(v_ceil(...))`, an integer;
+      0.2345 is no ceil, so 89 did not store these.
+    - The rows were not re-zeroed afterwards, so this is not a whole ClearRaster pass again.
+  - **What that means (inferred):** a read running ahead of its writer would see the writer's
+    earlier words, but the write would still land, and memory after the stall would hold 9,970. It
+    does not. So either the block was rewritten after 89 (the (0,1,1) form plus floats), or 89's store
+    never reached this block. The one caveat: the card's own caches might still have held 89's words
+    when the processor read. The bisect reads through the card, so it settles this.
+  - **Where the writer is (verified order, signal 4243):**
+    - The window runs from cut list 97 mark 64 (89 = CopyShadowTileCounts, run24 pipeline 98) to cut list 8
+      mark 21 (pipeline 106, the stop). The numbers below are run24 pipelines (marks).
+    - Cut list 97: 92 WriteRasterClassificationResults (65), 95 SetDirectionalVisibleBuffer (66), then
+      the IrradianceCache passes 278, 277, 293, 275, 276, 293, 273, 280 (67-74).
+    - Cut list 128: no passes.
+    - Cut list 8, before 106: 589, 304, 302, 308, 553, 568, 576, 861 RaytraceShadows_Mixed, 283, 294,
+      271, 461, 462, 464, 463, 460, 298 RegisterShadowTraceRequests, 299 GenerateShadowTraceArgs,
+      294, 102.
+    - Also any other queue's lists in that time, the processor, and copies of ours.
+    - Only ClearRaster and 89 bind this block among the seven watched programs; the others in the
+      window were not watched.
+- **Do Console69 and ExecuteIndirect fetch with any sync after the writer's dispatch? No sync of ours
+  (verified, code):**
+  - `indirect::execute` handles all five shapes. Console69 is the same Direct3D 12 call with the real
+    signature, answered as a dispatch. Before the call it does only `states::read(args,
+    INDIRECT_ARGUMENT)` (and the same for a count buffer).
+  - `states::read` sends a transition only after a write the model knows. If the model holds COMMON
+    or a promoted read, it only records the promotion.
+  - The model learns writes only from copies (`states::write` is called by CopyBufferRegion,
+    CopyMemory, CopyResource, CopyTextureRegion and our uploads). It never learns of a draw's or a
+    dispatch's UAV writes, since root views and tables are not fed (the states.rs header, and the
+    grep of every caller).
+  - So after the writer's dispatch, the argument fetch is ordered only by what the game sends: its
+    slot-26 transitions, its slot-146 barriers (globals copied as they are), or an
+    ExecuteCommandLists boundary. Slot 69 (FlushPipelineX) is not overridden and is not called
+    (calls.tsv).
+  - Within one list, or between lists of one ExecuteCommandLists, the card may fetch the arguments
+    before the dispatch's writes are visible, unless the game's barrier orders them (inferred:
+    Direct3D 12's rule; whether the game sends one there is lane S's).
+  - Run24's 89 to 106 crosses cut lists 97, 128 and 8 under one signal.
+- **New diag (1139910): `VICTORY_WATCH_RANGE=<hex address>,<bytes>[;<hex address>,<bytes>...]`**
+  (rangewatch.rs; up to 4 ranges, 64 KiB each).
+  - On every direct and compute list, the card copies each range into a read-back slot:
+    - before every draw, dispatch, mesh dispatch and indirect call (`passes::call`, after every
+      skip), and before every copy (slots 68, 78, 79, 80);
+    - and at the list's start and close.
+  - Each copy sits between two global barriers. The first is sync all to copy, so every earlier
+    write is finished and visible. The second is copy to all, so the copy is finished before the next
+    call. So within a list, a change between two slots is the call between them.
+  - The home is the game's memory under the address, opened for the card if it is not yet
+    (`mem::home_covering`, read). So a block in the pool kept in PC memory is copied too: the
+    VICTORY_WATCH_PROGRAM copies found no home in that mode (0 "in PC memory" lines in run24).
+  - One line when it is armed: `gfx: watch range <addr> (<n> bytes): home in PC memory +<off> of <res>,
+    copied by the card before every call`. If it says `NO HOME yet`, nothing was copied.
+  - **At the stall (once a present, with the other stall lines):**
+    - `gfx: watch range <addr>: <k> copies by the card in the ring, <m> changes`, then each change in
+      order (the last 160).
+    - `changed by call <i> (<kind>, pipeline <p>) of list <name> (type <t>, recording <r>) at present
+      <n>: <count> word(s): w<j> <old>-><new>, ...` names the writer.
+    - `... (across the cut to <name>: ...)` means the change came at a sched cut. The lists that cut
+      waited for on other queues ran in between.
+    - `changed after list <name> began, before its first call` or `changed BETWEEN LISTS ...` means no
+      call of that list made the change: it was another queue's list, the processor, or ours. Between
+      lists, the comparison is with the previous copy recorded, of any list.
+    - `NOT COPIED YET by the card: list <name> ... from call <i>` shows where the card stopped.
+    - `last words the card copied (before call <i> of list <name>)` gives the words.
+  - **What it changes:** the barriers order every call of every list, and each copy reads the home
+    as a copy source (states.rs). So a list that only read the home can end a batch early
+    (`BATCH_CUTS`), and a later copy into the home adds a transition. Compare "gfx states:
+    submissions split" and "buffers moved to a read state" with run24.
+    - **If the family does not come with the bisect on, that is a result too:** a missing sync between
+      writer and reader (lane S's class). Then run once with the range on a block no pass shares, to
+      see whether the barriers alone hide it.
+  - It costs frame time (two barriers and a copy a call). The read-back ring is 64 MiB, reused oldest
+    first: about 43,000 calls with the two ranges below (1.5 KiB a call), several world frames.
+  - Tests: `rangewatch::tests::the_card_names_the_call_that_changed_a_watched_range_on_warp` (debug
+    layer on, as by default) and `rangewatch::tests::parse_takes_ranges`.
+    - The home is game memory opened as a heap with one buffer over it, as mem makes the pool's PC
+      memory. Two dispatches and a copy write the block: (0,1,1), then the float 0x3E701FC0 into word
+      1, then 0x77 by a copy.
+    - Each change is named by its call (1 dispatch, 2 dispatch, 3 copy) with old and new words, and
+      the last words are [0, 3e701fc0, 1, 77].
+    - A range with no home reports 0 copies. No Direct3D error.
+- **Fixed after the advisor's read (commit 7a902cd):**
+  - The first barrier named render-target and depth accesses on a direct list. The debug layer refuses
+    that (error 1331: a global barrier cannot express a layout change). The stopped lists are all
+    direct, so the run would have been wasted. Now both list types name UAV and copy-destination
+    writes only, the only ways a buffer is written.
+  - The test runs on a direct list and on a compute list.
+  - Our timestamp writes into game memory at a list's close (slot 72's stamps resolved into PC memory
+    the card writes, `resolve_stamps`) have a slot of their own: "call k (our timestamp writes into game
+    memory)". So class (d)'s stamps are named, not blamed on the game's last call. Our other deliveries
+    (copy_outs, stream write-backs) run outside game lists and show as a between-lists change.
+  - Each change line carries the pipeline's programs: "pipeline <n> [<programs>]".
+- **The run (the run24 build plus this; keep `VICTORY_MEM_POOL_IN_PC=1` and `VICTORY_PASS_TIMES=1`,
+  since the stall report and the programs in brackets come from the pass records, as in runs 22-24):**
+
+      VICTORY_WATCH_RANGE=0x1fc2cdfc30,800;0x1fc660fe00,512
+      VICTORY_WRITE_WATCH_AT=0x1fc2cdfc30,800
+
+  - **Untested risk:** each copy reads the pool's home as a copy source on both queues. A game copy into
+    the pool on one queue while the other holds it in a read state could raise error 1047 (lane S's
+    class). Check the d3d-messages for 1047 in this run.
+
+  - **The ranges:**
+    - Range 1 is the cascade's 25 records: pool +0x4c4dfc30, the same in runs 21b and 24 (verified).
+    - Range 2 is run25's ScreenProbes record (+0x4fe0fee0) with the 224 bytes before it and the 288 from its start.
+    - Pool base 0x1f76800000 (runs 22-25, verified). That range 2's "of its buffer" is the pool from
+      its base is inferred. The arming line's "+<off>" checks it.
+    - Leave VICTORY_WATCH_PROGRAM off: its copies add syncs of their own.
+  - **How to read it, cascade family:**
+    - Record c is words 8c to 8c+2: class 1 x is w8, class 2 is w16, class 10 is w80, class 12 is w96.
+    1. In the stopped frame, find the change whose brackets hold d697dc71 (CopyShadowTileCounts; its
+       pipeline number is the run's own). It should set w16 to 9,970 (0x26f2).
+       - **If no change line with d697dc71 ever writes integers here,** that program's store never
+         reached this block. I then trace its record address on our side (the s[4:5] + 0x7a0 base).
+    2. The first change after it that sets w8 to 0x3e701fc0 (or w16 back to 0) names the writer: call,
+       pipeline and programs, list, queue type. Give me that line.
+       - A named call is the writer only if one of its views covers the block. I check that against
+         the call's UAVs before naming the pass.
+    3. If the line is a BETWEEN LISTS, after-list-began or across-the-cut one, no call of that list
+       wrote it. Then the write watch lines decide it:
+       - a processor writer: the game or ours, by place;
+       - no processor writer: another queue's list (the stall lines' lists of the other queue at that
+         present), or one of our late deliveries (class (d): copy_outs, deliver_stamps, stream
+         write-backs, read-back maps).
+       - Caveat: the write watch does not see writes through another view of those pages.
+  - **ScreenProbes family:** the same reading, on the record the HUGE call read.
+- **No fix built:** the writer is not named yet, and a guess would be the stopgap the rules forbid.
+
+## F24. Run22's third family (ptfx prerender): the mechanism to the word, and the classes (a), (b), (c) (committed 775a1bd, merge 269c351)
+- **The record (verified: run22.log 78022, the watch lines 75128-75370, listing b069fe3aa7910a369fb11026b5bee07b):**
+  - PreRenderSprite (pipeline 445) on compute cut list 197 reads "+0x8040ef60 of its buffer" =
+    0x1ff6c0ef60 (the buffer is the write-only pool, base 0x1f76800000). That is record 1 of
+    PreRenderBegin's table 0 entry 3 (UAV raw at 0x1ff6c0ef40).
+  - **PreRenderBegin (64 threads) per emitter i < 512:** if bit i of entry 2's mask is set, record i at
+    entry 3 + 32 i = (ceil(c / 64), 1, 1), where c = dword 0 of element i of entry 0 (stride 8).
+  - Entry 3 holds [0x2000000,1,1], [0x2F78E39,1,1], [0x2F98E39,1,1], [0x2FAAAAB,1,1],
+    [0x2FB8E39,1,1], [0x2FC38E4,1,1]. These are exactly ceil(c / 64) of entry 0's dword 0s:
+    0x80000000, 0xBDE38E39, 0xBE638E39, 0xBEAAAAAB, 0xBEE38E39, 0xBF0E38E4. The stop's 49,778,233
+    = 0x2F78E39 = ceil(0xBDE38E39 / 64).
+  - **Entry 0, at 0x1ff6718800 (4 KiB), is not counts.** It is (float key, index) pairs: (-0.0, 0),
+    (-1/9, 1) ... (-8/9, 8), then (3.87e6, 0x11), (.., 9), (.., 0x10) ... with keys descending. That is
+    a sort's output of about 25 entries. It is the same in all 17 stall reports.
+  - **GpuParticleUpdate:CS_DrawBatch** reads the same address as its table 1 entry 2, also as counts:
+    element s6 by `s_buffer_load_dwordx2`, dword 0 tested against 0 (listing
+    d79a431994fbd4c6b10a3879acff9d53). So two programs of the game name 0x1ff6718800 as a per-batch
+    count buffer.
+- **Order on the card (verified, the stall's list):** compute cut list 197 runs the GpuParticle passes,
+  then DrawBatch (mark 29), GpuSorting_Sort (30), Flip (31), LightModeData_Reset (32), PreRenderBegin
+  (33), FetchWaterTintData (34), PreRenderSprite (35, where the card is).
+- **The classes:**
+  - **(c) card copy against PC copy: OUT for run22 (verified).** Run22 had `VICTORY_MEM_POOL_IN_PC=1`
+    (log line 47: "write-only pool 2200 MiB at 0x1f76800000 in PC memory, opened for the card"). The
+    pool is one copy, so the indirect call reads the bytes its writer wrote, and the family came anyway.
+    It also makes the watch's processor words the card's bytes: 89's running prefixes (0x400, 0x800,
+    0xc00 ...) are visible at 0x1fc91df540.
+  - **(b) two addresses on one range, or a cut view: not in our view layer for this record.** Both
+    programs' title address is the game's own (the watch reads it from the game's view tables).
+    - No watched UAV covers 0x1ff6718800. The nearest, DrawBatch's sort-key UAV (table 1 entry 12,
+      0x1ff662c800, 409,600 bytes), ends 0x88000 below, and its pairs have another form
+      (key, 0x18000000 | id).
+    - Not yet known: whether an unwatched pass's UAV (Sort, Flip, LightModeData_Reset) reaches it on
+      our side but not on the console's.
+  - **(a) the game told too early that the card passed: open then; KILLED since by lane W (F25), so "favoured" is withdrawn.** The write-only
+    pool is processor-writable, write-combined memory (protect 0x2404, line 48), and a 25-entry (key,
+    index) list with keys -i/9 reads as processor-built. A processor write there for a later frame,
+    while the card still has this frame's PreRenderBegin to run, gives exactly this.
+  - What it says about the four families: the shape is the same (a record's inputs hold another
+    buffer's data). Here the other data is a sort list in a count buffer. A shared class would be (a)
+    or (b); the run below tests both on one address.
+- **New diag (committed with this): `VICTORY_WRITE_WATCH_AT=<hex address>,<bytes>`** (writewatch.rs).
+  - The range, page-aligned outward, is made read-only at the first table bound. Every processor write
+    there faults once: the writer is recorded and the page is opened for one step, as the view-table
+    watch does.
+  - The lines, each second and at the end: "gfx: write watch: watched address range writer <addr>
+    (game+off | ours | other) xN" and "... first writes: <address> by <instruction> at present <n>; ..."
+    (the first 64).
+  - The card's writes do not fault. So bytes that change with no processor writer were written by the
+    card.
+  - Each page keeps its cache bits (the pool is write-combined).
+  - Test: `writewatch::tests::the_address_range_records_its_writes_with_their_place`.
+- **The run (same build otherwise; keep `VICTORY_MEM_POOL_IN_PC=1`, so the range is the card's
+  memory and the processor's at once):**
+
+      VICTORY_WRITE_WATCH_AT=0x1ff6718800,4096
+      VICTORY_WATCH_PROGRAM=2430276f80e661cee9d17d75c3e54faa,7eb8a546934b4cb4a3480017455edb79,cf7b4b6f133d01c3f0bec55178652823,c3763a4db6e2543ec5834805d36bcaec,279b577bd18a654b5c7851962fca9209,e220f118f7e9239ec1146e986d720921,30ff3ca6a96a7b8937ebfd23526da769
+
+  (DrawBatch, GpuSorting_Sort, Flip, LightModeData_Reset, PreRenderBegin, InitFrameCompute,
+  UpdateTotalParticleCount.) The read-back (orch c0d7214) now copies before each use in PC memory too.
+  - First check the "armed at 0x1ff6718000" line, and that PreRenderBegin's table 0 entry 0 is still at
+    0x1ff6718800 in the watch lines. If the address moved, the watch line gives the new one for the
+    next run.
+  - **Processor writers in the range, with presents a frame or more ahead of the card's** (the frame
+    line's present against the card's): class (a). Then I trace which fence, cell or token the game
+    waited on before writing, and how we answered it.
+  - **No processor writer**, and the read-back shows counts before DrawBatch but pairs before
+    PreRenderBegin in the same frame: a card pass between wrote them (Sort, Flip or Reset).
+    - If that pass's UAV line covers 0x1ff6718800 in the game's own range, the game shares that memory
+      in time, and the order on our card is wrong (a sync or a split list).
+    - If it does not, our write lands outside its view: class (b), ours.
+  - **No processor writer and pairs already before DrawBatch:** written by an earlier pass or frame.
+    The before-copies of each watched program narrow it.
+- **No fix built:** the class is not shown.
 
 ## F23. The count family is back (run21b): the card-side read-back, the LDS audit, what the values say (committed 476e22b)
 - **The stop (verified, run21b.log 58766-58772):**

@@ -3,3 +3,9 @@
 # The two calls of the graphics heap's chunk pool pop: after each, mem places the chunk in the card ring.
 mem_chunk_pop_a 0x4e9b49c 5 bc8e2153d2e781d6 call-hook  # X-248, X-249: call of the pool pop (in the refill)
 mem_chunk_pop_b 0x50b898c 5 043dece394befb8c call-hook  # X-248, X-249: call of the pool pop (the second taker)
+# The write-only placeholder area's planner picks a record's pool pages one at a time from a turning cursor; mem picks
+# one run of the pool's pages for it instead (same pages, same aliasing), so a record is contiguous in its section.
+# Verified by the orchestrator 2026-11-28: the 91 bytes +0x2473fff..+0x247405a are the picker loop alone (bytes
+# 41 39 fc 73 .. 39 f1 75 a5), every register is kept by the inline call, and the code after it writes rdi, r15, rax,
+# rdx and rcx before reading them.
+mem_area_pages 0x2473fff 91 8691eb34e1648d0c inline-call mem_area_pages r13 r14 rsi rbx  # B-01.14, X-71: the placeholder area planner's page pick (lane W r3m)
