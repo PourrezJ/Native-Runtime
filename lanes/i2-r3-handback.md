@@ -1,9 +1,178 @@
-WORD VIEWS READY 7706c29 (F15 FIRST): runs 11/13 [0xFC000000, 1, 1] = the light probes' counter read through an R8G8B8A8_UNORM view we made for a title structured view of 4-byte elements: a 0xFF byte became 1.0 = 0x3F800000, times N*N/32 = 8 (N = 16). Such views are now typed R32_UINT (VICTORY_WORD_VIEWS_UNORM=1 = old). Includes RING READY 2f0816b (F14) and the watch at 512 words (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 7706c29: 61 passed, 8 ignored). RING READY 2f0816b (F14 FIRST): the host view ring no longer folds two live game chunks onto one host chunk. A host chunk is given per game chunk at its first use and taken back only once no list that bound it is left recording or on the card. VICTORY_RING_FOLD=1 = the old fold (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 2f0816b: 61 passed, 8 ignored). Not proven to be run10's cause: the stopped chain's own chunk had no live partner in the traces; see F14. RUN9: HYPOTHESIS KILLED + TEST f74d0b8, WATCH WORKS (F13 FIRST). A typed title view and its raw twin cover the same bytes (code and a WARP test). The watch printed 96 lines in run9 (the log is binary: grep -a). Next run: watch the light-probe chain, keys in F13 (branch lane3/i2-passes, orch 15df64d merged; gfx suite ok three times on f74d0b8: 52 passed, 8 ignored). A1: WRITER FOUND + DIAG READY 8478556, NO FIX YET (F12 FIRST). The record writer and its formula are read, but which input is wrong is not proven from the log; the diag VICTORY_WATCH_PROGRAM prints the inputs at the stall (branch lane3/i2-passes, orch 2c248e5 merged; gfx suite ok three times on 8478556: 52 passed, 8 ignored). Run line in F12.
+RING SIZE READY bfefa2a (F17 FIRST): the host ring has no fixed size. Host chunks grow down from the top of the heap while the persistent slots, twins and gfx's own (from the bottom) leave room, up to the game's 108, and free top chunks go back. Includes 00d8711 (strays) and 8f94f0b (watch test). WARNING: orch 8d96957 "wip lane3/i2-passes" has the new ring.rs with the OLD views.rs (GameTokens has no room()): it does not build alone; take bfefa2a. Branch lane3/i2-passes, orch 8d96957 merged; gfx suite ok three times on bfefa2a: 67 passed, 8 ignored. RETIRE READY 8f94f0b (F16 FIRST): host ring chunks come back by the game's own rule. Site gfx_chunk_retired reads each retired record's chunk, token and takes; the host chunk is given back once that token has completed on its queue's fence (-1: at once), and kept if the game takes the record again. No list holds, no 10 s wait, no time limit. NEEDS two things from you: W's three patch lines, and ONE sites line, fence_table, in a new gfx.sites.txt (F16) (branch lane3/i2-passes, orch 605448b merged; gfx suite ok three times on 8f94f0b: 65 passed, 8 ignored). WORD VIEWS READY 7706c29 (F15 FIRST): runs 11/13 [0xFC000000, 1, 1] = the light probes' counter read through an R8G8B8A8_UNORM view we made for a title structured view of 4-byte elements: a 0xFF byte became 1.0 = 0x3F800000, times N*N/32 = 8 (N = 16). Such views are now typed R32_UINT (VICTORY_WORD_VIEWS_UNORM=1 = old). Includes RING READY 2f0816b (F14) and the watch at 512 words (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 7706c29: 61 passed, 8 ignored). RING READY 2f0816b (F14 FIRST): the host view ring no longer folds two live game chunks onto one host chunk. A host chunk is given per game chunk at its first use and taken back only once no list that bound it is left recording or on the card. VICTORY_RING_FOLD=1 = the old fold (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 2f0816b: 61 passed, 8 ignored). Not proven to be run10's cause: the stopped chain's own chunk had no live partner in the traces; see F14. RUN9: HYPOTHESIS KILLED + TEST f74d0b8, WATCH WORKS (F13 FIRST). A typed title view and its raw twin cover the same bytes (code and a WARP test). The watch printed 96 lines in run9 (the log is binary: grep -a). Next run: watch the light-probe chain, keys in F13 (branch lane3/i2-passes, orch 15df64d merged; gfx suite ok three times on f74d0b8: 52 passed, 8 ignored). A1: WRITER FOUND + DIAG READY 8478556, NO FIX YET (F12 FIRST). The record writer and its formula are read, but which input is wrong is not proven from the log; the diag VICTORY_WATCH_PROGRAM prints the inputs at the stall (branch lane3/i2-passes, orch 2c248e5 merged; gfx suite ok three times on 8478556: 52 passed, 8 ignored). Run line in F12.
 
 # Lane I2 round 3 hand-back (findings first, newest at the top)
 
 Branch `lane3/i2-passes` from `orch` 5710231. Nothing committed yet. Statements are marked verified (read
 here, with where) or inferred.
+
+## F17. Run15's stop (54 of 54 host chunks live): the ring sized by the heap's room (committed 34b9a60, merge bfefa2a)
+- **(1) What run 15 shows (verified, run15.log totals lines; live = given at first use - given back):**
+
+  | When | Given | Given back | Live |
+  |---|---|---|---|
+  | present 1922, before the world | 984 | 983 | 1 |
+  | present 1977, the first world frame (120.9 s) | 1,074 | 1,022 | **52** |
+  | present 1980, the stop (161 s) | 1,249 | 1,215 | ~34 |
+
+  - Chunks are retired in the world: about 30 a 5 s, with 1,224 retirements and 1,195 given back by
+    161 s. The live count still reaches 54 within each world frame.
+  - The stop line said "54 of 54 live, 0 retired not complete (0 coming)". So 54 were truly live: no
+    token was pending.
+  - Peak lines 1 to 54: the climb from about 3 to 54 runs between log lines 21872 and 32552, the first
+    world frame.
+- **Slots written per chunk (inferred; the slot map does not count per chunk yet):**
+  - "inlined descriptor copies (the game's six sites)" grows about 150,000-180,000 a world frame
+    (43,560 at present 1922 to 604,617 at 1980). These copies write ring slots, and they are not all
+    of the writes.
+  - That is about 20 full chunks a frame. With 2 to 3 frames between a chunk's take and its token, that
+    comes to about 50 live. So **live chunks are mostly full**: the context fills a chunk in order
+    before it takes the next (X-249).
+  - So (3), mapping by slot, would save little and is not built. If the next run's peak shows chunks
+    far from full, say so and I build it.
+- **(2) The size (the fix):**
+  - Host ring chunk h sits at host slots [top - (h + 1) x 8,192, top - h x 8,192), from the top of the
+    1,000,000 down.
+  - Everything below (persistent slots, twins, gfx's own, null slots) still takes from `next` and checks
+    it against `ring_base()`. That is now top - (chunks in the ring) x 8,192.
+  - A chunk is added only when every chunk in the ring is live and `next` is below the new boundary
+    (`GameTokens::room`). The new count is published first, then `next` is read. The bottom's takes are
+    SeqCst `fetch_add` followed by the boundary check, so the two never cross: a Dekker pair.
+  - A free chunk at the top goes back (shrink) when it comes free, so the bottom can grow into it.
+  - At most 108 (the game's own count, X-715). The game takes at most 106 at once (X-249).
+  - What it gives now: 1,000,000 less the bottom's high-water mark. At run 15's stop that was about
+    122,600 persistent, plus the twins taken past the spares, plus gfx's own: about 200,000 (inferred:
+    `next` is not logged). That leaves about 97 chunks, against the 54 to 60 a world frame needs.
+  - If even that is not enough, the stop line says so with the counts. "the host ring cannot grow to N
+    chunks: ... reach host slot S" names where the bottom stands.
+  - There is still no shared slot and no time limit.
+- **(4) Twins of word views (answered; not changed):**
+  - A typed R32_UINT word view is read two ways. Typed readers (`buffer_load_format_x` becomes kind-10
+    `bufferLoad` on the slot's own view) need a typed view. Raw readers (every untyped access, scalar
+    loads, atomics) read the raw twin.
+  - One slot for both needs the translator to lower typed loads and stores of 32-bit one-channel formats
+    to raw byte accesses at run time, by the facts. That is an xlate change plus a cache bump. D3D12 does
+    not define a typed access through a raw view.
+  - Live twins at run 15's stop were about 52,000 (80,179 taken, 28,363 back): about 6 chunks' worth. A
+    help, not the limit, so not done. Say if you want it as the next step.
+- **The oddity, "card ms median" 26,000-28,000 in 10-16 s frames (verified, host/meter.rs and
+  stamps.rs):**
+  - `meter::card` **adds up** every completed submission's bracket (our timestamp before and after the
+    game's lists) across all queues in that frame. A bracket includes time the queue sits at a wait
+    inside it.
+  - In the world frames the four compute queues each hold one cut list that waits 4 to 8 s for the
+    direct queue (the "a submission took" lines). At sec 140: 4,621 + 8,285 + 8,259 + 4,130 = 25,295 ms,
+    plus the direct queue's, about 26,700.
+  - So it is queue-bracket time summed over parallel queues, not busy card time. The per-frame card
+    figure would need the busiest queue's bracket, or the direct queue's alone, to mean frame time.
+    That is lane A's meter; not changed here.
+- **What to read in the next run:**
+  - "host ring grown by a chunk" and "shrunk".
+  - The peak lines: now "a new peak of N (C in the ring, at most 108)".
+  - No STOP "more live game ring chunks", and no "host ring cannot grow" lines (if there are, they give
+    the bottom's slot).
+- **Tests (WARP):** `the_ring_grows_by_room_and_shrinks_from_the_top`:
+  - grown one at a time;
+  - no fourth over the bottom's room, so the take waits for a coming token and gets that chunk;
+  - a free top chunk goes back;
+  - a free chunk below a live one stays;
+  - the lowest free chunk is taken first.
+
+  The other ring and retire tests are unchanged.
+
+## F16. Run14's ring waits: host chunks come back at the game's retirement token (committed 87bb9ba, ddcba0e, 00d8711, 8f94f0b)
+- **Why run 14 waited (inferred from its counters; the last count lines of run14.log):** 30,241 holds
+  taken against 30,166 let go, and 119 takes that waited.
+  - A hold is let go only through a list's submission completing or the list being reset. Lists that
+    are executed again without a reset, or never reset, kept theirs, and 29 takes found every host chunk
+    held.
+  - That rule was ours, not the game's. It is gone.
+- **The rule now (lane W's w-r3e section 1, read in full; X-249, X-251, X-256, X-715):**
+  - A game ring chunk gets a host chunk at its first write or bind, as before. Its 8,192 slot-table
+    entries are written then.
+  - **`gfx_chunk_retired`** (new export, dll "site", `fn(returned, rcx, rdx, r8, r9)` as `hooks_after`
+    calls it) walks r8's records by +0x38. For each it reads +0x10 (the chunk's address in the game's
+    view table), +0x18 (the record's own token, not r9) and +0x24 (its count of takes).
+  - **Token -1:** the host chunk is given back at once.
+  - **Any other token:** the chunk is kept pending until the token has completed on its queue's fence,
+    the same 56-bit wrapped compare the pop makes (`(completed - value) & 2^55 == 0`). Then it is
+    given back.
+  - **If the record's take count changed** (the game took it again), it is live again and keeps its
+    host chunk. The count is checked twice: before and after the slot map is cleared.
+  - Retired chunks are swept at each retirement and at any take that finds no host chunk free.
+  - **The fence:** `[[fence_table + 8 x queue byte] + 0x10]`, read only if it is a fence the game has
+    signalled through one of our queues. `queue_signal` now notes each fence's largest signalled value.
+    Then gfx's own `GetCompletedValue` gives its completed value.
+  - **No time limit.** A take with no host chunk free waits (0.5 ms steps) only while some retired
+    chunk's token is "coming", that is, its value has been handed to a queue, so the card will complete
+    it. A token for a flush not yet made is never waited on, so a thread cannot wait on its own flush.
+  - **With nothing coming and every host chunk live: a real stop** (no "went on", AGENTS.md). Before it,
+    one log line: "no host ring chunk for game chunk g: L of 54 host chunks live, R retired not
+    complete (C coming)".
+  - **Strays:** a look-up can give a host chunk to a game chunk the game has not taken again since its
+    chunk came back (the record's take count unchanged). Such a give is counted ("given to a game chunk
+    the game has not taken again") and given back at the next sweep, so dead chunks cannot fill the 54.
+    The stop's line names the stray count.
+  - A new log line at each new peak: "host ring chunks live: a new peak of N of 54". The next run thus
+    gives the real live count.
+- **Does the whole ring fit instead? No (verified, run14.log counters):**
+  - Persistent game slots given a host slot: 122,968. Twins given 249,706, given back 180,449: about
+    69,000 live. gfx's own reserve: 65,536.
+  - That is about 257,000, against the 115,264 a whole 884,736-slot ring leaves of 1,000,000 (refused
+    above that; your probe). So 54 host chunks are shared by token.
+  - The game takes at most 106 at once (W, X-249). At the stops, 19 to 23 were seen live (F14, a lower
+    bound). If more than 54 are ever truly live, the stop says so with the counts.
+- **Two things you add (outside the tree, which I may not write):**
+  1. W's three lines in `sites\gfx.patches.txt`, as written in w-r3e-handback.md section 2. Their target
+     is `gfx_chunk_retired`, the export this commit adds.
+  2. A new file `sites\gfx.sites.txt`, read by `views::site` (the same form as mem.sites.txt):
+
+         # gfx.sites.txt: game addresses gfx reads at run time (game-derived; outside the tree).
+         # One per line: <name> <address> # <ledger id>: <what>
+         fence_table 0x1468929d0 # X-256 (lane W r3e): per queue byte, an entry whose +0x10 is that queue's game fence (the pop's completion test reads it)
+
+     Without it the log says "no fence_table in sites gfx.sites.txt". Then only -1 retirements come
+     back, and the stop with its counts follows.
+- **What to read in the next run:**
+  - "game ring chunk retirements seen (gfx_chunk_retired)": must be above 0, or the patch lines did not
+    take.
+  - "given back at their game chunk's retirement token" and "given back at once (-1)": the chunks
+    returning.
+  - "retired ... taken again ... (they keep their host chunk)".
+  - "takes that waited for a retired chunk's token": a few are fine.
+  - The "new peak" lines.
+  - The counter "retirement tokens whose queue's fence is not one the game signals": a few early on are
+    fine (a next-flush token can come before that queue's first Signal). Growing means the fence table
+    entry is not the queue's signalled fence: tell me which queue byte (its log lines name it).
+  - "Retired records whose chunk is no ring chunk's start" with 0 retirements seen means r8 is a list
+    head, not the first record (lane W's text does not pin which). Tell me, and the walk starts at
+    [r8 + 0x38].
+  - No STOP "more live game ring chunks than host ring chunks".
+  - The frames should come steadily, not in bursts 22 s apart.
+- **Known limits (inferred):**
+  - The game may pop the head record on another thread after its retire call returns and before the
+    hook reads the take count. The hook then notes the new count, and can give back a chunk that is
+    live again. Closing that needs a pop notice from mem's pop hooks.
+  - Follow-up, not this change: twin spares still come back on a present count (`SPARE_AFTER` = 3),
+    the class just removed for chunks.
+  - The watch test read 512 words past a 100-word vector (my 7706c29) and failed once. Fixed with a
+    long enough buffer.
+- **Lines changed:** views/ring.rs (rewritten: `Tokens`, `retired`, `sweep`, `give_back`, `reached`; holds,
+  LRU and the 10 s wait removed). views.rs (`bound` without holds, `site`, `signalled`, `fence_of`,
+  `GameTokens`, `chunk_retired`, `walk`). lib.rs (the export, `views::signalled` in `queue_signal`, the
+  `list_reset` hook removed). `VICTORY_RING_FOLD=1` still brings back the fixed fold.
+- **Tests (WARP):** `views::ring::tests`:
+  - `live_game_chunks_never_share_a_host_chunk`
+  - `a_host_chunk_comes_back_at_its_retirement_token` (-1 at once; a token not complete kept, then
+    given to the next taker at completion; lost until written)
+  - `a_chunk_taken_again_keeps_its_host_chunk`
+  - `a_take_waits_for_a_coming_token`
+  - `tokens_compare_in_56_bits`
+  - `a_stray_give_goes_back_at_the_next_sweep`
+
+  And `views::retire_tests::the_retired_list_is_read_from_the_records`: fake records in the game's
+  layout, the +0x38 walk, a non-ring chunk left out, a loop ended at the limit.
+  - Not run on WARP: the folded wiring and the game's fence table. The harness's ring fits whole, and
+    the stop path ends a test.
 
 ## F15. Runs 11/13 (pipeline 255 light probes' GatherVBuffer, [0xFC000000, 1, 1]): a structured view of words made RGBA8_UNORM; fixed (committed 3758a71, watch 7706c29)
 - **(1) The programs (verified, x20 shader\index.tsv; run11.log line 58512, run13.log likewise):**

@@ -1,0 +1,3 @@
+# gfx.sites.txt: game addresses gfx reads at run time (game-derived; outside the tree).
+# One per line: <name> <address> # <ledger id>: <what>
+fence_table 0x1468929d0 # X-256 (lane W r3e): per queue byte, an entry whose +0x10 is that queue's game fence (the pop's completion test reads it)
