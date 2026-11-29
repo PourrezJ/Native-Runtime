@@ -1,13 +1,102 @@
-CARD RUN WANTED 05238fb: two runs of this worktree. First with `VICTORY_LAYOUTS` unset (off): it should match run 1 (lanes1: 1334 ×2, 1047 ×8, 1417 ×2, no fix-up lines). Then with `VICTORY_LAYOUTS=1`: read the 1334 rows; the "gfx layouts: no fix-up before" lines with their reasons; the counters `gfx layouts: fix-ups not sent` (UNSURE), `PC lists submitted behind a queue wait` (HELD), `fix-up lists put before a list`, and `subresources moved by a fix-up list`; and 725. Each tsv row is a class: its list's name is readable only in that class's first three `d3d12 ERROR 1334` log lines.
+CARD RUN WANTED 5bf6c6b: one run of this worktree with `VICTORY_LAYOUTS=1`, and one with it unset. Read rows 725 and 726 (expect 0 in both runs) and the counter `mem: buffers asked at an address inside a texture's home` (TEXTURE_UNDER_BUFFER; it now counts the draw path's binds there too). Then read rows 1334, whose list names are in the first three `d3d12 ERROR 1334` log lines of each class, and the game's crash at `game_scarlett_master.exe+0x23cf683`, if it comes again.
 
 # Lane S, round 3b: own texture moves, moves across queues, legacy texture barriers, buffer entry forms
 
 No open question.
 
-Citations follow the same convention as `s-r3-handback.md`. Microsoft's "Enhanced Barriers" spec
-is cited by section and paraphrased. Debug-layer texts are quoted from tests. Each statement is
-marked **[verified]** or **[inferred]**. The probes (cases 0-152) are at
-`scratch\port\lanes\s-r3-probes.rs.txt`.
+## 000. LATEST: the card run of 05238fb with the model on (s-on)
+**Branch `lane3/s-layouts2` at `5bf6c6b`** (merged with orch 2c248e5):
+- `20dfd8b`: mem, the 725/726 fix and its test.
+- Then the merge with orch.
+
+### 725 and 726: the cause, in mem's draw-path lookup **[verified: code and test]**
+- **IA binds go through one function.** Slot 47 (IASetIndexBuffer) and slot 48 (IASetVertexBuffers)
+  translate each address in `card_address` (lib.rs), which asks `mem::gpu_at`.
+- **Where the zero comes from.** `gpu_at` answers a registered home's `gpu`. For a texture that is
+  0: a texture has no card address, as `Entry::new` records it. So a game buffer view placed
+  inside a texture's home came back as card address 0, with the game's size, and that is error
+  725 (726 for a vertex view).
+- **Nothing else gives a zero.** An address with no home goes to the sink buffer, and logs
+  "a buffer bound at ... has no home". s-on has no such line, so the zero did not come that way.
+  The other way is a game view whose own address is 0, which `card_address` passes on as 0.
+- **mem already had the class rule, but only in `home_covering`.** gate4g: "a texture's home is no
+  buffer's: a buffer the game places in the rest of a texture's allocation is the memory under
+  it." `gpu_at`, the fast path for binds, did not follow it.
+- **Not lane W's `Keep` replay** **[verified, sched.rs]**:
+  - `k47` and `k48` store the game's own view by value;
+  - `replay` sends it through the table's entry under them, which is slot 47's and 48's own hook;
+  - so it takes the same `card_address` lookup again. It cannot turn a nonzero game address into
+    0 except by that same lookup.
+  - The model's splits cut no list. They only divide ExecuteCommandLists.
+- **Not the model alone** **[verified, logs]**: 725 is in gate6i, gate6k, gate6n, gate6r,
+  gate6t2 and gate6v2. Those are 11:43-13:34 on 2026-11-28, before round 3 (6be6f67, 17:40). It is
+  absent from runs 1 and 8.
+- **Why it varies from run to run is not proven** **[inferred]**. It depends on which game
+  addresses hold a texture's home when the game binds there. That changes with streaming and
+  timing, and the model changes the timing.
+- **The fix, in `mem::gpu_at`:**
+  - a texture's entry (INNER or OUTER) is passed over, and the lookup answers the memory under it
+    (the region's, via `region_home`), counted as `TEXTURE_UNDER_BUFFER`, as `covering` does;
+  - a home with no card address is never answered;
+  - where there is no memory under it, the answer is None, so gfx binds the sink buffer and logs
+    the no-home line.
+  - Root views (lib.rs, the other caller) already dropped a 0 answer. They now get the memory under
+    the texture too, instead of the sink.
+- **Test** (`card_reads_of_pc_memory_are_counted_by_class`, mem): a 256×256 texture's home is set
+  inside a region, and `gpu_at` is asked inside it.
+  - **Red on the present code:** `a buffer bound inside a texture's home gets a card address:
+    Some((0, 261888))`. That is card address 0 with a size, 725's shape.
+  - **Green:** a nonzero card address, contiguous to the region's end.
+- **With lane I1's 2c248e5** (TEXTURE_BASES): only `find` consults it. `gpu_at`'s texture case uses
+  `region_home`; its other case uses `home_for`, whose texture answers are now filtered out. So no
+  zero comes back either way.
+
+### The 16 × 1334: the game's own barriers, the same class as runs 1 and 8 **[verified: log lines]**
+- **All 16 are one class on one texture**, 0x1D7A36549B0: 2560×1440, format 19 (R32G8X24, depth
+  with stencil, two planes), flags 0x2 (depth). This is from `7a5f97c`'s fix-up lines.
+- **The barrier is the game's own.** It is sent from SHADER_RESOURCE while the layer holds
+  DIRECT_QUEUE_GENERIC_READ (layout 19). The three readable lines name 'game list 54 type 0' twice
+  and 'game list 12 type 0': game lists, not fix-up lists. The model sent nothing wrong here.
+- **The same class without the model:**
+  - run 8 (off): 6 on a texture with the same shape (sent SR, held DIRECT_QUEUE_GENERIC_READ, on
+    'cut list 63' and 'game list 69');
+  - lanes1 (run 1): 2.
+  - By rate it is not doubled: s-on has 16 over the 12 world presents 3806-3818 (1.3 a present),
+    run 8 has 6 of this class over 4 (4257-4261, 1.5 a present).
+- **Where it comes from** **[inferred]**: the game moves the depth texture into layout 19 (the
+  console passes 0-30 through: `console_layout`), and a later list names SR as its before. The
+  console checks neither.
+- **What the model did with it:**
+  - where the order was known, it fixed this class: fix-ups 19→6 before 'game list 80', 'game list
+    74' and 'cut list 28', both planes, with no error on those fix-up lists;
+  - the 16 are on lists it held back because their place in the layer's order was not known (2,660
+    withheld, 5,622 lists behind a queue wait).
+  - That is the rule part 0 set: a fix-up that may be wrong is not sent.
+- **Not fixed here.** A fix that does not depend on the order would make the game's two read
+  layouts on this texture one layout. That needs the exe's reason for 19 on a depth texture, a
+  ledger fact I do not have. I propose it as the next step, not as part of this hand-back.
+
+### The run's end
+- s-on ended in the **game's crash**, not a card stop: "CRASH access violation (0xc0000005) at
+  game_scarlett_master.exe+0x23cf683 ... (nobody handled it)", exit 139.
+- Before it, one read-back "did not finish the copy in 10 s". Run 8 had the same read-back line.
+- Whether a buffer the card read at address 0 led to it is **not proven**. A bind at card address
+  0 makes the card read from address 0, and the fix removes that.
+
+### Suite results at `5bf6c6b`
+Run one after another at idle priority, alone on the machine **[verified]**:
+- `cargo build --profile diag -p app`: builds.
+- **Default environment, three times:**
+  - gfx 52 passed ×3;
+  - stream 70 passed ×3;
+  - mem 39 passed in runs 2 and 3. **Run 1 exited with code 3** ("test exited abnormally"), with
+    `a_released_home_does_not_stall_a_lookup_from_the_release_hooks_lock_holder` running and no
+    test failed. That is mem's intermittent exit 3, reported in earlier rounds. That test does not
+    call `gpu_at`, and the fix takes no new lock.
+- **`VICTORY_LAYOUTS=0`:** gfx 52 passed.
+- **`VICTORY_LAYOUTS=1`:** stream 70 passed.
+
+---
 
 ## 00. LATEST: your four questions on the revert (runs 6 and 7)
 **Branch `lane3/s-layouts2` at `05238fb`** (merged with orch 7c0bd22):
@@ -149,14 +238,27 @@ diag -p <crate> --offline -j 6`) **[verified]**:
   - stream 70 passed in runs 1 and 3;
   - **run 2 FAILED**: `card::tests::a_range_lands_on_the_card_and_becomes_its_home` at card.rs:2943,
     "a job begun before a newer send is dropped at its finish", left 2.
-- **The stream failures are not the model's** **[inferred]**:
-  - that test reads the process-wide counter `STALE_JOBS`, which other card tests running in
-    parallel also hit;
-  - an earlier run with the model off failed in the same test (card.rs:2950, the same counter's next
-    assert). That run shared the processor with another suite, so it is not counted above;
-  - neither card.rs nor wire.rs is changed on this branch.
-  - At `0b0e34c` stream failed 2 of 3: that card.rs counter assert, and wire.rs:1030's wall-clock
-    limit ("2751 ms" against 160).
+- **Stream, six more runs each, alone on the machine** **[verified]**:
+  - model off (default): 5 of 6 passed. Run 1 FAILED in
+    `wire::tests::handed_conversions_pass_the_gate_in_order` at wire.rs:1030, the wall-clock limit
+    ("218 ms" against 160);
+  - model on (`VICTORY_LAYOUTS=1`): 5 of 6 passed. Run 6 FAILED in
+    `card::tests::the_window_is_one_card_buffer_filled_at_arrival` at card.rs:2857
+    (`window_filled(base) && !window_filled(base + 3 * TILE)`).
+  - Totals over the clean runs: off 1 of 9 failed, on 2 of 9.
+- **Not the model's** **[inferred]**:
+  - stream fails with the model off as well;
+  - the three tests that failed are in card.rs and wire.rs, which this branch does not change;
+  - none of them reaches the read-backs, `own_move` or `layout_order` (card.rs's only uses of gfx
+    are `castable_formats`, `card_mark` and `release_after_recorded`);
+  - they depend on process-wide counters (`STALE_JOBS`) or wall-clock limits under parallel tests at
+    idle priority.
+  - At `0b0e34c` stream failed 2 of 3: the card.rs counter assert, and wire.rs:1030 ("2751 ms").
+- **The off suite was off** **[verified]**: `VICTORY_LAYOUTS=0 cargo test -p gfx texture_layouts
+  --nocapture` passes and prints none of its "layouts ..." lines, so the test returned at its
+  switch check.
+- `host`'s verdict table does not name the counter whose text changed (`NO_ACCESS_KEPT`)
+  **[verified, grep]**.
 - The app builds (`cargo build --profile diag -p app`).
 
 ---

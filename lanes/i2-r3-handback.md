@@ -1,9 +1,157 @@
-TWINS READY 9b0cc94 (F11 FIRST: structured title views raw in their own host slot, twins given back; branch lane3/i2-passes, orch 4622301 merged; gfx suite ok three times on 9b0cc94: 50 passed, 8 ignored).
+RUN10 LEAD (INFERRED, PROOF IN PROGRESS, F14 FIRST): the host VIEW RING folds 108 game chunks onto 54 host chunks (game chunk k = host chunk k mod 54); run10 counts 7157 host chunks taken by another game chunk within two presents (105 at present 4259, 1012 at 4262, 4530 at 4266, 7157 at 4267; first at present 4256, the first in-world present; run8 158, run9 12923). Lists in flight then read the other chunk's views: a counter view reads other data. RUN9: HYPOTHESIS KILLED + TEST f74d0b8, WATCH WORKS (F13 FIRST). A typed title view and its raw twin cover the same bytes (code and a WARP test). The watch printed 96 lines in run9 (the log is binary: grep -a). Next run: watch the light-probe chain, keys in F13 (branch lane3/i2-passes, orch 15df64d merged; gfx suite ok three times on f74d0b8: 52 passed, 8 ignored). A1: WRITER FOUND + DIAG READY 8478556, NO FIX YET (F12 FIRST). The record writer and its formula are read, but which input is wrong is not proven from the log; the diag VICTORY_WATCH_PROGRAM prints the inputs at the stall (branch lane3/i2-passes, orch 2c248e5 merged; gfx suite ok three times on 8478556: 52 passed, 8 ignored). Run line in F12.
 
 # Lane I2 round 3 hand-back (findings first, newest at the top)
 
 Branch `lane3/i2-passes` from `orch` 5710231. Nothing committed yet. Statements are marked verified (read
 here, with where) or inferred.
+
+## F14. Run10 (game list 80, pipeline 587 shadowmask:CS_TraceShadowRays_Checkerboard, [0xBE9A1A9A, 1, 1]): first lead
+- **The writer runs right before the reader, in the same recording (verified, run10.log trace and the
+  console listing 26e6ddb2...):** game list 80 = 579 GenerateShadowMasks_HairOnly, 581
+  GenerateShadowMasks_Checkerboard_NoHair, **583 SetShadowMaskIndirectArgs (1x1x1)**, 587
+  TraceShadowRays (ExecuteIndirect), 583 again, 584 DenoiseShadowMaskLDSPacked (ExecuteIndirect), 923.
+  583 writes only x: **x = (typed element 4 of its table entry 0) / d**, d = 1 or 2 from a cbuffer flag
+  (dword 0x88 of the persistent table's entry at +0x1640). y and z are not written. So a float-looking
+  x means 583's input view read other data, either a counter overwritten or a view pointing elsewhere.
+- **Lead (inferred, being proven from the stall traces now): our host view ring aliases live chunks.**
+  - views.rs `set_view_ring`: the game ring is 108 chunks of 8,192 slots and the host ring 54 (the
+    3080's 1,000,000 slots). Game chunk k = host chunk k mod 54, on the stated assumption that the chunks
+    in flight never share one.
+  - `RING_REUSED_SOON` counts a host chunk taken by another game chunk within two presents: **7157 in
+    run10** (all in the 12 world presents), 12923 in run9, 158 in run8. That is about 50 owner flips
+    per host chunk per present: both game chunks of a pair are written in the same present. A list in
+    flight then reads the other chunk's views (and twins), so any table entry can name another
+    buffer. That gives a different job each run, after a few good frames.
+  - Not game memory: the game recycles its own chunks on its fence (X-715). The fold is ours.
+- Proof (the stall traces' table handles against handles 54 chunks apart) and the fix follow below.
+
+## F13. Run9: the typed view and its twin cover the same bytes; the watch works; the next keys
+- **(1) "No watched program line" (verified, run9.log):** the lines are there: **96** "watched program"
+  lines, printed once a present. run9.log holds binary bytes, so plain `grep` answers only "binary file
+  matches". Use `grep -a "watched program" run9.log`. No diag fix needed.
+- **What run9's watch shows for the A1 chain (verified, run9.log):**
+  - 584's s8 (bins cleared) = **16386** = 585's s9 (bins read); s7 = 32. So the clear covers every bin
+    585 reads.
+  - The count arrays are the same addresses in all three programs: 584 table 0 entries 2/4, 585 table 1
+    entries 0/1, and 855 table 1 entries 11/15 are at **0x1fd0440450** and **0x1fd004d6c0**. Their first
+    64 words are all zero. The records (0x1fd007d6f0, 0x1fd0470480) agree too and hold [0, 0, 1].
+  - 585's table 0 entry 36 (116-byte elements): word 0 is 0xffc01000 or 0xffc00800, so >> 22 = 1023, a
+    record index far past the 363 records (inferred: a "no record" marker).
+  - So the binning chain's views and constants agree. Nothing there explains the run8 size. The stop
+    has moved on to the light probes.
+- **(2) The hypothesis "the own typed view and its raw twin cover different bytes": killed (verified,
+  lib.rs).**
+  - A typed title view is made only when `title_first(off, left, elem, n, false)` holds:
+    off % elem == 0. Its FirstElement = off / elem, so it **starts at byte off**.
+  - Its twin (`raw_twin`): rem = off % 16, first = (off - rem) / 4, n = (rem + bytes).div_ceil(4), and
+    t244 = rem. Every raw access is twin byte (rem + x), that is title byte **off + x**. Same start, same
+    bytes, for any off that is a multiple of 4.
+  - Console formats whose PC element size differs: elem is the title format's own size
+    (`buffer_elem`, `format_bytes`), and the typed view's FirstElement is in those elements. The twin
+    counts bytes. They meet at byte off whatever the size.
+  - The two exceptions, both counted and neither on the light-probe chain in run8's contract:
+    - **Typed views off their element line** (off % elem != 0, **25 in run8**) are made raw:
+      remainder set, raw view. A typed `bufferStore` through a raw view is not defined in D3D12. If one
+      of the 25 is cleared by `buffer_store_format_*`, the clear may not land. Not proven to touch any
+      pass.
+    - **A twin is not made when off % 4 != 0** (TWINS_OFF_LINE). Raw readers of that slot then read
+      the slot's own view.
+  - **The test (committed f74d0b8, `buffer_views_in_the_programs_form`, WARP):** slot 11 is an R32_UINT
+    typed UAV from byte 20 (FirstElement 5, 4 bytes past a 16-byte line). Its twin is from byte 16 with
+    remainder 4. A typed clear (`RWBuffer<uint>` c[0..4] = 0) runs through the own view. Then
+    `InterlockedAdd(rem + 4i, i + 1)` runs through the twin, with a UAV barrier between them. Both views
+    read back **[1, 2, 3, 4]**, and the neighbour words 4 and 9 keep their bytes. Mutation check: with
+    the adds 4 bytes off, the test fails ([0, 1, 2, 3, 0, 10]).
+- **Latent bug noted (inferred, not hit):** `pc_format(0)` gives R8G8B8A8_UNORM. So a title view with
+  format UNKNOWN and stride 4 has format size = stride, and `title_buffer_form` makes it typed RGBA8 UNORM
+  instead of structured. Its raw readers are fine (through the twin), but a typed reader would get
+  normalised bytes. Run8's contract has no typed reader of such a view. It is worth a one-line guard
+  (UNKNOWN is never typed) when someone is in lib.rs.
+- **(3) Next run: watch the light-probe chain (keys verified in x20 shader\index.tsv):**
+
+      VICTORY_WATCH_PROGRAM=0abc99875cae058372e4ef51ce818e71,bf2fb1b07e277c4044effbf401eec1b7,58436eebb10ae53d744b6ed2c3f5703a,fddf2431db64cb7230295f4a2929b16d
+
+  These are indirect_light_probes: CS_Primary_GenerateArgs (writes the record: x = counter x N^2/32),
+  CS_Primary_Schedule (adds to the counter), CS_Primary_GenerateSchedulerDispatchArgs, and
+  CS_Primary_GatherCopy (pipeline 257, the stop). What to read in the stall's "watched program" lines:
+  1. GenerateArgs: the counter words. They are typed elements 4, 5, 7 and 10 of its table 0 entry at
+     +0x0, inside the first 64 words printed. N is cbuffer dword 0x588 of its table 0 entry at +0x280.
+     A counter near 0x3400B330 x 32 / N^2 is the bad one.
+  2. Schedule's and GenerateSchedulerDispatchArgs' entries at the same address: do they all name the
+     same counter bytes, and does anything clear them each frame? If the counter's view is one of the 25
+     typed views made raw, the typed clear is the cause, and the fix is to clear it through the raw
+     form.
+  3. The cbuffer dword 0x588 is past 64 words. If N is needed I widen the dump for that entry. Say so.
+- **Lines changed:** tests.rs (slot 11 and modes 2-4 of the test program), views.rs (`twin_remainder`,
+  test only). No gfx logic change, no cache bump.
+
+## F12. A1 (run8: game list 50, pipeline 412 prop_batch:CS_RaytracingResolve, [0x07FFF800, 50, 1])
+- **The chain in game list 50** (run8.pipeline-uses.tsv + x20 index.tsv, verified; names right since
+  X-724):
+  584 shader_binning_utils:CS_ClearShaderBins -> 855 sr_tracing:CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+  -> 585 shader_binning_utils:CS_GenerateShaderBinOffsets -> 587 CS_ClearShaderBinCoordCounts -> 586
+  CS_GenerateShaderBins_Tiled -> one indirect RaytracingResolve per material (835 signs, 714
+  standard_dirt_cutout, 1013 weapon_standard, 653, 832, 816, 785, 412 prop_batch, ...). All read
+  records 32 bytes apart in one buffer (+0x59c71a40 ...).
+- **How the records are made (console listings read in full, verified):**
+  - **584 ClearShaderBins** (wave64, 64 threads): for i < s2, record i = **(0, 0, 1)** (raw, 32 i, at its
+    table +0x20 and +0x60), so every [0, 0, 1] in the ring is an empty bin's record, as the console
+    has it. For i < s8 the typed count arrays (+0x40, +0x80) are zeroed (`buffer_store_format_xyzw`).
+    Elements 0 and 1 of +0x0 are zeroed too.
+  - **855** (wave32) traces with `image_bvh64_intersect_ray` (the console's own BVH walk) and adds
+    `s_bcnt1(exec)` (at most 32 a wave) into bin v5 of its table 1 entries 11 and 15 (bind: uav
+    structured 4: bytes 4 i through the twin). **A bin's count is at most the number of rays** (about
+    2 million at 1080p), whatever the hits are.
+  - **585 GenerateShaderBinOffsets** (wave64, 64 threads; s6..s9 its root constants 0..3): for bin
+    i < s9 with count c = typed +0x20[i] (`buffer_load_format_x`, the slot's own typed view) not 0, the
+    record index is r = (dword 0 of element i of table 0 entry 36, structured of **116** bytes) >> 22, or
+    s6-1 / s6-2 for the last two bins. Then `buffer_atomic_umax` record r's x with **ceil(c / s7)** and
+    `buffer_atomic_add` 1 to its y. So **y = the number of bins on that record (50 here) and x = the
+    largest ceil(count / s7) among them**. No clamp. The prefix sums are wave64 scans (permlanex16,
+    readlane 31/63, exec_hi), but they feed only the offsets, not x or y.
+- **What that says about [0x07FFF800, 50, 1] (inferred, by arithmetic):** some bin on record 24 had a
+  count of about 0x07FFF800 x s7 (s7 = 32: about 0xFFFF0000), far above any ray count. 855's increments
+  cannot make that. So the count word was **not zero before 855 added** (old bytes: a bin 584 did not
+  clear, i >= s8, or a clear through a view that did not land), **or 585 read it from other bytes**
+  (its typed view at table 1 entry 1). 714's [33510720, 1, 1] and 1013's [103324498, 5, 1] are the same
+  shape on other records. The [0, 0, 1] records between them were cleared and had no counted bin.
+- **The run8 lead classes, checked against this chain (verified, run8.log):** the only contract lines
+  on 584/585/586/587/855 are three "a view-address word with no buffer view's address behind it (0
+  given)" on **855**, user dwords 13, 15, 20 (Other 257 = a view's address, low half). Those are the
+  BVH roots its `image_bvh64_intersect_ray` walks. With VICTORY_RT_OFF=1 there is no structure, so the
+  root is 0 and the walk reads title memory at 0 (zeros). It ends: 855 finished. No "off the 16-byte
+  line", "fewer bytes", "root view with no home" or "across homes" line names these pipelines. Typed
+  views made raw (the remaining off-line form after F11): **25** in all of run8. So none of the counted
+  classes is shown to touch this chain; the wrong input is not proven.
+- **RT off and the resolve's size (the question asked):** the resolve's x is a bin's ray count / s7,
+  and each ray adds at most one per wave lane into one bin, so **with no structures the size is still
+  bounded by the rays**: at most ceil(rays / s7) groups, e.g. about 65,000 for 2 million rays and s7 =
+  32. That is slow but finite. Misses or hits on zero nodes change which bin, not how many. **The
+  console** always has its structures built. Its counts are bounded the same way, and 584 zeroes them
+  first. So a sane size needs only zeroed counts at the start and the right bytes read; RT off cannot
+  produce 0x07FFF800.
+- **The diag that proves which input (committed 84d5fd4, watch.rs):** `VICTORY_WATCH_PROGRAM=<key>,...`
+  keeps, at every use of a watched program, the title address and byte count of every table entry its
+  bind file reads, plus its root constants. The stall report prints them once a present, with the
+  first 64 words at each address read by the processor: the pool is in PC memory, so these are the
+  bytes as the card left them. For A1 run with
+
+      VICTORY_WATCH_PROGRAM=576d10e9c26f868a9ffad6308577f4fc,919fa8da66a6eee03bbca04385f0fc36,c9ba3fca4be44945f4e11152311c0059
+
+  (584, 585, 855), and read in the stall report's "watched program" lines:
+  1. 585's root constants: s9 (bins) against 584's s8 (bins cleared) and s2 (records cleared). If s9 >
+     s8, bins past the clear keep old bytes: the cause.
+  2. 585 table 1 entry 1 (the counts it reads) and 584 table 0 entries 2 and 4 (the counts it zeroes),
+     plus 855 table 1 entries 11 and 15 (what it adds to). The same address? If yes, the words of the
+     bins whose record is 24 (585 table 0 entry 36, dword 0 of each 116-byte element, >> 22). A huge
+     one there is the bad count. If the addresses differ, the views do not meet: the cause.
+  Words past the first 64 are not printed; if the bins on record 24 lie further in, say so and I widen it.
+- **Fix:** none built, because I could not show the class from run8. When the watch lines show it,
+  either a clear-range or root-constant fault (the constants' places, X-720) or two views of one
+  array that do not meet, the fix goes there.
+- **Lines changed in gfx:** watch.rs (new), lib.rs (`mod watch`), engine/contract.rs (`watch()` at the
+  top of `check`, run at every use whatever the contract switch), passes.rs (`stall` prints the watch
+  once a present). Test: `watch::tests::a_watched_use_reports_its_entries_words`.
 
 ## F11. The host view heap: structured views need no twin slot; twins are given back (committed 9b0cc94)
 - **Why it ran out (verified, run7.log counters, largest values):** "host slots given to raw twins" 432,722
