@@ -3,3 +3,5 @@
 fence_table 0x1468929d0 # X-256 (lane W r3e): per queue byte, an entry whose +0x10 is that queue's game fence (the pop's completion test reads it)
 output_size 0x14a9438cc # X-727: the output size, width then height (gfx_output_size writes it; gfx_output_scale reads the height)
 view_ring_chunk 0x14a943910 # X-715 (lane I2 F32): u32 the view ring's chunk bytes, then u32 its chunk count (copied from the settings block +0x158: 0x20000, 0xD8)
+output_buffers 0x14a94390c # X-730: the presented surfaces' count (a word; the settings' +0x154 at start)
+output_format 0x14a9438dc # X-730: their format (a byte; the settings' +0x124)

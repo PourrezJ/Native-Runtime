@@ -8,6 +8,11 @@ P="/c/Claude/Victory 30FPS Playable/scratch/port"; N="${TREE:-/c/Claude/Victory 
 L="/c/Claude/Victory 30FPS Playable/logs/native"; PM="/c/Claude/tools/presentmon/2.6.0/PresentMon-2.6.0-x64.exe"
 run="$1"; secs="${2:-420}"; shift; shift
 F="$P/CARD-RUN"
+# The machine must be the run's own (run 44: void, launched while two lanes ran their gates; the marker
+# tells lanes a run is on, this tells the launcher lanes are building). Refuses and names what it found.
+busy=$(tasklist 2>/dev/null | grep -i -E "^(cargo|rustc|link|pixrecords|pixtool|WinPixEngineHost|victory-native-run|(gfx|mem|stream|host|xlate|sys|app)-[0-9a-f]{16})\.exe" | awk '{print $1}' | sort | uniq -c | tr '
+' ' ')
+[ -n "$busy" ] && { echo "NOT STARTED: the machine is in use: $busy"; exit 3; }
 # Only a GAME holds the card: our own runner, or an old-layer or reference runtime started with "run"
 # (their translate and shaders jobs do not touch the card and must not hold a run up).
 game() { tasklist 2>/dev/null | grep -qi "victory-native" && return 0; powershell -NoProfile -Command "if (Get-CimInstance Win32_Process -Filter \"Name='victory.exe'\" | Where-Object { \$_.CommandLine -match ' run ' }) { exit 0 } else { exit 1 }" 2>/dev/null; }
@@ -46,7 +51,8 @@ env VICTORY_UNWRITTEN=continue VICTORY_LISTEN=1 VICTORY_MISSING_PROGRAMS=skip VI
     timeout "$secs" ./target/diag/victory-native-run.exe $GAME_ARGS >/dev/null 2>"$L/$run.stderr.txt" &
 gp=$!; sleep 6; wpid=$(tasklist 2>/dev/null | grep -i "victory-native-run" | awk '{print $2}' | head -1)
 # The owner's order (2026-11-28): the game runs at above-normal priority, never the launching shell's (a background shell is below normal).
-powershell -NoProfile -Command "Get-Process victory-native-run -ErrorAction SilentlyContinue | ForEach-Object { \$_.PriorityClass = 'AboveNormal' }; (Get-Process victory-native-run -ErrorAction SilentlyContinue | Select-Object -First 1).PriorityClass" 2>/dev/null | tr -d '' | sed 's/^/game priority: /'
+powershell -NoProfile -Command "Get-Process victory-native-run -ErrorAction SilentlyContinue | ForEach-Object { \$_.PriorityClass = 'AboveNormal' }; (Get-Process victory-native-run -ErrorAction SilentlyContinue | Select-Object -First 1).PriorityClass" 2>/dev/null | tr -d '
+' | sed 's/^/game priority: /'
 # (run 26: the process vanished with no crash line and no Windows report) the process's real exit status, read
 # through a handle taken while it lives, and what it wrote to its standard error.
 [ -n "$wpid" ] && powershell -NoProfile -Command "\$p=Get-Process -Id $wpid -ErrorAction SilentlyContinue; if (\$p) { \$null=\$p.Handle; \$p.WaitForExit(); 'exit status 0x{0:x8}' -f \$p.ExitCode }" > "$L/$run.exitcode.txt" 2>&1 &
