@@ -69,3 +69,8 @@ in shared code that every lane's gate run meets was fixed or diagnosed by each l
   BEFORE you start.
 - The side session "Open-world game PC architecture" keeps the file tidy; the orchestrator closes a line when the
   fix is in orch.
+
+## Briefs are files (the watcher, 2026-11-29)
+Every brief the orchestrator sends is also written to `briefs\<lane>-<round>.md` (the same text, amendments added to
+the same file), so it survives a restart and can be read against the plan and the other lanes' work. A lane works from
+the file; if a message and the file differ, it asks.
