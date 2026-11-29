@@ -15,6 +15,7 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 pub mod affinity;
+pub mod audio;
 pub mod com;
 mod crt;
 pub mod fault;

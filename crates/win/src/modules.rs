@@ -138,6 +138,7 @@ pub fn written() -> &'static [(&'static str, usize)] {
             ("CoTaskMemAlloc", crate::com::CoTaskMemAlloc as *const () as usize),
             ("CoTaskMemFree", crate::com::CoTaskMemFree as *const () as usize),
             ("CoCreateInstance", crate::com::CoCreateInstance as *const () as usize),
+            ("PropVariantClear", crate::audio::PropVariantClear as *const () as usize),
             ("CoCreateGuid", crate::com::CoCreateGuid as *const () as usize),
             ("StringFromGUID2", crate::com::StringFromGUID2 as *const () as usize),
             ("BCryptOpenAlgorithmProvider", crate::system::BCryptOpenAlgorithmProvider as *const () as usize),

@@ -4,8 +4,9 @@
 //! written here is what these calls themselves keep and answer on Windows, which needs none of
 //! that: per thread, how often COM was initialized and in which model (it decides S_OK, S_FALSE
 //! or RPC_E_CHANGED_MODE), and task memory, which is the C allocator's. Making an object
-//! (CoCreateInstance) answers for a class as Windows does where it is not installed: no class
-//! is registered here.
+//! (CoCreateInstance) knows one class, the sound endpoint enumerator (`audio.rs`); for every
+//! other class it answers as Windows does where a component is not installed: no class is
+//! registered here.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -76,17 +77,21 @@ pub const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
 pub const E_POINTER: i32 = 0x8000_4003u32 as i32;
 
 /// CoCreateInstance for code built for Windows (the game's import): there is no class store on
-/// Linux, so no class is registered, and the answer is Windows' own for a component that is not
-/// installed: REGDB_E_CLASSNOTREG, with the out pointer null (E_POINTER where there is none).
-/// Each class asked is said once on the error stream, so a run names what the game looked for.
-/// (The runtime's own crates have their CoCreateInstance in `facade`, which makes the one object
-/// they use, the audio endpoint enumerator, for Rust callers only.)
+/// Linux. The one class made is the sound endpoint enumerator (CLSID_MMDeviceEnumerator, see
+/// `audio.rs`), asked through `iid`. Every other class is not registered, and the answer is
+/// Windows' own for a component that is not installed: REGDB_E_CLASSNOTREG, with the out
+/// pointer null (E_POINTER where there is none). Each such class is said once on the error
+/// stream, so a run names what the game looked for. (The runtime's own crates have their
+/// CoCreateInstance in `facade`, for Rust callers only.)
 #[no_mangle]
-pub unsafe extern "win64" fn CoCreateInstance(clsid: *const [u8; 16], _outer: *mut c_void, _context: u32, _iid: *const [u8; 16], out: *mut *mut c_void) -> i32 {
+pub unsafe extern "win64" fn CoCreateInstance(clsid: *const [u8; 16], outer: *mut c_void, _context: u32, iid: *const [u8; 16], out: *mut *mut c_void) -> i32 {
     if out.is_null() {
         return E_POINTER;
     }
     unsafe { *out = std::ptr::null_mut() };
+    if !clsid.is_null() && unsafe { *clsid } == crate::audio::CLSID_MMDEVICE_ENUMERATOR {
+        return unsafe { crate::audio::create_enumerator(outer, iid, out) };
+    }
     if !clsid.is_null() {
         static SAID: std::sync::Mutex<Vec<[u8; 16]>> = std::sync::Mutex::new(Vec::new());
         let c = unsafe { *clsid };
