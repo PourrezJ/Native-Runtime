@@ -43,13 +43,13 @@ pub fn traversals(code: &[u8], wave64: bool) -> Result<Vec<(Site, Option<&'stati
 
 #[cfg(test)]
 mod tests {
-    /// The dumped tracers (`VICTORY_RT_PROGRAMS`, the user's own cache read in place): each
+    /// The dumped tracers (`ONYX_RT_PROGRAMS`, the user's own cache read in place): each
     /// traversal's verdict, and per program whether any traversal keeps the per-candidate path.
     /// Compared with the 26 programs that read the candidate's primitive inside a walk
     /// (`scratch\port\L4-after-hit-reads.md`): those must all keep it. Returns early when unset.
     #[test]
     fn the_primitive_readers_keep_the_per_candidate_path() {
-        let Some(dir) = std::env::var_os("VICTORY_RT_PROGRAMS") else { return };
+        let Some(dir) = std::env::var_os("ONYX_RT_PROGRAMS") else { return };
         const READERS: [&str; 26] = [
             "caf96a32", "f76abe01", "d5f6125b", "0f9382de", "ca91c139", "9ac4b1d1", "f22a76fc", "306e8053", "3adb6fc8",
             "36f04a4e", "3d121c93", "b58eb3ca", "a74a0746", "3592426e", "aeb93e08", "96ccb14e", "dbdbf362", "07c93bfb",
@@ -92,12 +92,12 @@ mod tests {
 
 #[cfg(test)]
 mod commit_tests {
-    /// With second images and `VICTORY_RT_COMMIT`: the dumped tracers (`VICTORY_RT_PROGRAMS`)
+    /// With second images and `ONYX_RT_COMMIT`: the dumped tracers (`ONYX_RT_PROGRAMS`)
     /// translate and validate, and those whose every walk can be traced at its entry are
     /// (`COMMITTED_PROGRAMS`). Returns early when unset.
     #[test]
     fn committed_tracers_translate_and_validate() {
-        let Some(dir) = std::env::var_os("VICTORY_RT_PROGRAMS") else { return };
+        let Some(dir) = std::env::var_os("ONYX_RT_PROGRAMS") else { return };
         use crate::emit;
         emit::TEST_NATIVE_RT.set(Some(true));
         emit::TEST_RT_SECOND.set(Some(true));

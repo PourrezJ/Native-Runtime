@@ -245,7 +245,7 @@ fn report(l: &mut Live) {
     }
     mem::set_streamed(l.pool.system_pages * TILE, l.card.as_ref().map_or(0, |c| c.on_card));
     // From here the card reads only its copies: a processor write to these pages is residue
-    // (mem's census, VICTORY_MEM_RESIDUE=1).
+    // (mem's census, ONYX_MEM_RESIDUE=1).
     for page in l.pool.take_sent_pages() {
         PAGES_SENT.hit();
         mem::graphics_page_sent(page);
@@ -417,8 +417,8 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
                     if crate::card::window_on() {
                         if let Err(e) = c.make_window(l.gpu, l.window) {
                             host::log!("stream: the window buffer refused: {e}");
-                            // Goes on with a card copy per range, as VICTORY_WINDOW_BUFFER=0.
-                            host::stop!("stream: the streaming window's card buffer could not be made (VICTORY_WINDOW_BUFFER=0 keeps a copy per range)", ());
+                            // Goes on with a card copy per range, as ONYX_WINDOW_BUFFER=0.
+                            host::stop!("stream: the streaming window's card buffer could not be made (ONYX_WINDOW_BUFFER=0 keeps a copy per range)", ());
                         }
                     }
                     l.pool.refill(&at, &mut c);
@@ -880,7 +880,7 @@ pub fn arrived_pages(pages: &[u64], off: u64, len: u64) {
 // lists waits for the gate fence to reach it (gfx's waits before submits), and the converter
 // signals the gate on the copy queue after the conversion's copies, in ticket order, whether the
 // conversion copied anything or not. A PC game's texture upload: the call returns at once and
-// the card waits on the upload's fence. `VICTORY_STREAM_CONVERTER=0` converts on the calling
+// the card waits on the upload's fence. `ONYX_STREAM_CONVERTER=0` converts on the calling
 // thread, as before.
 
 enum Conv {
@@ -929,7 +929,7 @@ static GATE: std::sync::OnceLock<Gate> = std::sync::OnceLock::new();
 static CONVERTER: Once = Once::new();
 static HANDED: host::Counter = host::Counter::new("stream: conversions the game's threads handed to the converter (no wire lock on their thread)");
 static GATED: host::Counter = host::Counter::new("stream: handed conversions the game's next lists wait for (gate fence tickets)");
-static ON_CALLER: host::Counter = host::Counter::new("stream: conversions run on the game's thread (no device yet, or VICTORY_STREAM_CONVERTER=0)");
+static ON_CALLER: host::Counter = host::Counter::new("stream: conversions run on the game's thread (no device yet, or ONYX_STREAM_CONVERTER=0)");
 static CONV_PANICKED: host::Counter = host::Counter::new("stream: handed conversions that panicked (their ticket still passed)");
 static GATE_ON_PROCESSOR: host::Counter = host::Counter::new("stream: gate tickets passed on the processor (no copy queue yet)");
 
@@ -944,7 +944,7 @@ fn gate() -> Option<&'static Gate> {
 
 fn converter_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_STREAM_CONVERTER").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("ONYX_STREAM_CONVERTER").map_or(true, |v| v != "0"))
 }
 
 /// Hands `c` to the converter (`gated`: with a ticket the game's next lists wait for). Err

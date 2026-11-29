@@ -626,7 +626,7 @@ fn a_gpu_window_does_not_share_another_threads_window() {
     assert_ne!(mine, theirs);
     let cpu = va(1 << 20, 0x20402000, 0x21, 0x4);
     let gpu = va(1 << 20, 0x20402000, 0x3, 0x801);
-    // Two windows unless VICTORY_MEM_ONE_POOL_WINDOW=1.
+    // Two windows unless ONYX_MEM_ONE_POOL_WINDOW=1.
     assert_eq!(gpu == cpu, crate::streaming::one_window(), "its own thread's twin only with one window");
 }
 
@@ -1014,7 +1014,7 @@ fn reserved_resources_take_homes_and_the_ledger_with_no_debug_message() {
     clear_outer_home(c + (1 << 20));
 }
 
-/// VICTORY_MEM_POOL_IN_PC=1 on the software renderer, debug layer on (its own process: the pool is
+/// ONYX_MEM_POOL_IN_PC=1 on the software renderer, debug layer on (its own process: the pool is
 /// one per process; `cargo test -p mem pool_in_pc -- --ignored`): with the device there first, the
 /// pool is answered at once in PC memory (no fence, no driver wait), takes the game's
 /// unordered-access view with no debug-layer error (gate5a's error 340 on an upload heap), and

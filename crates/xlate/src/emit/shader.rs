@@ -43,7 +43,7 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT * 4;
 /// Bytes of the whole [`SLOT_STRIDES`] buffer (without the remap table).
 pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
-/// `VICTORY_SLOT_REMAP=1` ([`slot_remap`]): after the view addresses in the
+/// `ONYX_SLOT_REMAP=1` ([`slot_remap`]): after the view addresses in the
 /// [`SLOT_STRIDES`] buffer, one dword per shader view index (the title's slot as shaders
 /// compute it, then our dynamic slots after the title heap's count): the host view-heap slot
 /// that index reads, the null slot where none is mapped. The buffer is
@@ -78,7 +78,7 @@ thread_local! {
     pub(super) static TEST_RAY_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// `VICTORY_SLOT_REMAP=1` (off by default): a view picked from the heap by index reads the
+/// `ONYX_SLOT_REMAP=1` (off by default): a view picked from the heap by index reads the
 /// host slot the [`SLOT_REMAP`] table gives for that index, instead of the index clamped to
 /// the host heap's null slot, so title slots past NVIDIA's 1,000,000 views reach their views.
 /// Samplers are not remapped; raw twins of buffer views are, through the table's second run
@@ -95,7 +95,7 @@ pub fn slot_remap() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_REMAP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_SLOT_REMAP").is_some_and(|v| v == "1"))
 }
 
 /// [`slot_remap`] as set in code (0: the switch's, 1 off, 2 on).
@@ -123,7 +123,7 @@ thread_local! {
     pub(super) static TEST_FP16_RTZ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// `VICTORY_FP16_RTZ=1` (off by default: a host that does not set [`USER_FP16_TARGETS`] refuses
+/// `ONYX_FP16_RTZ=1` (off by default: a host that does not set [`USER_FP16_TARGETS`] refuses
 /// the word): a pixel program's colour exports to a target the console exports as FP16_ABGR
 /// (the driver's per-format export variant, X-680) are rounded toward zero to 16-bit floats, as
 /// the console's `v_cvt_pkrtz_f16_f32` does; the host's own rounding (to nearest even) then has
@@ -142,7 +142,7 @@ pub fn fp16_rtz() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_FP16_RTZ").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("ONYX_FP16_RTZ").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Sets [`fp16_rtz`] for every translation from now on, whatever the switch says.
@@ -150,7 +150,7 @@ pub fn set_fp16_rtz(on: bool) {
     FP16_RTZ_SET.store(1 + u8::from(on), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// `VICTORY_COUNT_UNMADE=1` with [`slot_remap`] (off by default; a counting run: one atomic add
+/// `ONYX_COUNT_UNMADE=1` with [`slot_remap`] (off by default; a counting run: one atomic add
 /// per view picked from the heap): every pick that reads nothing of the title's adds 1 to
 /// dword 0 of the root UAV `u<SLOT_UNMADE>`, which the host binds at a dword of the program's
 /// own (`victory-gpu` `unmade`): its [`SLOT_REMAP`] entry is the null slot (no host slot yet:
@@ -165,7 +165,7 @@ pub fn count_unmade() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| slot_remap() && std::env::var_os("VICTORY_COUNT_UNMADE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| slot_remap() && std::env::var_os("ONYX_COUNT_UNMADE").is_some_and(|v| v == "1"))
 }
 
 /// In a [`SLOT_REMAP`] entry, with [`count_unmade`] only: the host slot it names reads null
@@ -175,7 +175,7 @@ pub const UNMADE_BIT: u32 = 1 << 31;
 /// See [`count_unmade`].
 pub const SLOT_UNMADE: u8 = 252;
 
-/// `VICTORY_BVH_CENSUS=1` (off by default; a diag counting run, its timings void): every ray
+/// `ONYX_BVH_CENSUS=1` (off by default; a diag counting run, its timings void): every ray
 /// node test adds 1 to one of the [`CENSUS_DWORDS`] dwords of the root UAV
 /// `u<SLOT_BVH_CENSUS>` by what it found (`intersect.rs`, [`CENSUS_WHAT`]), which the host
 /// binds at the program's own dwords (`victory-gpu` `census`). Counted only: what the test
@@ -186,7 +186,7 @@ pub fn bvh_census() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_CENSUS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_BVH_CENSUS").is_some_and(|v| v == "1"))
 }
 
 /// See [`bvh_census`].
@@ -199,15 +199,15 @@ pub const CENSUS_DWORDS: u32 = 8;
 /// read zeros); of an instance or procedural node.
 pub const CENSUS_WHAT: [&str; 7] =
     ["box entered", "box none", "triangle hit", "triangle missed", "no copy", "other kind", "walks at the loop cap"];
-/// The census dword of traversal loops stopped by `VICTORY_RT_LOOP_CAP` (`super::rt_loop_cap`),
+/// The census dword of traversal loops stopped by `ONYX_RT_LOOP_CAP` (`super::rt_loop_cap`),
 /// one a wave.
 pub const CENSUS_LOOP_CAP: u32 = 6;
 
-/// `VICTORY_RAY_LOG=1` (off by default; a diag run, its timings void): the ray node tests of the
-/// program `VICTORY_RAY_CAPTURE_PROGRAM` names (a hash or its start; `3592426e3e9142d8` unset)
+/// `ONYX_RAY_LOG=1` (off by default; a diag run, its timings void): the ray node tests of the
+/// program `ONYX_RAY_CAPTURE_PROGRAM` names (a hash or its start; `3592426e3e9142d8` unset)
 /// can write what they were given and what they returned to the root UAV `u<SLOT_RAY_LOG>`, for
 /// a walk of the same rays on the processor (`bvh.rs`) against the memory lane's capture of the
-/// arenas (`VICTORY_RAY_CAPTURE`). The host binds there a buffer whose [`RAY_LOG_HEADER`]
+/// arenas (`ONYX_RAY_CAPTURE`). The host binds there a buffer whose [`RAY_LOG_HEADER`]
 /// dwords say what to log: the most records it holds, the thread group (x, y, z) whose tests
 /// are logged, then the count of records taken (added to by each test, so past the most held
 /// it says how many there were); a buffer that holds none logs nothing (`victory-gpu`
@@ -224,15 +224,15 @@ pub fn ray_log() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RAY_LOG").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_RAY_LOG").is_some_and(|v| v == "1"))
 }
 
-/// The program [`ray_log`] logs: `VICTORY_RAY_CAPTURE_PROGRAM` lower-cased, or
+/// The program [`ray_log`] logs: `ONYX_RAY_CAPTURE_PROGRAM` lower-cased, or
 /// `3592426e3e9142d8`.
 pub fn ray_log_program() -> &'static str {
     static PROGRAM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PROGRAM.get_or_init(|| {
-        std::env::var("VICTORY_RAY_CAPTURE_PROGRAM")
+        std::env::var("ONYX_RAY_CAPTURE_PROGRAM")
             .map(|v| v.trim().to_ascii_lowercase())
             .ok()
             .filter(|v| !v.is_empty())
@@ -249,7 +249,7 @@ pub const RAY_LOG_HEADER: u32 = 8;
 pub const RAY_LOG_RECORD: u32 = 20;
 
 // ported idea from Marvisak/VIctory cd94d3538 (GPL-3.0-or-later)
-/// `VICTORY_PAGE_MARKS=1` (off by default): every store and atomic through a buffer view of a
+/// `ONYX_PAGE_MARKS=1` (off by default): every store and atomic through a buffer view of a
 /// table or the heap sets, in the root UAV `u<SLOT_PAGE_MARKS>` ([`PAGE_MARK_BYTES`]), the bit
 /// of each 64 KiB title page ([`MEMORY_PAGES`]) its first and last byte lie in (the view's title
 /// address from [`VIEW_ADDRESSES`] plus the access's byte), each only where still clear. Where
@@ -257,7 +257,7 @@ pub const RAY_LOG_RECORD: u32 = 20;
 /// address past the pages), bit 0 of the dword after the pages ("page" `MEMORY_PAGES`): the
 /// host is not to trust the marks. The host compares only the marked pages of what shaders
 /// were declared to write (`victory-gpu` `shadow.rs`). Part of the translation: the shader
-/// cache keys on it when set; off, translations are as before. `VICTORY_PAGE_MARKS=check`
+/// cache keys on it when set; off, translations are as before. `ONYX_PAGE_MARKS=check`
 /// translates the same and the host still compares every piece, counting those that differ
 /// with their bit clear.
 pub fn page_marks() -> bool {
@@ -266,7 +266,7 @@ pub fn page_marks() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_MARKS").is_some_and(|v| v == "1" || v == "check"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_PAGE_MARKS").is_some_and(|v| v == "1" || v == "check"))
 }
 
 /// See [`page_marks`]. A shader that marks every write through such views has it in its
@@ -278,7 +278,7 @@ pub const SLOT_PAGE_MARKS: u8 = 250;
 /// says the marks are not to be trusted.
 pub const PAGE_MARK_BYTES: u32 = MEMORY_PAGES / 8 + 4;
 
-/// `VICTORY_PAGE_MARKS_ROOT=1` with [`page_marks`] (off by default): stores and atomics through
+/// `ONYX_PAGE_MARKS_ROOT=1` with [`page_marks`] (off by default): stores and atomics through
 /// the title's root UAVs mark their pages too, the title address of the view's byte 0 coming
 /// from the host ([`USER_ROOT_MARK`]). A shader all of whose root-UAV stores are marked has
 /// [`PAGE_MARKS_ROOT_FLAG`] in its written root UAVs, and the host may then compare only the
@@ -290,7 +290,7 @@ pub fn page_marks_root() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| page_marks() && std::env::var_os("VICTORY_PAGE_MARKS_ROOT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| page_marks() && std::env::var_os("ONYX_PAGE_MARKS_ROOT").is_some_and(|v| v == "1"))
 }
 
 /// In a shader's written root UAVs ([`page_marks_root`]): every store and atomic through a root
@@ -299,7 +299,7 @@ pub fn page_marks_root() -> bool {
 pub const PAGE_MARKS_ROOT_FLAG: u8 = 247;
 
 // ported idea from Marvisak/VIctory 52d14b109 (GPL-3.0-or-later): shader read marks.
-/// `VICTORY_READ_MARKS=1` (off by default): every image instruction that reads a texture view a
+/// `ONYX_READ_MARKS=1` (off by default): every image instruction that reads a texture view a
 /// table or the heap gives sets the bit of that view's title heap index in the root UAV
 /// `u<SLOT_READ_MARKS>` ([`READ_MARK_BITS`] bits, a dword per 32 slots), a load first and an
 /// atomic or only where the bit is still clear: the heap slots shaders sample, for the
@@ -312,7 +312,7 @@ pub fn read_marks() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_READ_MARKS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_READ_MARKS").is_some_and(|v| v == "1"))
 }
 
 /// See [`read_marks`]. The lowest of our own root slots: a root UAV below it is the title's.
@@ -362,7 +362,7 @@ pub const MESH_TWIN_UAV: u8 = 245;
 pub const SLOT_REMAINDERS: u8 = 244;
 
 /// (lane G) The root UAV a thread stopped by its step budget counts itself in (dword 0), with
-/// `VICTORY_STEP_BUDGET_COUNT=1` only ([`super::step_budget_count`]).
+/// `ONYX_STEP_BUDGET_COUNT=1` only ([`super::step_budget_count`]).
 pub const SLOT_STEP_BUDGET: u8 = 243;
 
 /// Whether raw views of title descriptors add their [`SLOT_REMAINDERS`] remainder: always,
@@ -398,14 +398,14 @@ pub const RT_VERIFY_RAYS: u32 = 3 * MEMORY_FAULTS;
 pub const RT_VERIFY_T: u32 = RT_VERIFY_RAYS + 1;
 /// See [`RT_VERIFY_RAYS`].
 pub const RT_VERIFY_HIT: u32 = RT_VERIFY_RAYS + 2;
-/// `VICTORY_NATIVE_RT_COUNT` ([`super::native_rt_count`]): node tests answered from the ray
+/// `ONYX_NATIVE_RT_COUNT` ([`super::native_rt_count`]): node tests answered from the ray
 /// query, after [`RT_VERIFY_HIT`].
 pub const RT_COUNT_NATIVE: u32 = RT_VERIFY_RAYS + 3;
 /// Node tests left to the console's test. See [`RT_COUNT_NATIVE`].
 pub const RT_COUNT_CONSOLE: u32 = RT_VERIFY_RAYS + 4;
 /// Traces started (`TraceRayInline`). See [`RT_COUNT_NATIVE`].
 pub const RT_COUNT_TRACES: u32 = RT_VERIFY_RAYS + 5;
-/// Verify mode by program (`VICTORY_NATIVE_RT=check`): for each of the first
+/// Verify mode by program (`ONYX_NATIVE_RT=check`): for each of the first
 /// [`RT_VERIFY_PROGRAMS`] programs checked ([`super::verified_programs`] names them in order),
 /// [`RT_VERIFY_EACH`] dwords: rays compared; both hit, distances differ by at most 1 %; both
 /// hit, more; both hit, the query's nearer; both miss, distances differ; a hit in the title's
@@ -420,7 +420,7 @@ pub const RT_VERIFY_EACH: u32 = 8;
 pub const RT_COUNT_REDIRECTED: u32 = RT_VERIFY_RAYS + 6;
 /// See [`RT_COUNT_REDIRECTED`].
 pub const RT_COUNT_NOT_REDIRECTED: u32 = RT_VERIFY_RAYS + 7;
-/// (translator lane) `VICTORY_RT_AFTERHIT=check` by program, after the verify counters:
+/// (translator lane) `ONYX_RT_AFTERHIT=check` by program, after the verify counters:
 /// [`super::RT_AFTERHIT_EACH`] dwords for each of [`super::afterhit_programs`].
 pub const RT_AFTERHIT_BY_PROGRAM: u32 = RT_VERIFY_BY_PROGRAM + RT_VERIFY_PROGRAMS * RT_VERIFY_EACH;
 /// With [`RT_COUNT_REDIRECTED`]: the last key (dwords 0-1, a 40-bit structure address) the
@@ -565,7 +565,7 @@ thread_local! {
     pub(crate) static E5_EXPORT_HERE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
-/// `VICTORY_E5_EXPORT` (off by default): what a pixel program does with the
+/// `ONYX_E5_EXPORT` (off by default): what a pixel program does with the
 /// colour it exports to a target the title made R9G9B9E5 (67), which the
 /// host holds as 16-bit float RGBA ([`USER_E5_TARGETS`] says which at each
 /// draw). The console's target stores min(x, 65,408) for each of red, green
@@ -597,7 +597,7 @@ pub fn e5_export() -> u8 {
         return n - 1;
     }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_E5_EXPORT").as_deref().map(str::trim) {
+    *MODE.get_or_init(|| match std::env::var("ONYX_E5_EXPORT").as_deref().map(str::trim) {
         Ok("paint") => 1,
         Ok("all") => 2,
         Ok("clamp") => 3,
@@ -741,7 +741,7 @@ thread_local! {
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
+/// Renderer port 5 (`ONYX_PORT_CBV=1`; off by default): constant buffers are read as raw
 /// bytes, a table's through the raw twin of its slot ([`raw_views`]), a root one as a root SRV,
 /// so the host can give the card the title's bytes where they are (16-byte aligned, which a
 /// constant buffer view cannot take) instead of a copy made at every submission. The host's
@@ -758,7 +758,7 @@ pub fn constants_raw() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("ONYX_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
@@ -798,7 +798,7 @@ pub(crate) struct Shader {
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     /// Whether they are globally coherent (the structure builder's, with
-    /// `VICTORY_BVH_ROOT_COHERENT`): set before any is made.
+    /// `ONYX_BVH_ROOT_COHERENT`): set before any is made.
     pub root_uavs_coherent: bool,
     /// The thread's ray query (native ray tracing), allocated in the entry block.
     pub ray_query: Option<V>,
@@ -1063,7 +1063,7 @@ impl Shader {
         {
             self.written_root_uavs.push(slot);
         }
-        // The same for descriptor-table entries (`VICTORY_TABLE_UAV_WRITES`):
+        // The same for descriptor-table entries (`ONYX_TABLE_UAV_WRITES`):
         // a handle made from a descriptor passed to anything but a load
         // (textureLoad 66 too) or a size query is written through.
         if !matches!(opcode, 66 | 68 | 72 | 139)
@@ -1274,7 +1274,7 @@ impl Shader {
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && slot_remap() {
-            // `VICTORY_SLOT_REMAP`: v = min(index, entries - 1), the host slot is the table's
+            // `ONYX_SLOT_REMAP`: v = min(index, entries - 1), the host slot is the table's
             // dword v (the null slot where nothing is mapped, so no clamp is needed past it).
             // A raw twin's index comes bounded in the second run ([`SLOT_REMAP_TWIN_BYTES`]).
             let i32t = self.t.i32;

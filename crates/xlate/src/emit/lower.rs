@@ -24,11 +24,11 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
-/// Native ray tracing in the node test (`VICTORY_NATIVE_RT=1`; ported from our
+/// Native ray tracing in the node test (`ONYX_NATIVE_RT=1`; ported from our
 /// own night base, batch-night).
 #[path = "rayquery.rs"]
 mod rayquery;
-/// `VICTORY_RT_AFTERHIT`: reads of the hit after a walk from the ray query (translator lane).
+/// `ONYX_RT_AFTERHIT`: reads of the hit after a walk from the ray query (translator lane).
 #[path = "afterhit_lower.rs"]
 mod afterhit_lower;
 
@@ -103,7 +103,7 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    // (`VICTORY_LEAK_CENSUS`, the port's pass 1: counts only, the translation unchanged)
+    // (`ONYX_LEAK_CENSUS`, the port's pass 1: counts only, the translation unchanged)
     super::leaks::note(parts);
     lower_counted(parts, counted_in_threads(parts))
 }
@@ -281,7 +281,7 @@ struct Lower<'a> {
     s: Shader,
     /// Native ray tracing: the level of each node test the site finder knows (`rayquery.rs`).
     rt_levels: Option<HashMap<usize, u8>>,
-    /// `VICTORY_RT_MASK`: the instance mask of each node test's traversal (`rayquery.rs`).
+    /// `ONYX_RT_MASK`: the instance mask of each node test's traversal (`rayquery.rs`).
     rt_masks: Option<HashMap<usize, u8>>,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
@@ -310,11 +310,11 @@ struct Lower<'a> {
     root_copy: Option<V>,
     /// Whether the page [`Lower::memory`] last looked for has a copy.
     page_there: Option<V>,
-    /// `VICTORY_MEMORY_PAGE_GROUPS`: by the base address (low, high, before an instruction's
+    /// `ONYX_MEMORY_PAGE_GROUPS`: by the base address (low, high, before an instruction's
     /// offset) of a by-address access earlier in this console block, its page and that page's
     /// directory entry ([`Lower::memory_grouped`]).
     page_groups: HashMap<(V, V), (V, V, V)>,
-    /// `VICTORY_BVH_PAGE_CACHE`: each host thread's group-shared slot of four dwords (the
+    /// `ONYX_BVH_PAGE_CACHE`: each host thread's group-shared slot of four dwords (the
     /// array, the thread's first dword), made on first use (`intersect.rs` `bvh_cached`).
     pub(super) bvh_cache: Option<(V, V)>,
     /// What a fault note of [`Lower::memory`] says the access was: 1 a
@@ -409,7 +409,7 @@ struct Lower<'a> {
     quad_cov: Option<V>,
     // ported from Belobug/VIctory-Belobug-AMD a023216a (GPL-3.0-or-later)
     /// The same counter for console lanes in a 2-D or 3-D group of more than one host wave
-    /// (`VICTORY_CONSOLE_THREAD_TICKETS`).
+    /// (`ONYX_CONSOLE_THREAD_TICKETS`).
     tickets: Option<u32>,
     wave_base: Option<V>,
     /// A partial final group (`USER_DISPATCH_THREADS_X`) whose console waves are two host
@@ -1721,7 +1721,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence; the fence alone with
-/// `VICTORY_GROUP_SYNC=0` ([`super::group_sync`]).
+/// `ONYX_GROUP_SYNC=0` ([`super::group_sync`]).
 fn meeting_mode() -> u32 {
     if super::group_sync() == 0 { 8 } else { 1 | 8 }
 }
@@ -1789,7 +1789,7 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
     // A region that reads and writes LDS is still taken when it only raises flags
     // (`lds_flag_region`): a read that misses the other host wave's write changes nothing
     // the region leaves behind.
-    let flags_on = std::env::var_os("VICTORY_LDS_FLAGS").is_none_or(|v| v != "0");
+    let flags_on = std::env::var_os("ONYX_LDS_FLAGS").is_none_or(|v| v != "0");
     for r in (0..n).filter(|&r| reads[r] && writes[r]).collect::<Vec<_>>() {
         let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
         if !(flags_on && lds_flag_region(p, st, &blocks)) {
@@ -2047,7 +2047,7 @@ fn lds_flag_region(p: &Program, st: &Structured, blocks: &[usize]) -> bool {
             }
         }
     }
-    if std::env::var_os("VICTORY_WAVE_DUMP").is_some() {
+    if std::env::var_os("ONYX_WAVE_DUMP").is_some() {
         eprintln!(
             "WAVE64-LDS-FLAGS blocks={blocks:?} flag={flags:?} stored={stored:?} leaks={leaks:?}"
         );
@@ -2113,7 +2113,7 @@ thread_local! {
 
 // ported from our kyty-pairs 398542da (two console lanes per host lane)
 /// Runs `f` (a translation) with a console wave64 compute program lowered two console lanes
-/// per host lane (`VICTORY_WAVE_TWO_PER_LANE`, [`super::two_per_lane_try`]): one host wave of
+/// per host lane (`ONYX_WAVE_TWO_PER_LANE`, [`super::two_per_lane_try`]): one host wave of
 /// 32 runs one console wave of 64, host lane j holding console lanes j and j + 32, every
 /// instruction emitted once per half with its own registers. Cross-lane operations read both
 /// halves where they stand; nothing goes through LDS and no host waves meet. The program must
@@ -2198,7 +2198,7 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// `VICTORY_F16_NEAREST` (on unless `0`): the results of 16-bit float operations (`v_add_f16`,
+/// `ONYX_F16_NEAREST` (on unless `0`): the results of 16-bit float operations (`v_add_f16`,
 /// `v_mul_f16`, `v_cvt_f16_f32` ...) are rounded to nearest as the console rounds them
 /// ([`Lower::f16_nearest`]) instead of as the host's `f32tof16` does (toward zero on NVIDIA:
 /// the last place of a result that is not exact is then one lower than the console's).
@@ -2210,7 +2210,7 @@ fn f16_nearest_on() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_F16_NEAREST").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_F16_NEAREST").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]
@@ -2219,11 +2219,11 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
+/// `ONYX_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
 fn own_bits_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
@@ -2268,7 +2268,7 @@ thread_local! {
 
 /// Runs `translate` with first halves of interpolations evaluated as the
 /// pair they start: the translation of a program refused with
-/// [`FIRST_HALF`] (`VICTORY_FIRST_HALF=0`: refused again, as before).
+/// [`FIRST_HALF`] (`ONYX_FIRST_HALF=0`: refused again, as before).
 pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
     let before = FIRST_HALF_PAIRS.replace(true);
     let result = translate();
@@ -2303,7 +2303,7 @@ pub(super) fn host_max_wave() -> u32 {
     THREAD_MAX_WAVE.get().unwrap_or_else(host)
 }
 
-/// `VICTORY_TEST_HOST_WAVE=32`: tests translate as for a host whose waves are at most 32
+/// `ONYX_TEST_HOST_WAVE=32`: tests translate as for a host whose waves are at most 32
 /// lanes (NVIDIA, Intel), the width `victory-gpu` passes there, instead of with no host
 /// width (which lowers as a 64-lane host does). An RDNA card runs waves of 32 too, so it
 /// runs the GPU tests in the form those hosts get. A test that sets its own width keeps it.
@@ -2311,7 +2311,7 @@ pub(super) fn host_max_wave() -> u32 {
 fn test_host_wave() -> u32 {
     static WAVE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *WAVE.get_or_init(|| {
-        let wave = std::env::var("VICTORY_TEST_HOST_WAVE").ok();
+        let wave = std::env::var("ONYX_TEST_HOST_WAVE").ok();
         wave.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
     })
 }
@@ -2675,8 +2675,8 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
-                // `VICTORY_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
-                if wave == 64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                // `ONYX_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
+                if wave == 64 && std::env::var_os("ONYX_WAVE_WHY").is_some() {
                     let mut why: Vec<&str> = Vec::new();
                     for i in insts() {
                         let n = i.name();
@@ -2883,7 +2883,7 @@ impl<'a> Lower<'a> {
                 // first half only the second half reads is gone before lowering.
                 // Only in the second translation of a program the first
                 // one refused for it ([`with_first_half_pairs`]).
-                if FIRST_HALF_PAIRS.get() && std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0") {
+                if FIRST_HALF_PAIRS.get() && std::env::var_os("ONYX_FIRST_HALF").is_none_or(|v| v != "0") {
                     for (_, i) in &x.io.interps {
                         if let Interp::Interpolated { first, .. } = i {
                             for s in first {
@@ -2918,7 +2918,7 @@ impl<'a> Lower<'a> {
             },
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
-                    super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
+                    super::own_bits::find(p, x.st, std::env::var_os("ONYX_WAVE_WHY").is_some())
                 }
                 _ => Default::default(),
             },
@@ -4364,7 +4364,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// After a compare `VICTORY_RT_LOOP_CAP` made of a loop's uncapped one
+    /// After a compare `ONYX_RT_LOOP_CAP` made of a loop's uncapped one
     /// (`super::loop_cap_patch`): where it stops the loop, the wave's first lane adds 1 to the
     /// program's census dword [`super::shader::CENSUS_LOOP_CAP`] (the host binds it whenever
     /// the program declares it).
@@ -5199,7 +5199,7 @@ impl<'a> Lower<'a> {
     }
 
     /// [`Self::memory`] for an access at `lo`, `hi`, `base` plus the instruction's offset
-    /// (`memory_flat`). With `VICTORY_MEMORY_PAGE_GROUPS` (on unless 0): an access off a base an
+    /// (`memory_flat`). With `ONYX_MEMORY_PAGE_GROUPS` (on unless 0): an access off a base an
     /// earlier access of this console block used finds its page's directory entry there when it
     /// lies in that access's page (the directory stays as it is for the whole dispatch), and
     /// looks only otherwise, in a branch. The rest (the fault note for this access's lanes, a
@@ -5349,7 +5349,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            // (translator lane, VICTORY_RT_AFTERHIT) a read of the hit after a walk, from the
+            // (translator lane, ONYX_RT_AFTERHIT) a read of the hit after a walk, from the
             // lane's ray query (`afterhit.rs`).
             // Only in a program whose walks the query answers (its ray query made by then).
             let hit = (n == 1 && super::native_rt())
@@ -5974,7 +5974,7 @@ impl<'a> Lower<'a> {
     /// (`f` is an f32 result of two halves here; rounding it again to 16 bits gives the
     /// rounding of the exact result, 24 bits being more than twice 11 and two.)
     /// (lane G) `f` as an f16 in the low bits as the console's conversions make it (MODE's
-    /// round to nearest even): the host's conversion, or with `VICTORY_F16_NEAREST=1` the
+    /// round to nearest even): the host's conversion, or with `ONYX_F16_NEAREST=1` the
     /// exact rounding ([`Self::f16_nearest`]) where the host's rounds toward zero.
     fn f16_console(&mut self, f: V) -> V {
         if f16_nearest_on() {
@@ -6333,7 +6333,7 @@ impl<'a> Lower<'a> {
     /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
     /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
     /// found. Branch-free, in the entry block, which every thread runs.
-    /// `VICTORY_CONSOLE_THREAD_TICKETS` (ported from Belobug/VIctory-Belobug-AMD a023216a,
+    /// `ONYX_CONSOLE_THREAD_TICKETS` (ported from Belobug/VIctory-Belobug-AMD a023216a,
     /// GPL-3.0-or-later): also console lanes in a 2-D or 3-D group (`tickets`), each full wave
     /// adding the wave size, and a partial wave (a group that is not whole waves) taking the
     /// last block, which the console's last wave holds.
@@ -7069,8 +7069,8 @@ impl<'a> Lower<'a> {
             // shortcut: outputs past the cap even at the lane count are
             // still emitted with the lower maxima (drivers take them);
             // refuse them here if one hangs.
-            // Experiment (`VICTORY_MESH_OUTPUT_STRICT=1`): they are refused.
-            if !fits(mesh) && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
+            // Experiment (`ONYX_MESH_OUTPUT_STRICT=1`): they are refused.
+            if !fits(mesh) && std::env::var_os("ONYX_MESH_OUTPUT_STRICT").is_some() {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
             self.s.mesh = Some(mesh);
@@ -8583,7 +8583,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether the dwords of one console load are read by one call for up
-    /// to four of them (`bitcode::opt::WIDE` of `VICTORY_SHADER_OPT`), not
+    /// to four of them (`bitcode::opt::WIDE` of `ONYX_SHADER_OPT`), not
     /// by a call each.
     fn wide_loads() -> bool {
         super::shader_opt() & super::bitcode::opt::WIDE != 0
@@ -9012,7 +9012,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            if std::env::var_os("VICTORY_DESC_WHY").is_some() {
+            if std::env::var_os("ONYX_DESC_WHY").is_some() {
                 eprintln!(
                     "DESC-WHY {:#x} {} scalar={:?} lane_copied={}",
                     inst.machine.offset,
@@ -9308,7 +9308,7 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Renderer port 5 (`VICTORY_PORT_CBV=1`, [`super::shader::constants_raw`]):
+    /// Renderer port 5 (`ONYX_PORT_CBV=1`, [`super::shader::constants_raw`]):
     /// the handle a constant buffer `src` is read through as raw bytes, or
     /// `None` to read it as a constant buffer, as before.
     ///
@@ -10342,7 +10342,7 @@ impl<'a> Lower<'a> {
 
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
-    /// The table entry a descriptor load reads (`VICTORY_TABLE_UAV_WRITES`):
+    /// The table entry a descriptor load reads (`ONYX_TABLE_UAV_WRITES`):
     /// its root parameter and the dword offset of the descriptor in the
     /// table, as the host numbers them (32 bytes a descriptor).
     /// `TABLE_UAVS_ALL` for a load from a heap or one not tracked; the
@@ -11250,7 +11250,7 @@ impl<'a> Lower<'a> {
                 // Rounded to nearest even (the MODE default) into the low half. The host's
                 // conversion may round toward zero (WARP's and NVIDIA's do: 1 ulp of the half off
                 // in 10 of 10 scene mesh programs against the reference, lane G 2026-11-28);
-                // `VICTORY_F16_NEAREST=1` rounds as the console ([`f16_nearest_on`]).
+                // `ONYX_F16_NEAREST=1` rounds as the console ([`f16_nearest_on`]).
                 let a = f(self, 0)?;
                 let r = if f16_nearest_on() {
                     self.f16_nearest(a)
@@ -11605,14 +11605,14 @@ impl<'a> Lower<'a> {
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
-                        // shortcut: `VICTORY_FIRSTLANE_OWN=1` takes the host wave's own
+                        // shortcut: `ONYX_FIRSTLANE_OWN=1` takes the host wave's own
                         // first lane, exact when the value is the same in every lane of
                         // the console wave (the ray-tracing builder's scans read a sum of
                         // scalars this way, inside a loop whose exit is per console wave).
                         static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                         // (or for this program alone: `with_firstlane_own`, ported from
                         // notquiteog/victory-nvidia 64ffcc0, GPL-3.0-or-later)
-                        if *OWN.get_or_init(|| std::env::var_os("VICTORY_FIRSTLANE_OWN").is_some_and(|v| v == "1"))
+                        if *OWN.get_or_init(|| std::env::var_os("ONYX_FIRSTLANE_OWN").is_some_and(|v| v == "1"))
                             || super::firstlane_own_here()
                         {
                             return int(self, mine);
@@ -12122,7 +12122,7 @@ impl<'a> Lower<'a> {
             }
             // The console rounds to nearest; the host's conversion may round toward zero
             // (NVIDIA's does), one step of the last place lower where the two differ.
-            // shortcut: the host's conversion unless `VICTORY_F16_NEAREST=1`
+            // shortcut: the host's conversion unless `ONYX_F16_NEAREST=1`
             // ([`f16_nearest_on`]), which costs a dozen instructions per result.
             let h = if f16_nearest_on() {
                 l.f16_nearest(f)
@@ -14930,7 +14930,7 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// For `VICTORY_E5_EXPORT` (`super::shader::e5_export`): the bits of
+    /// For `ONYX_E5_EXPORT` (`super::shader::e5_export`): the bits of
     /// red, green and blue of colour export `e` to target `n` as the mode
     /// makes them where the draw's target `n` is R9G9B9E5
     /// (`USER_E5_TARGETS`), and as they were elsewhere. On the raw bits:
@@ -15013,7 +15013,7 @@ impl<'a> Lower<'a> {
         Ok(out)
     }
 
-    /// For `VICTORY_FP16_RTZ` (`super::shader::fp16_rtz`): the bits of f32 `x` rounded toward
+    /// For `ONYX_FP16_RTZ` (`super::shader::fp16_rtz`): the bits of f32 `x` rounded toward
     /// zero to a 16-bit float, as the console's `v_cvt_pkrtz_f16_f32` makes them, held as the f32
     /// of that value (so the host's own rounding to its 16-bit target is exact). NaN and
     /// infinity as they are; a finite value past 65,504 is 65,504 of its sign; below, the
@@ -15241,7 +15241,7 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        // `VICTORY_E5_EXPORT`: red, green and blue of a colour export as an
+        // `ONYX_E5_EXPORT`: red, green and blue of a colour export as an
         // R9G9B9E5 target would hold them, where the draw's target is one.
         let e5 = match e.target {
             Target::Color(n) if self.s.pixel && !mesh && halves.is_none() && super::shader::e5_export() != 0 => {
@@ -15249,7 +15249,7 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
-        // `VICTORY_FP16_RTZ`: whether the draw's target is one the console exports as FP16.
+        // `ONYX_FP16_RTZ`: whether the draw's target is one the console exports as FP16.
         let fp16 = match e.target {
             Target::Color(n) if self.s.pixel && !mesh && halves.is_none() && super::shader::fp16_rtz() => {
                 let mask = self.host_word(RootType::Other(super::shader::USER_FP16_TARGETS), 0, 0);
@@ -15647,13 +15647,13 @@ impl<'a> Lower<'a> {
         // unmarked, a value without a DXIL form coming into it became zero without a
         // word (the looked-up tint of the material resolve programs, whose size
         // computation had no value, was zero in every lane that way).
-        // shortcut: only with `VICTORY_STRICT_JOINS` set (the offline pack
+        // shortcut: only with `ONYX_STRICT_JOINS` set (the offline pack
         // listing sets it to count them): 40 programs that translate today
         // stop by name with it (vehicle paint pixel shaders at "the first
         // half of an interpolation", foliage mesh shaders); until those are
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
+        let strict = *STRICT.get_or_init(|| std::env::var_os("ONYX_STRICT_JOINS").is_some());
         let mut work: Vec<Value> = if strict {
             self.read_phis.iter().copied().collect()
         } else {
@@ -16377,7 +16377,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "ours marks joins read through joins only with VICTORY_STRICT_JOINS (40 programs stop otherwise)"]
+    #[ignore = "ours marks joins read through joins only with ONYX_STRICT_JOINS (40 programs stop otherwise)"]
     fn a_missing_value_stays_missing_through_two_live_joins() {
         let mut words = [
             0xF490_0180,

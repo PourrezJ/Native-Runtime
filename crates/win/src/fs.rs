@@ -138,11 +138,11 @@ fn file<T>(h: isize, bad: T, f: impl FnOnce(&mut File) -> T) -> T {
     })
 }
 
-/// `VICTORY_WIN_FILES=1`: every read and write is said on standard error (handle, bytes asked,
+/// `ONYX_WIN_FILES=1`: every read and write is said on standard error (handle, bytes asked,
 /// the overlapped offset if any, bytes moved).
 fn trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIN_FILES").is_some())
+    *ON.get_or_init(|| std::env::var_os("ONYX_WIN_FILES").is_some())
 }
 
 /// OVERLAPPED: (status, bytes moved, the offset's two halves, an event).

@@ -2,9 +2,9 @@
 //! translated, against the same HLSL compiled for PC, both drawn (or
 //! dispatched) on the host GPU with the same inputs.
 //!
-//! Needs `VICTORY_CONSOLE_DXC` (the console SDK's `dxc.exe`) and a PC
-//! `dxc.exe` (`VICTORY_PC_DXC`, else the newest Windows SDK's); skipped
-//! without them. Set `VICTORY_WARP=1` to draw on WARP.
+//! Needs `ONYX_CONSOLE_DXC` (the console SDK's `dxc.exe`) and a PC
+//! `dxc.exe` (`ONYX_PC_DXC`, else the newest Windows SDK's); skipped
+//! without them. Set `ONYX_WARP=1` to draw on WARP.
 
 use std::path::{Path, PathBuf};
 
@@ -432,7 +432,7 @@ const CS_CASES: &[(&str, &str)] = &[
     // A loop whose count comes from a view that reads zeros (as a null or
     // not yet mirrored one does) runs four billion times on the console;
     // the translation leaves it after `LOOP_LIMIT` iterations. Run on WARP
-    // only (`VICTORY_WARP=1`), ours only: without the limit it would hang
+    // only (`ONYX_WARP=1`), ours only: without the limit it would hang
     // the GPU.
     (
         "terminates on zero data",
@@ -652,8 +652,8 @@ const MS_CASES: &[(&str, u32, &str)] = &[
 ];
 
 fn tools() -> Option<(PathBuf, PathBuf)> {
-    let console = PathBuf::from(std::env::var_os("VICTORY_CONSOLE_DXC")?);
-    let pc = match std::env::var_os("VICTORY_PC_DXC") {
+    let console = PathBuf::from(std::env::var_os("ONYX_CONSOLE_DXC")?);
+    let pc = match std::env::var_os("ONYX_PC_DXC") {
         Some(p) => PathBuf::from(p),
         None => super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
     };
@@ -679,7 +679,7 @@ fn compile(dxc: &Path, dir: &Path, src: &str, entry: &str, profile: &str) -> Vec
         // `CONSOLE` marks the console compile (cases spell console-only
         // intrinsics there).
         .args(
-            std::env::var_os("VICTORY_CONSOLE_DXC")
+            std::env::var_os("ONYX_CONSOLE_DXC")
                 .is_some_and(|c| Path::new(&c) == dxc)
                 .then_some("-DCONSOLE"),
         )
@@ -712,7 +712,7 @@ fn user_data(s: &HostShader, k: &[u32; 4]) -> Vec<u32> {
     data
 }
 
-/// `VICTORY_GS_TRIPLE` = three container paths, `vertex;geometry;pixel` (a title's own legacy
+/// `ONYX_GS_TRIPLE` = three container paths, `vertex;geometry;pixel` (a title's own legacy
 /// geometry pipeline, none of it in this repository): each translates and validates, and the
 /// three make one pipeline on WARP (the runtime checks each stage's inputs against the outputs
 /// before it). Ignored by default (it needs the title's files).
@@ -720,8 +720,8 @@ fn user_data(s: &HostShader, k: &[u32; 4]) -> Vec<u32> {
 #[ignore]
 fn a_title_geometry_pipeline_links_on_warp() {
     use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_GEOMETRY, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_VERTEX};
-    let Ok(paths) = std::env::var("VICTORY_GS_TRIPLE") else {
-        eprintln!("no VICTORY_GS_TRIPLE; skipped");
+    let Ok(paths) = std::env::var("ONYX_GS_TRIPLE") else {
+        eprintln!("no ONYX_GS_TRIPLE; skipped");
         return;
     };
     let stages: Vec<HostShader> = paths.split(';').map(|p| translate(&std::fs::read(p).unwrap()).unwrap()).collect();
@@ -850,9 +850,9 @@ fn a_forced_miss_made_in_process_draws_as_the_pc_compile() {
     std::fs::create_dir_all(cache.join("rectgs")).unwrap();
     let marker = crate::cache::marker();
     std::fs::write(cache.join("index.tsv"), format!("{marker}\n")).unwrap();
-    let wrong = marker.replace(env!("VICTORY_SHADER_SOURCE_HASH"), "00000000000000000000000000000000");
+    let wrong = marker.replace(env!("ONYX_SHADER_SOURCE_HASH"), "00000000000000000000000000000000");
     let at = marker.find("switches=").expect("the marker names the switches set");
-    let other = format!("{}switches=VICTORY_NO_SUCH_SWITCH=1", &marker[..at]);
+    let other = format!("{}switches=ONYX_NO_SUCH_SWITCH=1", &marker[..at]);
     let mut made = Vec::new();
     let mut keys = Vec::new();
     for (entry, profile) in [("vs", "vs_6_5"), ("ps", "ps_6_5")] {
@@ -1078,7 +1078,7 @@ fn translated_shaders_draw_as_pc_ones() {
         mesh_groups: 0,
     };
     let mut failures = Vec::new();
-    let only = std::env::var("VICTORY_DIFF_ONLY").ok();
+    let only = std::env::var("ONYX_DIFF_ONLY").ok();
     for (name, src) in CASES
         .iter()
         .filter(|c| only.as_ref().is_none_or(|o| o == c.0))
@@ -1093,7 +1093,7 @@ fn translated_shaders_draw_as_pc_ones() {
                 continue;
             }
         };
-        if let Ok(out) = std::env::var("VICTORY_EMIT_DUMP") {
+        if let Ok(out) = std::env::var("ONYX_EMIT_DUMP") {
             let stem = name.replace([' ', ','], "_");
             std::fs::write(
                 format!("{out}/{stem}.ps.cdxil"),
@@ -1200,7 +1200,7 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
         mesh_groups,
     };
     let mut failures = Vec::new();
-    let only = std::env::var("VICTORY_DIFF_ONLY").ok();
+    let only = std::env::var("ONYX_DIFF_ONLY").ok();
     for &(name, groups, src) in MS_CASES
         .iter()
         .filter(|c| only.as_ref().is_none_or(|o| o == c.0))
@@ -1214,7 +1214,7 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
             }
         };
         let ps_c = translate(&compile(&console, &dir, src, "mps", "ps_6_5")).unwrap();
-        if let Ok(out) = std::env::var("VICTORY_EMIT_DUMP") {
+        if let Ok(out) = std::env::var("ONYX_EMIT_DUMP") {
             let stem = name.replace([' ', ','], "_");
             std::fs::write(format!("{out}/{stem}.ms.cdxil"), &console_ms).unwrap();
             std::fs::write(format!("{out}/{stem}.ms.dxil"), &ms_c.dxil).unwrap();
@@ -1488,15 +1488,15 @@ fn translated_compute_matches_pc() {
         groups: [2, 2, 1],
     };
     let mut failures = Vec::new();
-    let only = std::env::var("VICTORY_DIFF_ONLY").ok();
-    let warp = std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+    let only = std::env::var("ONYX_DIFF_ONLY").ok();
+    let warp = std::env::var("ONYX_WARP").is_ok_and(|v| v == "1");
     for (name, src) in CS_CASES
         .iter()
         .filter(|c| only.as_ref().is_none_or(|o| o == c.0))
         .filter(|c| warp || !c.0.starts_with("terminates"))
     {
         let console_cs = compile(&console, &dir, src, "cs", "cs_6_5");
-        if let Ok(out) = std::env::var("VICTORY_EMIT_DUMP") {
+        if let Ok(out) = std::env::var("ONYX_EMIT_DUMP") {
             let stem = name.replace([' ', ','], "_");
             std::fs::write(format!("{out}/{stem}.cs.cdxil"), &console_cs).unwrap();
         }
@@ -1507,7 +1507,7 @@ fn translated_compute_matches_pc() {
                 continue;
             }
         };
-        if let Ok(out) = std::env::var("VICTORY_EMIT_DUMP") {
+        if let Ok(out) = std::env::var("ONYX_EMIT_DUMP") {
             let stem = name.replace([' ', ','], "_");
             std::fs::write(format!("{out}/{stem}.cs.dxil"), &cs_c.dxil).unwrap();
         }
@@ -1520,7 +1520,7 @@ fn translated_compute_matches_pc() {
         let (root_t, pso_t) = match host.compute_pipeline(&cs_c) {
             Ok(p) => p,
             // WARP runs no fixed wave size of 64.
-            Err(e) if std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1") => {
+            Err(e) if std::env::var("ONYX_WARP").is_ok_and(|v| v == "1") => {
                 eprintln!("{name}: skipped on WARP ({e})");
                 continue;
             }

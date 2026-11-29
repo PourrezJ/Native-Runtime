@@ -1,4 +1,4 @@
-//! `VICTORY_LOG_CB_DWORD=<container>:<which>:<offset>,...` (lane F's iteration budgets): the first
+//! `ONYX_LOG_CB_DWORD=<container>:<which>:<offset>,...` (lane F's iteration budgets): the first
 //! time each named compute program (its container hash, or a prefix of it) dispatches, the dword
 //! at `offset` of a buffer it reads is read from the game's memory on the processor and logged
 //! `rt-budget <container> <value>`. `<which>`:
@@ -43,7 +43,7 @@ fn parse(text: &str) -> Vec<(String, Which, u32)> {
 fn asked() -> &'static [(String, Which, u32)] {
     static A: OnceLock<Vec<(String, Which, u32)>> = OnceLock::new();
     A.get_or_init(|| {
-        let a = std::env::var("VICTORY_LOG_CB_DWORD").map(|t| parse(&t)).unwrap_or_default();
+        let a = std::env::var("ONYX_LOG_CB_DWORD").map(|t| parse(&t)).unwrap_or_default();
         if !a.is_empty() {
             host::log!("gfx: logging budget dwords at first dispatch: {a:?}");
         }

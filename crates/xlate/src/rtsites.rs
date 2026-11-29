@@ -870,13 +870,13 @@ mod tests {
     }
 
     /// Where each site's minimum distance (`Site::tmin`, the register the accept code compares
-    /// the hit distance with) gets its value, in the programs `VICTORY_RT_PROGRAMS` names: the
+    /// the hit distance with) gets its value, in the programs `ONYX_RT_PROGRAMS` names: the
     /// definitions behind the compare's operand, through moves and joins, by kind of leaf.
     #[test]
     fn the_title_s_minimum_distances_when_given() {
         use crate::ir::{Reg, Value};
         use std::collections::{BTreeMap, HashMap};
-        let Some(dir) = std::env::var_os("VICTORY_RT_PROGRAMS") else { return };
+        let Some(dir) = std::env::var_os("ONYX_RT_PROGRAMS") else { return };
         let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
         for e in std::fs::read_dir(dir).unwrap() {
             let path = e.unwrap().path();
@@ -972,11 +972,11 @@ mod tests {
         }
     }
 
-    /// The scratch listings' programs, when `VICTORY_RT_PROGRAMS` names their directory of
+    /// The scratch listings' programs, when `ONYX_RT_PROGRAMS` names their directory of
     /// containers (the user's own cache, read in place; nothing is copied here).
     #[test]
     fn the_title_programs_when_given() {
-        let Some(dir) = std::env::var_os("VICTORY_RT_PROGRAMS") else { return };
+        let Some(dir) = std::env::var_os("ONYX_RT_PROGRAMS") else { return };
         let mut total = [0usize; 2];
         let mut programs = [0usize; 2];
         let mut masks = [0usize; 3];

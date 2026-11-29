@@ -1,6 +1,6 @@
 //! Nothing of ours ends a run: with no builder (one never made, or a device that refused it),
 //! the game's calls are answered as for no structures, each counted under its WENT ON name.
-//! (Strict, `VICTORY_STRICT=1`, still stops; not set here.)
+//! (Strict, `ONYX_STRICT=1`, still stops; not set here.)
 
 use std::ffi::c_void;
 use windows::core::HRESULT;

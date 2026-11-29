@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use windows::Win32::Graphics::Direct3D12::*;
 
 mod ring; // lane I2: host ring chunks given per game chunk, freed by the card
-pub(crate) mod truth; // lane I1 r3k: VICTORY_SLOT_TRUTH, the game's record against the host slot
+pub(crate) mod truth; // lane I1 r3k: ONYX_SLOT_TRUTH, the game's record against the host slot
 
 /// The console's descriptor record (X-241): game slots are this far apart.
 pub(crate) const RECORD: usize = 32;
@@ -83,7 +83,7 @@ pub(crate) struct Views {
     /// it fits): game ring slot i is host ring slot i mod this.
     host_ring: OnceLock<usize>,
     /// Per host ring chunk: the game chunk last written there + 1, and the present it was (the
-    /// fixed fold, `VICTORY_RING_FOLD=1`).
+    /// fixed fold, `ONYX_RING_FOLD=1`).
     chunk_owner: OnceLock<Box<[std::sync::atomic::AtomicU64]>>,
     /// (lane I2) A folded ring's host chunks, given per game chunk at its first use (ring.rs).
     chunks: OnceLock<ring::Chunks>,
@@ -246,7 +246,7 @@ pub(crate) fn ring_size(n: usize, chunk: usize, others: usize, host: usize) -> O
 /// into a host ring at the top of the host heap: the game ring's size where the heap holds it
 /// beside the game's other slots, else a whole divisor of its chunks (the 3080's 1,000,000 hold
 /// 108 of the game's 216; the chunk is the game's, read: `ring_chunk`): game chunk k is host chunk
-/// k mod that (with VICTORY_RING_FOLD=1; else given per use, ring.rs), so a table stays contiguous and
+/// k mod that (with ONYX_RING_FOLD=1; else given per use, ring.rs), so a table stays contiguous and
 /// the chunks in flight (the game takes them in ring order, about two frames' worth) never share
 /// one; a host chunk taken again within two presents is counted and logged.
 pub fn set_view_ring(lo: usize, bytes: usize) {
@@ -273,8 +273,8 @@ pub fn set_view_ring(lo: usize, bytes: usize) {
     let _ = v.host_ring.set(r);
     let _ = v.chunk_owner.set((0..r.div_ceil(chunk)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect());
     // (lane I2) A folded ring: host chunks given per game chunk as it is used (its slot-table
-    // entries then); the fixed fold with VICTORY_RING_FOLD=1.
-    if r < n && std::env::var("VICTORY_RING_FOLD").as_deref() != Ok("1") {
+    // entries then); the fixed fold with ONYX_RING_FOLD=1.
+    if r < n && std::env::var("ONYX_RING_FOLD").as_deref() != Ok("1") {
         // As many host chunks as the game has, the heap's room permitting (`GameTokens::room`).
         let _ = v.chunks.set(ring::Chunks::new(n / chunk, (n / chunk).min(host_slots() as usize / chunk)));
         host::log!("gfx: view ring host chunks given per game chunk at its first use, taken back once no list in flight bound them");
@@ -730,7 +730,7 @@ fn chunk_start(h: usize) -> usize {
 /// again (later, never too early).
 pub(crate) unsafe extern "win64" fn chunk_retired(_returned: usize, _queue: usize, _held: usize, retired: usize, _token: usize) {
     // On the game's render thread (X-715's retirements; run 16: FUN_1443c38a0's packets): its time
-    // is ours, counted with gfx's entries (VICTORY_CALL_COSTS=1 names it).
+    // is ours, counted with gfx's entries (ONYX_CALL_COSTS=1 names it).
     let _ours = crate::ours_at(118, "chunk_retired");
     RETIRE_CALLS.hit();
     let Some(v) = get() else { return };

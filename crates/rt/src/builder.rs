@@ -14,11 +14,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use xlate::nativert as img;
 
-/// Native ray tracing's images (`VICTORY_NATIVE_RT=1`, or `check`: the engine's switch for the
+/// Native ray tracing's images (`ONYX_NATIVE_RT=1`, or `check`: the engine's switch for the
 /// same layer): off, nothing at the game's destinations changes.
 pub fn images() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_RT").is_some_and(|v| v == "1" || v == "check"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_NATIVE_RT").is_some_and(|v| v == "1" || v == "check"))
 }
 
 // The vertex pass (image.hlsl) writes these words itself.
@@ -66,16 +66,16 @@ const ALLOW_UPDATE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALL
 const ALLOW_COMPACTION: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0;
 const FAST_TRACE: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0;
 const FAST_BUILD: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0;
-static ROLE: host::Counter = host::Counter::new("rt: build flags chosen by role (VICTORY_RT_ROLE_FLAGS)");
+static ROLE: host::Counter = host::Counter::new("rt: build flags chosen by role (ONYX_RT_ROLE_FLAGS)");
 
-/// Plan 16A, build choices by role, off unless `VICTORY_RT_ROLE_FLAGS` is set (gate 6 measures
+/// Plan 16A, build choices by role, off unless `ONYX_RT_ROLE_FLAGS` is set (gate 6 measures
 /// it): a bottom level the game refits is built for fast tracing; top levels, rebuilt every
 /// frame, for fast tracing (`trace`, the default when on) or fast building (`build`). The same
 /// rule applies to the refit as to its build, so their flags stay equal as updates require.
 /// Compaction stays the game's own (it copies what it never refits).
 fn role_flags(flags: i32, tlas: bool) -> i32 {
     static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let Some(mode) = MODE.get_or_init(|| std::env::var("VICTORY_RT_ROLE_FLAGS").ok()) else { return flags };
+    let Some(mode) = MODE.get_or_init(|| std::env::var("ONYX_RT_ROLE_FLAGS").ok()) else { return flags };
     let speed = if tlas && mode == "build" { FAST_BUILD } else { FAST_TRACE };
     let out = if tlas || flags & ALLOW_UPDATE != 0 { flags & !(FAST_TRACE | FAST_BUILD) | speed } else { flags };
     if out != flags {

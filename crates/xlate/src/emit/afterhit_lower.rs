@@ -1,4 +1,4 @@
-//! `VICTORY_RT_AFTERHIT` in the lowering (`super::super::afterhit`): a listed read of the hit
+//! `ONYX_RT_AFTERHIT` in the lowering (`super::super::afterhit`): a listed read of the hit
 //! after a walk, answered from the lane's ray query. Translator lane.
 
 use super::super::afterhit::{CHOSE_CANDIDATE, Field, RT_AFTERHIT_EACH, program_index};

@@ -53,7 +53,7 @@ static SPLIT: host::Counter = host::Counter::new("mem: game resources split over
 /// `resource_made` answers `PcMemory`: one resource per span behind the one game object, views
 /// and binds resolved by offset. The graphics heap is one card home (`graphics_heap_mapped`), so
 /// a resource over it is not split; this remains only for the fallback with the heap in PC
-/// memory (`VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0`). `None` when one home covers the range (or it
+/// memory (`ONYX_MEM_GRAPHICS_HEAP_ON_CARD=0`). `None` when one home covers the range (or it
 /// is not all ours). Spans are in address order and cover the range.
 pub fn resource_spans(va: u64, len: u64) -> Option<Vec<Span>> {
     let (va, len) = (va as usize, len as usize);
@@ -128,7 +128,7 @@ pub(crate) fn piece_ranges() -> Vec<(usize, usize)> {
 
 const POOL_TARGETS: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0);
 static POOL_TO_CARD: host::Counter = host::Counter::new("mem: write-only pool resources the card writes, homed in a card heap (the pool in PC memory)");
-static KEPT_IN_PC: host::Counter = host::Counter::new("mem: placeholder-area resources kept in PC memory opened for the card (VICTORY_MEM_POOL_IN_PC=1: no fenced heaps)");
+static KEPT_IN_PC: host::Counter = host::Counter::new("mem: placeholder-area resources kept in PC memory opened for the card (ONYX_MEM_POOL_IN_PC=1: no fenced heaps)");
 static MADE: host::Counter = host::Counter::new("mem: placeholder-area resources made");
 static TO_CARD: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a card heap (targets, shader-written)");
 static IN_PIECE: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a piece on the card");
@@ -167,7 +167,7 @@ fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Resourc
             TO_CARD.hit();
             return ResourceHome::Card;
         }
-        // The write-only pool in PC memory (VICTORY_MEM_POOL_IN_PC=1): an upload heap's buffer
+        // The write-only pool in PC memory (ONYX_MEM_POOL_IN_PC=1): an upload heap's buffer
         // takes no unordered access, so what the card writes there (and renders into) is made in
         // a card heap of its own, as in the placeholder area (gate5a: error 340 on a view into it).
         Some(r) if !buffer && r.home == crate::Home::WriteOnlyPool && !crate::card::pool_bytes().1 && flags.0 & POOL_TARGETS.0 != 0 => {
@@ -438,7 +438,7 @@ fn free_range(va: usize, len: usize) {
 /// has declared parts over the whole placeholder (its splits are its own VirtualFree calls, which
 /// would fail on a card heap's mapping), or at `attach_device` if the device comes later, bytes
 /// carried. Pages mapped into it afterwards are shown by copying their bytes in (`show_on_card`).
-/// `VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0` is the fallback that leaves it in PC memory.
+/// `ONYX_MEM_GRAPHICS_HEAP_ON_CARD=0` is the fallback that leaves it in PC memory.
 /// Homes made over the range before the move would go stale: one stops the run.
 pub(crate) fn graphics_heap_mapped(at: Option<usize>) {
     if !graphics_heap_goes_to_card() {
@@ -500,7 +500,7 @@ pub(crate) fn graphics_heap_refused() -> u64 {
 
 static GRAPHICS_HEAP_REFUSED: host::Counter = host::Counter::new("mem: the graphics heap's one buffer REFUSED by the card, left in PC memory (slow form)");
 /// Whether the graphics heap's card-read parts go onto the card (the default) rather than stay in
-/// PC memory (`VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0`).
+/// PC memory (`ONYX_MEM_GRAPHICS_HEAP_ON_CARD=0`).
 /// A commit of a class only the card uses. The game makes one resource over each, a depth
 /// target, and the processor never writes it: its making skips the initial-data copy and keeps no
 /// processor pointer (exe: read by lane B, to be validated (B-12)). Its home is that resource,
@@ -511,7 +511,7 @@ pub(crate) fn card_only(what: &str) -> bool {
 
 pub(crate) fn graphics_heap_goes_to_card() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_MEM_GRAPHICS_HEAP_ON_CARD").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("ONYX_MEM_GRAPHICS_HEAP_ON_CARD").as_deref() != Ok("0"))
 }
 
 /// Whether the graphics heap at `base` has moved its card-read parts onto the card.
@@ -537,7 +537,7 @@ fn while_fenced() {
 
 fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), String> {
     if crate::card::in_pc() {
-        return Err("VICTORY_MEM_POOL_IN_PC=1: no fenced card heaps".into());
+        return Err("ONYX_MEM_POOL_IN_PC=1: no fenced card heaps".into());
     }
     let dev = crate::card::device0().ok_or("no device yet")?;
     let ty = crate::card::upload_heap_type(&dev);

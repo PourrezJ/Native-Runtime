@@ -1,4 +1,4 @@
-//! The listener (`VICTORY_LISTEN=1`): every method table and export of ours handed to the game
+//! The listener (`ONYX_LISTEN=1`): every method table and export of ours handed to the game
 //! goes through `listen`, which, when the switch is on, puts a thunk in front of each entry.
 //! Each thunk calls its target and comes back, and records per (table, slot, caller): the
 //! call count, the first call's four integer arguments and what it returned, and the latest
@@ -50,7 +50,7 @@ static ORDER: AtomicU64 = AtomicU64::new(0);
 /// Whether the switch is on (read once).
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_LISTEN").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("ONYX_LISTEN").as_deref() == Ok("1"))
 }
 
 /// Entry `slot` of `table`, function `f`: `f` itself when the listener is off, else a thunk
@@ -68,7 +68,7 @@ pub fn listen(table: &str, slot: u32, f: usize) -> usize {
     }
     let s: &'static Site = Box::leak(Box::new(Site { table: table.to_string(), slot, target: f, order: AtomicU64::new(0), calls: AtomicU64::new(0), callers: Mutex::new(Vec::new()), overflow: AtomicU64::new(0) }));
     SITES.lock().unwrap_or_else(|e| e.into_inner()).push(s);
-    let t = crate::bind::emit_thunk(s as *const Site as usize, victory_listen_common as *const () as usize);
+    let t = crate::bind::emit_thunk(s as *const Site as usize, onyx_listen_common as *const () as usize);
     made.insert((table.to_string(), slot, f), t);
     t
 }
@@ -87,10 +87,10 @@ pub fn listen_table(table: &str, entries: &mut [usize]) {
 // xmm0-3, 0x110 the caller's index. The return address is at 0x118, the caller's fifth
 // argument at 0x140.
 std::arch::global_asm!(
-    ".globl victory_listen_common",
+    ".globl onyx_listen_common",
     ".p2align 4",
-    ".if {W}", ".seh_proc victory_listen_common", ".endif",
-    "victory_listen_common:",
+    ".if {W}", ".seh_proc onyx_listen_common", ".endif",
+    "onyx_listen_common:",
     "sub rsp, 0x118", ".if {W}", ".seh_stackalloc 0x118", ".endif",
     ".if {W}", ".seh_endprologue", ".endif",
     "mov [rsp+0xa0], rcx", "mov [rsp+0xa8], rdx", "mov [rsp+0xb0], r8", "mov [rsp+0xb8], r9",
@@ -129,7 +129,7 @@ std::arch::global_asm!(
     W = const (cfg!(windows) as u32),
 );
 extern "win64" {
-    fn victory_listen_common();
+    fn onyx_listen_common();
 }
 
 #[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
@@ -232,13 +232,13 @@ fn totals_now() -> (u64, u64, u64) {
     (j, r, all.saturating_sub(j))
 }
 
-/// The file: `logs_dir()\<run>.calls.tsv` (run: `VICTORY_RUN`, else "listen").
+/// The file: `logs_dir()\<run>.calls.tsv` (run: `ONYX_RUN`, else "listen").
 pub fn file() -> std::path::PathBuf {
     crate::paths::logs_dir().join(format!("{}.calls.tsv", run_name()))
 }
 
 pub fn run_name() -> String {
-    std::env::var("VICTORY_RUN").unwrap_or_else(|_| "listen".into())
+    std::env::var("ONYX_RUN").unwrap_or_else(|_| "listen".into())
 }
 
 static AT_WRITE: std::sync::RwLock<Vec<fn()>> = std::sync::RwLock::new(Vec::new());
@@ -306,7 +306,7 @@ fn write_calls() {
 }
 
 // ---------------------------------------------------------------------------------------
-// Gathering runs (`VICTORY_UNWRITTEN`, diag builds only; a release build ignores it): a call
+// Gathering runs (`ONYX_UNWRITTEN`, diag builds only; a release build ignores it): a call
 // to an unwritten method or import no longer stops the run. It is counted and logged once
 // with its caller, and answered so the game goes on; `<run>.unwritten.tsv` lists every one.
 //   continue: a method answers E_NOTIMPL; an import answers 0 with last error 120
@@ -338,13 +338,13 @@ pub(crate) fn gather() -> Gather {
 
 fn gather_mode() -> Gather {
     {
-        let m = match std::env::var("VICTORY_UNWRITTEN").as_deref() {
+        let m = match std::env::var("ONYX_UNWRITTEN").as_deref() {
             Ok("continue") => Gather::Continue,
             Ok("ok") => Gather::Ok,
             _ => return Gather::Stop,
         };
         if !cfg!(debug_assertions) {
-            crate::log!("host: VICTORY_UNWRITTEN is for diag builds only; this build stops at an unwritten call");
+            crate::log!("host: ONYX_UNWRITTEN is for diag builds only; this build stops at an unwritten call");
             return Gather::Stop;
         }
         m
@@ -365,18 +365,18 @@ static HOLES: Mutex<Vec<Hole>> = Mutex::new(Vec::new());
 static HOLE_CALLS: crate::Counter = crate::Counter::new("host: gathering: calls to unwritten methods and imports answered and gone past");
 
 std::arch::global_asm!(
-    ".globl victory_answer_notimpl",
-    "victory_answer_notimpl:",
+    ".globl onyx_answer_notimpl",
+    "onyx_answer_notimpl:",
     "mov eax, 0x80004001",
     "ret",
-    ".globl victory_answer_zero",
-    "victory_answer_zero:",
+    ".globl onyx_answer_zero",
+    "onyx_answer_zero:",
     "xor eax, eax",
     "ret",
 );
 extern "win64" {
-    fn victory_answer_notimpl();
-    fn victory_answer_zero();
+    fn onyx_answer_notimpl();
+    fn onyx_answer_zero();
 }
 
 /// An unwritten `table!name` called from `ret` with `args`: in a gathering run, where to go
@@ -387,9 +387,9 @@ pub(crate) fn unwritten_hit(table: &str, name: &str, method: bool, ret: usize, a
         return None;
     }
     let (answer, said): (usize, &'static str) = match (mode, method) {
-        (Gather::Ok, _) => (victory_answer_zero as *const () as usize, "S_OK (0), outputs untouched"),
-        (_, true) => (victory_answer_notimpl as *const () as usize, "E_NOTIMPL"),
-        (_, false) => (victory_answer_zero as *const () as usize, "0, last error 120"),
+        (Gather::Ok, _) => (onyx_answer_zero as *const () as usize, "S_OK (0), outputs untouched"),
+        (_, true) => (onyx_answer_notimpl as *const () as usize, "E_NOTIMPL"),
+        (_, false) => (onyx_answer_zero as *const () as usize, "0, last error 120"),
     };
     HOLE_CALLS.hit();
     let mut h = HOLES.lock().unwrap_or_else(|e| e.into_inner());
@@ -486,7 +486,7 @@ pub(crate) fn arm(addr: usize, fail: bool, label: &str, ret: usize) {
     ARMED.store(true, Ordering::Release);
 }
 
-// ---- Probes (diag `VICTORY_PROBE=1`): `sites_dir()\host.probe.txt`, one site a line:
+// ---- Probes (diag `ONYX_PROBE=1`): `sites_dir()\host.probe.txt`, one site a line:
 //   name  rva  len  fnv1a64  probe  max  item...   # note
 // At each hit (the first `max` logged, the rest counted) a PROBE line with each item:
 //   a register (rax rcx rdx rbx rsp rbp rsi rdi r8..r15): its value;
@@ -517,7 +517,7 @@ pub(crate) fn trap_probe(at: usize, ctx: usize) {
         crate::log!("PROBE {label} at the game's trap {}: {}", crate::crash::place(*addr), parts.join(" "));
     }
 }
-static PROBE_HITS: crate::Counter = crate::Counter::new("host: probe hits (diag VICTORY_PROBE)");
+static PROBE_HITS: crate::Counter = crate::Counter::new("host: probe hits (diag ONYX_PROBE)");
 
 /// What a lower layer knows of an address, for `book:` probe items (mem: region, page, tile).
 pub fn set_describer(f: fn(usize) -> String) {
@@ -610,10 +610,10 @@ fn probe_item(ctx: usize, item: &str) -> String {
     format!("{item}=?")
 }
 
-/// Arm `host.probe.txt` (diag `VICTORY_PROBE=1`) against the exe at `exe_base` (a byte
+/// Arm `host.probe.txt` (diag `ONYX_PROBE=1`) against the exe at `exe_base` (a byte
 /// mismatch stops, as a patch's does).
 pub(crate) fn arm_probes(exe_base: usize, exe_size: usize) {
-    if !cfg!(debug_assertions) || std::env::var("VICTORY_PROBE").as_deref() != Ok("1") {
+    if !cfg!(debug_assertions) || std::env::var("ONYX_PROBE").as_deref() != Ok("1") {
         return;
     }
     PROBE_EXE.store(exe_base, Ordering::Relaxed);
@@ -792,8 +792,8 @@ pub(crate) unsafe fn on_exception(code: u32, at: usize, ctx: usize) -> Option<i3
     }
 }
 
-/// Tests that set the process's switches and run name (`VICTORY_LISTEN`, `VICTORY_UNWRITTEN`,
-/// `VICTORY_RUN`) run one at a time: the switches decide what the others' calls do and the run
+/// Tests that set the process's switches and run name (`ONYX_LISTEN`, `ONYX_UNWRITTEN`,
+/// `ONYX_RUN`) run one at a time: the switches decide what the others' calls do and the run
 /// name names the files they read back.
 #[cfg(test)]
 pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -816,9 +816,9 @@ mod tests {
     #[test]
     fn a_listened_call_comes_back_and_is_written() {
         let _l = serial();
-        std::env::set_var("VICTORY_LISTEN", "1");
-        std::env::set_var("VICTORY_RUN", format!("listen-test-{}", std::process::id()));
-        std::env::set_var("VICTORY_LOGS", std::env::temp_dir());
+        std::env::set_var("ONYX_LISTEN", "1");
+        std::env::set_var("ONYX_RUN", format!("listen-test-{}", std::process::id()));
+        std::env::set_var("ONYX_LOGS", std::env::temp_dir());
         assert!(on());
         let f = listen("test table", 7, add as *const () as usize);
         assert_ne!(f, add as *const () as usize, "a thunk in front");
@@ -846,9 +846,9 @@ mod tests {
     #[test]
     fn a_gathering_run_goes_past_unwritten_calls_and_lists_them() {
         let _l = serial();
-        std::env::set_var("VICTORY_UNWRITTEN", "continue");
-        std::env::set_var("VICTORY_LOGS", std::env::temp_dir());
-        std::env::set_var("VICTORY_RUN", format!("gather-test-{}", std::process::id()));
+        std::env::set_var("ONYX_UNWRITTEN", "continue");
+        std::env::set_var("ONYX_LOGS", std::env::temp_dir());
+        std::env::set_var("ONYX_RUN", format!("gather-test-{}", std::process::id()));
         let m = crate::unwritten("test iface", "slot 9 (+0x48)") as usize;
         let i = crate::bind::make_thunk("test.dll", "Missing", 0, 0);
         type F = unsafe extern "win64" fn(u64, u64) -> u32;
@@ -865,7 +865,7 @@ mod tests {
         assert_eq!((c[1], c[3], c[5]), ("slot 9 (+0x48)", "2", "E_NOTIMPL"), "{row}");
         assert!(c[4].starts_with("0x11,0x22,"), "the first call's arguments: {row}");
         assert!(text.lines().any(|l| l.starts_with("test.dll\tMissing\t") && l.ends_with("0, last error 120")), "{text}");
-        std::env::remove_var("VICTORY_UNWRITTEN");
+        std::env::remove_var("ONYX_UNWRITTEN");
         let _ = std::fs::remove_file(p);
     }
 
@@ -880,7 +880,7 @@ mod tests {
     #[test]
     fn a_checked_answer_is_judged_both_ways() {
         let _l = serial();
-        std::env::set_var("VICTORY_LISTEN", "1");
+        std::env::set_var("ONYX_LISTEN", "1");
         #[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
         #[allow(clashing_extern_declarations)]
         extern "win64" {

@@ -161,7 +161,7 @@ pub fn exe_export(name: &str) -> Option<usize> {
 
 /// A stop. `stop!("name", fallback)`: in a run it goes on: `WENT ON name` logged at its first
 /// hit, a counter of that name, and `fallback` is the macro's value (the answer that lets the
-/// game go on: not found, the failure the game handles, a plain result); `VICTORY_STRICT=1` and
+/// game go on: not found, the failure the game handles, a plain result); `ONYX_STRICT=1` and
 /// the calling crate's unit tests keep the stop. `stop!("name")` (no fallback) still ends the
 /// run: the form for sites not given their answer yet.
 #[macro_export]
@@ -189,10 +189,10 @@ pub fn on_wine() -> bool {
     })
 }
 
-/// Whether a stop ends the run (`VICTORY_STRICT=1`).
+/// Whether a stop ends the run (`ONYX_STRICT=1`).
 pub fn strict() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("VICTORY_STRICT").as_deref() == Ok("1"))
+    *S.get_or_init(|| std::env::var("ONYX_STRICT").as_deref() == Ok("1"))
 }
 
 /// A stop that goes on (see `stop!`): counted under its name, `WENT ON <name>` logged at its
@@ -226,7 +226,7 @@ extern "win64" {
 /// its commit limit and freezes it). A named object lives as long as its process; a later
 /// instance waits here until the earlier one has ended.
 fn one_instance() {
-    let name: Vec<u16> = "Local\\victory-native-one-instance\0".encode_utf16().collect();
+    let name: Vec<u16> = "Local\\onyx-one-instance\0".encode_utf16().collect();
     let mut said = false;
     loop {
         let h = unsafe { CreateMutexW(0, 0, name.as_ptr()) };
@@ -247,12 +247,12 @@ fn one_instance() {
 /// Map the exe, bind imports (Windows' own straight to Windows, console-only to `tables`),
 /// apply patches, call the entry point. Lane A writes this; gate 0 is its first proof.
 ///
-/// Switches: `VICTORY_CENSUS=1` logs, in order, the first touch of every import and every
-/// run-time load; `VICTORY_DRY=1` maps and binds everything and ends before any game code
-/// runs; `VICTORY_RUN=<name>` also writes the log to `logs_dir()\<name>.log`;
-/// `VICTORY_EXE` names another exe (the tests' own).
+/// Switches: `ONYX_CENSUS=1` logs, in order, the first touch of every import and every
+/// run-time load; `ONYX_DRY=1` maps and binds everything and ends before any game code
+/// runs; `ONYX_RUN=<name>` also writes the log to `logs_dir()\<name>.log`;
+/// `ONYX_EXE` names another exe (the tests' own).
 pub fn run(tables: &[Exports]) -> ! {
-    if let Some(run) = std::env::var_os("VICTORY_RUN") {
+    if let Some(run) = std::env::var_os("ONYX_RUN") {
         one_instance();
         let dir = paths::logs_dir();
         let _ = std::fs::create_dir_all(&dir);

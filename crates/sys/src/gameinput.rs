@@ -2,8 +2,8 @@
 //! stuff in if it helps us map controls really fast"): wt-int crates/victory-hle/src/modules/
 //! gameinput.rs (GPL-3.0, the private build's licence copy policy), its tests left behind. It is
 //! the whole GameInput object: XInput pads, a keyboard stand-in pad, mouse look, and
-//! `VICTORY_KEYS_FILE` (keys added to a file are pressed: the orchestrator's guided runs).
-//! To be replaced by a PC input layer of our own; `VICTORY_INPUT=pc` uses the PC's GameInput.
+//! `ONYX_KEYS_FILE` (keys added to a file are pressed: the orchestrator's guided runs).
+//! To be replaced by a PC input layer of our own; `ONYX_INPUT=pc` uses the PC's GameInput.
 #![allow(dead_code, unused_variables, clippy::all)]
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
 //! (host slots 0-3); while none is connected, the keyboard drives one
@@ -97,7 +97,7 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
 ];
 
 /// Opt-in GTA V PC-style keyboard bindings for the stand-in gamepad
-/// (`VICTORY_KBM_GTA=1`). Left stick stays W/A/S/D; right stick is driven by
+/// (`ONYX_KBM_GTA=1`). Left stick stays W/A/S/D; right stick is driven by
 /// mouse look (toggled with F2 or `` ` `` / `~`) plus I/J/K/L fallback;
 /// triggers come from LMB (RT) and RMB (LT). `Host::keys()` reports specific
 /// left/right modifiers (`0xA0..=0xA5`) rather than generic `0x10..=0x12`.
@@ -152,20 +152,20 @@ fn parse_env_flag(value: &str) -> bool {
     )
 }
 
-/// GTA V PC-style keyboard + mouse stand-in pad (`VICTORY_KBM_GTA=1`).
+/// GTA V PC-style keyboard + mouse stand-in pad (`ONYX_KBM_GTA=1`).
 /// Off by default so the existing keyboard table and tests stay unchanged.
 fn gta_kbm() -> bool {
     static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("VICTORY_KBM_GTA").is_ok_and(|v| parse_env_flag(&v)));
+        LazyLock::new(|| std::env::var("ONYX_KBM_GTA").is_ok_and(|v| parse_env_flag(&v)));
     *ENABLED
 }
 
-/// Mouse-look sensitivity multiplier for `VICTORY_KBM_GTA=1`
-/// (`VICTORY_MOUSE_SENS`, default `1.0`).
+/// Mouse-look sensitivity multiplier for `ONYX_KBM_GTA=1`
+/// (`ONYX_MOUSE_SENS`, default `1.0`).
 #[cfg(windows)]
 fn mouse_sens() -> f32 {
     static SENS: LazyLock<f32> = LazyLock::new(|| {
-        std::env::var("VICTORY_MOUSE_SENS")
+        std::env::var("ONYX_MOUSE_SENS")
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
@@ -174,11 +174,11 @@ fn mouse_sens() -> f32 {
     *SENS
 }
 
-/// Invert mouse Y axis for `VICTORY_KBM_GTA=1` (`VICTORY_MOUSE_INVERT_Y=1`).
+/// Invert mouse Y axis for `ONYX_KBM_GTA=1` (`ONYX_MOUSE_INVERT_Y=1`).
 #[cfg(windows)]
 fn mouse_invert_y() -> bool {
     static INVERT: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("VICTORY_MOUSE_INVERT_Y").is_ok_and(|v| parse_env_flag(&v)));
+        LazyLock::new(|| std::env::var("ONYX_MOUSE_INVERT_Y").is_ok_and(|v| parse_env_flag(&v)));
     *INVERT
 }
 
@@ -295,7 +295,7 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
-    /// Extra stand-in pad input from the mouse when `VICTORY_KBM_GTA=1`.
+    /// Extra stand-in pad input from the mouse when `ONYX_KBM_GTA=1`.
     /// When `active` is false (a physical controller owns input), any active
     /// mouse-look capture must be released without warping the cursor.
     fn mouse_pad(&mut self, _active: bool) -> PadState {
@@ -346,14 +346,14 @@ fn merged(a: PadState, b: PadState) -> PadState {
 }
 
 /// Whether the title sees one pad that is always there, fed by the keyboard
-/// and by every host pad (on by default; `VICTORY_ONE_PAD=0` shows each host
+/// and by every host pad (on by default; `ONYX_ONE_PAD=0` shows each host
 /// pad as a device of its own, and the stand-in only while there is none).
 /// The title keeps to the pad it started with: with the stand-in taken away
 /// when a pad was switched on, it showed its controller-disconnected screen
 /// until the pad was off again. It also keeps a pad the host lists twice (its
 /// own slot and a remapper's) from being two players.
 fn one_pad() -> bool {
-    std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
+    std::env::var_os("ONYX_ONE_PAD").is_none_or(|v| v != "0")
 }
 
 #[repr(C)]
@@ -413,7 +413,7 @@ fn kind(index: usize) -> u32 {
 impl Device {
     fn new(index: usize) -> Device {
         let mut id = [0; 32];
-        id[..7].copy_from_slice(b"victory");
+        id[..4].copy_from_slice(b"onyx");
         id[31] = index as u8 + 1;
         let info = DeviceInfo {
             size: size_of::<DeviceInfo>() as u32,
@@ -1422,7 +1422,7 @@ mod host {
             self.empty_until[slot] = None;
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
-            // The scripted keys (`VICTORY_KEYS`) also press the first
+            // The scripted keys (`ONYX_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
@@ -1587,16 +1587,16 @@ mod host {
         }
     }
 
-    /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
+    /// Debugging aid: `ONYX_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-    /// In every build (it was diagnostics only), with `VICTORY_KEYS_FILE`'s keys: the run tools
+    /// In every build (it was diagnostics only), with `ONYX_KEYS_FILE`'s keys: the run tools
     /// (`run\toscene.ps1`) drive release runs too. Neither set, no key.
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
-            let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
+            let list = std::env::var("ONYX_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
                 let (at, key) = entry.split_once(':')?;
                 let vk = named(key)?;
@@ -1638,13 +1638,13 @@ mod host {
         })
     }
 
-    /// `VICTORY_KEYS_FILE=<file>`: each whole line added to the file, `<key>` or
+    /// `ONYX_KEYS_FILE=<file>`: each whole line added to the file, `<key>` or
     /// `<key>:<milliseconds>`, is held from when it is read (300 ms unless said), with or without
-    /// focus; keys as for `VICTORY_KEYS`. A run can be driven from outside without knowing its
+    /// focus; keys as for `ONYX_KEYS`. A run can be driven from outside without knowing its
     /// timing in advance. (ported from the bench session's batch-night d4c7eb3c, this repository)
     fn from_file() -> Vec<u8> {
         static PATH: LazyLock<Option<std::ffi::OsString>> =
-            LazyLock::new(|| std::env::var_os("VICTORY_KEYS_FILE"));
+            LazyLock::new(|| std::env::var_os("ONYX_KEYS_FILE"));
         // Lines taken so far, when the file was last read, keys held and until when.
         static STATE: Mutex<(usize, Option<Instant>, Vec<(Instant, u8)>)> =
             Mutex::new((0, None, Vec::new()));

@@ -1,7 +1,7 @@
 //! The host's graphics card, by opt-in and for one process at a time.
 //!
 //! - **Opt-in.** Tests, the bench (`emit::bench`), the reference check and offline tools make
-//!   their D3D12 device on the software adapter (WARP) unless `VICTORY_CARD=1` ([`allowed`]). A
+//!   their D3D12 device on the software adapter (WARP) unless `ONYX_CARD=1` ([`allowed`]). A
 //!   fault on WARP is an error in this process; on the card it resets the display driver, which
 //!   removes every device on the adapter, a game run's too (four such resets on 2026-11-26 came
 //!   from these tools).
@@ -16,11 +16,11 @@ pub const MUTEX: &str = "Local\\VictoryCard";
 
 /// Set by a holder for worker processes it starts and waits for (`victory
 /// warm`): they make their devices on the card under its hold.
-pub const HELD: &str = "VICTORY_CARD_HELD";
+pub const HELD: &str = "ONYX_CARD_HELD";
 
-/// `VICTORY_CARD=1`: tools and tests may use the card.
+/// `ONYX_CARD=1`: tools and tests may use the card.
 pub fn allowed() -> bool {
-    std::env::var_os("VICTORY_CARD").is_some_and(|v| v == "1")
+    std::env::var_os("ONYX_CARD").is_some_and(|v| v == "1")
 }
 
 /// Takes the card for this process ([`MUTEX`]): `Err("card busy …")` when another process holds
@@ -110,20 +110,20 @@ mod tests {
         drop(stop);
     }
 
-    /// Without `VICTORY_CARD=1` a test that asks for the card (`Host::new(false)`,
+    /// Without `ONYX_CARD=1` a test that asks for the card (`Host::new(false)`,
     /// `Host::card()`) is told to skip, and WARP is still there.
     #[test]
     fn the_card_is_opt_in() {
         use crate::emit::host::Host;
         if super::allowed() {
-            return eprintln!("VICTORY_CARD=1: not run");
+            return eprintln!("ONYX_CARD=1: not run");
         }
         assert!(Host::new(false).is_err_and(|e| e.starts_with("skipped")), "no card without the switch");
         assert!(Host::card().is_err_and(|e| e.starts_with("skipped")));
         let host = Host::new(true);
         if host.is_err() {
-            if std::env::var_os("VICTORY_TEST_NEED_DEVICE").is_some_and(|v| v == "1") {
-                panic!("the_card_is_opt_in: no WARP device (VICTORY_TEST_NEED_DEVICE=1)");
+            if std::env::var_os("ONYX_TEST_NEED_DEVICE").is_some_and(|v| v == "1") {
+                panic!("the_card_is_opt_in: no WARP device (ONYX_TEST_NEED_DEVICE=1)");
             }
             eprintln!("skipped: the_card_is_opt_in: no WARP device");
         }

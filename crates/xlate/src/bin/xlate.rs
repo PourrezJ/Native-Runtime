@@ -56,7 +56,7 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("one") && args.len() == 5 && args[4] == "--spirv" {
         xlate::emit::set_host_max_wave(32);
         // SAFETY: set before any thread starts; the translator reads it once.
-        unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
+        unsafe { std::env::set_var("ONYX_SLOT_REMAP", "1") };
         if xlate::emit::constants_raw() {
             xlate::emit::set_raw_views(xlate::emit::SLOT_STRIDES_COUNT);
         }
@@ -79,11 +79,11 @@ fn main() {
         return;
     }
     // `xlate one <container.dxbc> <out stem>`: one container as `build` translates it (wave 32,
-    // the slot remap, VICTORY_PORT_CBV as set), validated: <stem>.dxil and <stem>.bind, or why not.
+    // the slot remap, ONYX_PORT_CBV as set), validated: <stem>.dxil and <stem>.bind, or why not.
     if args.get(1).map(String::as_str) == Some("one") && args.len() == 4 {
         xlate::emit::set_host_max_wave(32);
         // SAFETY: set before any thread starts; the translator reads it once.
-        unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
+        unsafe { std::env::set_var("ONYX_SLOT_REMAP", "1") };
         if xlate::emit::constants_raw() {
             xlate::emit::set_raw_views(xlate::emit::SLOT_STRIDES_COUNT);
         }
@@ -244,9 +244,9 @@ fn main() {
             let remap = !args.iter().any(|a| a == "--no-slot-remap");
             if remap {
                 // SAFETY: set before any thread starts; the translator reads it once.
-                unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
+                unsafe { std::env::set_var("ONYX_SLOT_REMAP", "1") };
             }
-            // Renderer port 5 (VICTORY_PORT_CBV=1) reads constant buffers through raw twins;
+            // Renderer port 5 (ONYX_PORT_CBV=1) reads constant buffers through raw twins;
             // under the slot remap those are the table's second run, so they start at its
             // entry count (SLOT_REMAP_TWIN_BYTES) and no other place will do.
             let twins = xlate::emit::SLOT_STRIDES_COUNT;
@@ -264,7 +264,7 @@ fn main() {
             let num = |flag: &str, default: u32| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|t| t.parse().ok()).unwrap_or(default);
             xlate::emit::set_host_max_wave(32);
             // SAFETY: set before any thread starts; the translator reads it once.
-            unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
+            unsafe { std::env::set_var("ONYX_SLOT_REMAP", "1") };
             xlate::emit::set_raw_views(if xlate::emit::constants_raw() { xlate::emit::SLOT_STRIDES_COUNT } else { 0 });
             contract(&args[2], &args[4], num("--threads", 8) as usize).map(|_| 0)
         }
@@ -274,7 +274,7 @@ fn main() {
         Some("meshfit") if args.len() >= 5 && args[3] == "--out" => {
             xlate::emit::set_host_max_wave(32);
             // SAFETY: set before any thread starts; the translator reads it once.
-            unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
+            unsafe { std::env::set_var("ONYX_SLOT_REMAP", "1") };
             meshfit_cmd(&args[2], &args[4]).map(|_| 0)
         }
         _ => Err("usage: xlate build <shaders.rpf> --out <cache folder> [--threads N] [--max-wave N] [--view-limit N] [--raw-views N] [--no-slot-remap] [--spirv]\n       xlate one <container.dxbc> <out stem> [--spirv]".into()),

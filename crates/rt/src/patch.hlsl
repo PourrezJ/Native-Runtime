@@ -3,7 +3,7 @@
 // structure, and writes the per-instance table the converted walks read after a hit. An instance
 // naming an address we never built gets our empty structure and mask 0 (never hit), counted in
 // post[0]. (A null structure address is legal Direct3D 12, but WARP faults on it.)
-// With `records` (native ray tracing's images, VICTORY_NATIVE_RT=1) it also writes each
+// With `records` (native ray tracing's images, ONYX_NATIVE_RT=1) it also writes each
 // instance's 128-byte console record into the image (xlate::nativert::instance_record's
 // formula), and our descriptions drop FRONT_COUNTERCLOCKWISE, so a ray query reports the
 // triangle's raw winding (the records keep the game's flags: its walks cull with them).

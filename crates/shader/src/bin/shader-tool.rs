@@ -929,7 +929,7 @@ fn lift(out: &str) -> Result<(), String> {
     }
     std::fs::write(dir.join(stage_only.map_or("lift.tsv".to_string(), |s| format!("lift-s{s}.tsv"))), per).map_err(|e| e.to_string())?;
     // The constant-buffer form of the programs just written, on index.tsv's first line (gfx
-    // compares it with VICTORY_REAL_CONSTANTS and stops by name on a mismatch).
+    // compares it with ONYX_REAL_CONSTANTS and stops by name on a mismatch).
     write_marker(&dir)?;
     // Runtime lookup check: a lifted program's own container must lead back to it.
     let (mut back, mut other, mut none) = (0, 0, 0);

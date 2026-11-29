@@ -1,5 +1,5 @@
 //! Sound: the game's Opus voices decoded by Windows' in-box Opus decoder (Media Foundation),
-//! with `VICTORY_SOUND=1`; off, every voice command gets an empty result (mod.rs).
+//! with `ONYX_SOUND=1`; off, every voice command gets an empty result (mod.rs).
 //! exe: X-492..X-495, X-503 (request E-05).
 //!
 //! The game submits one Opus packet a command (without its u16 length prefix, at most 0x280
@@ -34,7 +34,7 @@ const PACKET_MAX: usize = 0x280;
 /// Sound is on: the decode answers the unit's commands.
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_SOUND").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("ONYX_SOUND").as_deref() == Ok("1"))
 }
 
 enum Cmd {

@@ -1,15 +1,15 @@
 //! The static census gate (TOP10 item 7, x1): every call the exe can make to a console DLL or a
 //! runtime interface has an answer of ours. Lane X's census carries the exe's code sites, so it
-//! stays out of the repo: VICTORY_CENSUS names it, else `scratch\port\exe\answers\
+//! stays out of the repo: ONYX_CENSUS names it, else `scratch\port\exe\answers\
 //! static-calls.tsv` above this crate; with neither the test says so and passes. With
 //! `-- --nocapture` the line `census: N of sys's rows answered` shows it ran.
 
 use std::path::{Path, PathBuf};
 
-/// The census text; None only when VICTORY_CENSUS is unset and none is found. A census named
+/// The census text; None only when ONYX_CENSUS is unset and none is found. A census named
 /// but unreadable fails: the gate never passes by not running.
 fn census() -> Option<String> {
-    let p = match std::env::var_os("VICTORY_CENSUS") {
+    let p = match std::env::var_os("ONYX_CENSUS") {
         Some(p) => PathBuf::from(p),
         None => Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().map(|a| a.join(r"scratch\port\exe\answers\static-calls.tsv")).find(|p| p.is_file())?,
     };
@@ -23,7 +23,7 @@ fn census() -> Option<String> {
 #[test]
 fn every_console_call_the_exe_can_make_has_an_answer() {
     let Some(text) = census() else {
-        eprintln!("census: static-calls.tsv not found (set VICTORY_CENSUS); not checked");
+        eprintln!("census: static-calls.tsv not found (set ONYX_CENSUS); not checked");
         return;
     };
     let exports = crate::exports();

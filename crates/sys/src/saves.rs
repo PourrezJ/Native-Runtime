@@ -231,9 +231,9 @@ impl Update {
 const IMPORTED: &str = ".imported";
 static IMPORTS: host::Counter = host::Counter::new("sys: earlier game saves copied into the PC layout (once)");
 
-/// The old layer's folder for this title, user and config id (`VICTORY_IMPORT_SAVES` overrides).
+/// The old layer's folder for this title, user and config id (`ONYX_IMPORT_SAVES` overrides).
 fn old_saves(config: &str) -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("VICTORY_IMPORT_SAVES") {
+    if let Some(p) = std::env::var_os("ONYX_IMPORT_SAVES") {
         return Some(PathBuf::from(p));
     }
     let title = crate::runtime::title()?;
@@ -550,7 +550,7 @@ mod tests {
     #[test]
     fn the_chapter_one_save_imports_and_lists() {
         let _one = LISTING.lock().unwrap_or_else(|e| e.into_inner());
-        let from = PathBuf::from(r"C:\Claude\Victory 30FPS Playable\run\data\7952987A\saves\0009000000000001\00000000-0000-0000-0000-00007952987a");
+        let from = PathBuf::from(r"C:\Onyx\run\data\7952987A\saves\0009000000000001\00000000-0000-0000-0000-00007952987a");
         if !from.is_dir() {
             println!("skipped: no earlier saves at {}", from.display());
             return;
@@ -569,7 +569,7 @@ mod tests {
             v
         };
         let before = snapshot(&from);
-        let root = std::env::temp_dir().join(format!("victory-import-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("onyx-import-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         assert!(import(&root, &from).unwrap() >= 1);
@@ -611,9 +611,9 @@ mod tests {
     fn the_save_load_initializes_finds_its_container_and_lists_its_blobs() {
         let _one = LISTING.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let home = std::env::temp_dir().join(format!("victory-save-load-{}", std::process::id()));
+            let home = std::env::temp_dir().join(format!("onyx-save-load-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&home);
-            std::env::set_var("VICTORY_STORAGE", &home);
+            std::env::set_var("ONYX_STORAGE", &home);
             let blk = block();
             let cfg = CString::new("contract-test").unwrap();
             assert_eq!(initialize_async(0, 1, cfg.as_ptr(), false, blk), S_OK);
@@ -646,7 +646,7 @@ mod tests {
             assert_eq!(seen, vec![("Save Game Body".to_string(), 7), ("Save Game Header".to_string(), 3)]);
             close_container(0, c);
             close_provider(0, p);
-            std::env::remove_var("VICTORY_STORAGE");
+            std::env::remove_var("ONYX_STORAGE");
             let _ = std::fs::remove_dir_all(&home);
         }
     }
@@ -662,7 +662,7 @@ mod tests {
     fn a_save_is_written_read_and_deleted() {
         let _one = LISTING.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let root = std::env::temp_dir().join(format!("victory-saves-{}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("onyx-saves-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
             let p = give(Provider { root: root.clone() });

@@ -59,7 +59,7 @@ pub(crate) fn pool_bytes() -> (usize, bool) {
     }
 }
 
-/// `VICTORY_MEM_POOL_IN_PC=1`: the write-only pool stays the game's own PC memory, opened as a
+/// `ONYX_MEM_POOL_IN_PC=1`: the write-only pool stays the game's own PC memory, opened as a
 /// heap for the card at its first bind (the slow form, every bind counted): no fence and so no
 /// driver wait at boot (15-30 s), and 2.2 GB of the card left to what it renders. Nothing else
 /// is fenced either (the graphics heap, the placeholder area's pieces, the uncached commits stay
@@ -69,7 +69,7 @@ pub(crate) fn pool_bytes() -> (usize, bool) {
 /// heap's does not. Tests set it with `set_in_pc`.
 static IN_PC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 pub(crate) fn in_pc() -> bool {
-    *IN_PC.get_or_init(|| std::env::var("VICTORY_MEM_POOL_IN_PC").as_deref() == Ok("1"))
+    *IN_PC.get_or_init(|| std::env::var("ONYX_MEM_POOL_IN_PC").as_deref() == Ok("1"))
 }
 #[cfg(test)]
 pub(crate) fn set_in_pc() {
@@ -105,7 +105,7 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     }
     *pool = Some(Pool { base, size, heaps: Heaps(Vec::new()), card: false });
     if in_pc() {
-        host::log!("mem: write-only pool {} MiB at {base:#x} in PC memory, opened for the card at its first bind (VICTORY_MEM_POOL_IN_PC=1: no fence, no driver wait, none of the card's memory)", size >> 20);
+        host::log!("mem: write-only pool {} MiB at {base:#x} in PC memory, opened for the card at its first bind (ONYX_MEM_POOL_IN_PC=1: no fence, no driver wait, none of the card's memory)", size >> 20);
     }
     if let Some(d) = dev {
         place(&d, pool.as_mut().unwrap(), true);
@@ -264,10 +264,10 @@ pub(crate) fn commit_on_card_at(base: usize) -> bool {
 
 /// A processor-written, card-read commit of `size` bytes on a GPU upload heap: its address, or
 /// None (then the caller commits PC memory). Below 4 GiB when asked, fenced as the pool is.
-/// `VICTORY_MEM_UNCACHED_ON_CARD=0` is the fallback that keeps PC memory.
+/// `ONYX_MEM_UNCACHED_ON_CARD=0` is the fallback that keeps PC memory.
 pub(crate) fn commit_on_card(size: usize, below_4g: bool) -> Option<usize> {
     let made = (|| {
-        if std::env::var("VICTORY_MEM_UNCACHED_ON_CARD").as_deref() == Ok("0") || in_pc() {
+        if std::env::var("ONYX_MEM_UNCACHED_ON_CARD").as_deref() == Ok("0") || in_pc() {
             return None;
         }
         let dev = device0()?;

@@ -1,4 +1,4 @@
-//! Diag (`VICTORY_INDIRECT_LOG=1`): the indirect-argument census. Never on in release builds; off,
+//! Diag (`ONYX_INDIRECT_LOG=1`): the indirect-argument census. Never on in release builds; off,
 //! nothing is counted or recorded.
 //!
 //! Every ExecuteIndirect the card runs (indirect.rs, after its skips) is counted by key: the
@@ -335,7 +335,7 @@ pub(crate) fn peek(prefix: &str, c: &Copies) -> Vec<Vec<u32>> {
 /// `<run>.indirect.tsv`: per key, its calls, the largest words read, how many HUGE.
 fn write() {
     crate::passes::collect(true);
-    let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
+    let Some(run) = std::env::var_os("ONYX_RUN") else { return };
     let Ok(g) = ROWS.try_lock() else { return };
     let mut rows: Vec<_> = g.as_ref().map(|m| m.iter().collect()).unwrap_or_default();
     rows.sort_by(|a, b| b.1.calls.cmp(&a.1.calls));
@@ -378,7 +378,7 @@ mod tests {
     }
 
     fn body(dev: &ID3D12Device, ty: D3D12_COMMAND_LIST_TYPE, console: u32, kind: Shape) {
-        // (lane I2) Every dispatch record watched (VICTORY_WATCH_RECORDS=dispatch), through the
+        // (lane I2) Every dispatch record watched (ONYX_WATCH_RECORDS=dispatch), through the
         // game's own entries: slot 61 names each record's block, submit copies them after the lists.
         crate::rangewatch::tests::records_on(2);
         let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }) }.unwrap();

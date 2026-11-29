@@ -123,14 +123,14 @@ fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL
 }
 
 /// Create the device used by the runtime and offline pipeline checks.
-/// An explicit DXGI index or name in `VICTORY_D3D12_ADAPTER` takes priority.
+/// An explicit DXGI index or name in `ONYX_D3D12_ADAPTER` takes priority.
 /// Otherwise prefer a high-performance SM 6.6 adapter, then try DXGI's
 /// default if there is no suitable enumerated adapter.
 pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
     // One card user at a time (`crate::card`): another process on the card
     // (a tool, a test, the bench, a game run) refuses this one.
     crate::card::take().map_err(|e| windows::core::Error::new(windows::core::HRESULT(0x8000_4005_u32 as i32), e))?;
-    let requested = std::env::var("VICTORY_D3D12_ADAPTER").unwrap_or_default();
+    let requested = std::env::var("ONYX_D3D12_ADAPTER").unwrap_or_default();
     let requested = requested.trim();
     // SAFETY: plain adapter queries and device creation.
     unsafe {
@@ -157,7 +157,7 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
             }
             return Err(windows::core::Error::new(
                 DXGI_ERROR_NOT_FOUND,
-                format!("VICTORY_D3D12_ADAPTER={requested} matched no hardware adapter"),
+                format!("ONYX_D3D12_ADAPTER={requested} matched no hardware adapter"),
             ));
         }
         if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
@@ -193,30 +193,30 @@ fn an_explicit_adapter_matches_an_index_or_name() {
 }
 
 impl Host {
-    /// The preferred hardware adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
-    /// The card for a test that needs it: `Err("skipped: needs VICTORY_CARD=1")` without the
+    /// The preferred hardware adapter, or WARP with `warp` (or `ONYX_WARP=1`).
+    /// The card for a test that needs it: `Err("skipped: needs ONYX_CARD=1")` without the
     /// switch (`crate::card`), else as [`Host::new`]`(false)`.
     pub fn card() -> Result<Self, String> {
         if !crate::card::allowed() {
-            return Err("skipped: needs VICTORY_CARD=1".into());
+            return Err("skipped: needs ONYX_CARD=1".into());
         }
         Self::new(false)
     }
 
-    /// The card only with `VICTORY_CARD=1` (`crate::card`; its mutex is
+    /// The card only with `ONYX_CARD=1` (`crate::card`; its mutex is
     /// taken first, "card busy" if another process holds it): without it a
     /// tool gets WARP and a test asking for the card is told to skip.
-    /// `VICTORY_WARP=1` is WARP whatever is asked.
+    /// `ONYX_WARP=1` is WARP whatever is asked.
     pub fn new(warp: bool) -> Result<Self, String> {
         if !warp && cfg!(test) && !crate::card::allowed() {
-            return Err("skipped: needs VICTORY_CARD=1".into());
+            return Err("skipped: needs ONYX_CARD=1".into());
         }
-        let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1") || !crate::card::allowed();
+        let warp = warp || std::env::var("ONYX_WARP").is_ok_and(|v| v == "1") || !crate::card::allowed();
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
-            // `VICTORY_D3D12_DEBUG`: the debug layer, whose messages a
+            // `ONYX_D3D12_DEBUG`: the debug layer, whose messages a
             // refused pipeline's error then carries.
-            if std::env::var_os("VICTORY_D3D12_DEBUG").is_some() {
+            if std::env::var_os("ONYX_D3D12_DEBUG").is_some() {
                 let mut debug: Option<ID3D12Debug> = None;
                 if D3D12GetDebugInterface(&mut debug).is_ok()
                     && let Some(debug) = debug
@@ -445,7 +445,7 @@ impl Host {
     }
 
     /// The error with the debug layer's messages since the last call, if
-    /// the layer is on (`VICTORY_D3D12_DEBUG`).
+    /// the layer is on (`ONYX_D3D12_DEBUG`).
     fn explained(&self, e: windows::core::Error) -> String {
         let mut text = err(e);
         let Ok(queue) = self.device.cast::<ID3D12InfoQueue>() else {

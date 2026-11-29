@@ -94,8 +94,8 @@ fn check_scalar_loop(
         }
     };
 
-    if std::env::var("VICTORY_WARP").as_deref() == Ok("1") {
-        eprintln!("GPU SKIP: VICTORY_WARP=1 requests a software adapter");
+    if std::env::var("ONYX_WARP").as_deref() == Ok("1") {
+        eprintln!("GPU SKIP: ONYX_WARP=1 requests a software adapter");
         return;
     }
     let host = match Host::new(false) {
@@ -409,13 +409,13 @@ fn scalar_loop_control_early_exit_cannot_enter_the_synchronized_path() {
 fn scalar_loop_control_refuses_without_group_sync() {
     // group_sync() is cached per process. Use a clean libtest process to
     // exercise the actual setting without changing other tests' environment.
-    const PASSED: &str = "CPU PASS: VICTORY_GROUP_SYNC=0 rejected the synchronized scalar loop";
+    const PASSED: &str = "CPU PASS: ONYX_GROUP_SYNC=0 rejected the synchronized scalar loop";
     if super::group_sync() != 0 {
         let name = concat!(module_path!(), "::scalar_loop_control_refuses_without_group_sync");
         let test = name.split_once("::").unwrap().1;
         let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
             .args(["--exact", test, "--nocapture", "--test-threads=1"])
-            .env("VICTORY_GROUP_SYNC", "0")
+            .env("ONYX_GROUP_SYNC", "0")
             .output()
             .expect("run the group synchronization control");
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -875,7 +875,7 @@ fn a_sum_of_halves_where_lanes_have_left_is_the_consoles_tree_bit_for_bit() {
 
 /// One `v_add_f16` whose exact result lies between two halves: 1 + 3/1024 (0x3C03) plus 2
 /// (0x4000) is 3 + 1.5 steps of that range, which the console rounds up to 0x4202. The
-/// host's `f32tof16` may give 0x4201 (toward zero); with `VICTORY_F16_NEAREST=1` the
+/// host's `f32tof16` may give 0x4201 (toward zero); with `ONYX_F16_NEAREST=1` the
 /// translation gives the console's whatever the host does.
 #[test]
 fn a_16_bit_sum_rounds_to_nearest_when_asked_to() {
@@ -1912,7 +1912,7 @@ fn a_branch_mask_preserves_both_words_on_the_host() {
     eprintln!("{:?}: wave{wave}; four thresholds, both words correct in all 64 lanes", host.adapter_name());
 }
 
-/// Two console lanes per host lane (`VICTORY_WAVE_TWO_PER_LANE`; ported from our kyty-pairs
+/// Two console lanes per host lane (`ONYX_WAVE_TWO_PER_LANE`; ported from our kyty-pairs
 /// 398542da, whose card test against the interpreter this is, on WARP with the expected values
 /// written out by hand). 128 threads (two console waves), console lane `L = t & 63` in v10: a
 /// mask read as a number (`s_bcnt1` of a compare), `v_readlane` of a lane in the upper half,
@@ -2047,7 +2047,7 @@ fn cross_lane_code_with_two_console_lanes_per_host_lane_runs_as_the_console() {
 }
 
 // ported from Belobug/VIctory-Belobug-AMD a023216a (GPL-3.0-or-later)
-/// `VICTORY_CONSOLE_THREAD_TICKETS`: console lanes in a 2-D or 3-D group of more than one host
+/// `ONYX_CONSOLE_THREAD_TICKETS`: console lanes in a 2-D or 3-D group of more than one host
 /// wave. Each thread computes its flat id f from v0..v2, reads lane 0's (`v_readlane`, so the
 /// program gets console lanes) and adds that + 1 to dword f. As on the console, every dword gets
 /// exactly one add, of 1 + its wave's first id. A GPU may fill such a group in 2 x 2 quads, where

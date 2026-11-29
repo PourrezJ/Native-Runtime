@@ -1,4 +1,4 @@
-//! (lane F) The plain form of a per-lane walk (`VICTORY_RT_PLAIN`, with native ray tracing): one
+//! (lane F) The plain form of a per-lane walk (`ONYX_RT_PLAIN`, with native ray tracing): one
 //! hardware ray query, and the title's own per-node code run on each candidate it gives, as a PC
 //! title's `Proceed` loop runs its any-hit test.
 //!
@@ -431,7 +431,7 @@ pub fn rewrite(code: &[u8], wave64: bool, vgprs: u16, sites: &[Site], wanted: &d
         let zeros = match z {
             Ok(z) => z,
             Err(why) => {
-                if std::env::var_os("VICTORY_RT_PLAIN_WHY").is_some() {
+                if std::env::var_os("ONYX_RT_PLAIN_WHY").is_some() {
                     eprintln!("rt plain: pop {:#x}: {why}", site.pop);
                 }
                 out.skipped.push((site.pop, "the code after the walk reads a value of the loop's it cannot have"));

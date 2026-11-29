@@ -1,4 +1,4 @@
-//! Native ray tracing's images (`VICTORY_NATIVE_RT=1`) proven on the software renderer: builds
+//! Native ray tracing's images (`ONYX_NATIVE_RT=1`) proven on the software renderer: builds
 //! through `rt::at` write, at each game destination, exactly the bytes `xlate::nativert` lays out
 //! (the bottom level's triangle nodes with the geometry's own vertices, the top level's header,
 //! tree and console instance records), and prebuild answers leave room for them. Its own process:
@@ -135,7 +135,7 @@ fn h(x: f32) -> u16 {
 
 #[test]
 fn images_at_each_destination_hold_the_layouts_and_the_geometrys_vertices() {
-    std::env::set_var("VICTORY_NATIVE_RT", "1");
+    std::env::set_var("ONYX_NATIVE_RT", "1");
     assert!(rt::images());
     let mut g = Gpu::new();
     let mut this = Box::new([0u64; 3]);

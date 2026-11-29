@@ -1,4 +1,4 @@
-//! `VICTORY_LEAK_CENSUS=<file>` (off by default; the port's pass 1, layer L4): for every program
+//! `ONYX_LEAK_CENSUS=<file>` (off by default; the port's pass 1, layer L4): for every program
 //! lowered, one tab-separated line of where its memory accesses take their addresses from, so
 //! that the layer owners can tell which of their objects the card reaches through a bound
 //! resource (a root view, a table or heap descriptor: a call the host sees) and which by raw
@@ -24,7 +24,7 @@ use crate::resource::{BvhNodes, CODE, MEMORY, Source};
 fn file() -> Option<&'static Mutex<(std::fs::File, HashSet<String>)>> {
     static FILE: std::sync::OnceLock<Option<Mutex<(std::fs::File, HashSet<String>)>>> = std::sync::OnceLock::new();
     FILE.get_or_init(|| {
-        let path = std::env::var_os("VICTORY_LEAK_CENSUS")?;
+        let path = std::env::var_os("ONYX_LEAK_CENSUS")?;
         let f = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
         Some(Mutex::new((f, HashSet::new())))
     })

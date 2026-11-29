@@ -1,6 +1,6 @@
 //! Ported from our own night base (batch-night 35337113 and later, its final state).
 //!
-//! Native ray tracing (`VICTORY_NATIVE_RT=1`): the console-format *images* the host writes at
+//! Native ray tracing (`ONYX_NATIVE_RT=1`): the console-format *images* the host writes at
 //! a structure's Dest in title memory in place of the builder's BVH, so that the title's own
 //! traversal loops walk them unmodified. Their marker nodes are answered by the translated
 //! `image_bvh*` test from an inline `RayQuery` over the host's structure (`emit/rayquery.rs`).

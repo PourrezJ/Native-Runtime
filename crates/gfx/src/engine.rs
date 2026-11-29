@@ -4,7 +4,7 @@
 //! D's text form). This file is the gfx side: which programs, and the root signature each
 //! pipeline of them gets.
 //!
-//! - **Choice, per run:** `VICTORY_SHADERS=engine` makes every pipeline from engine programs;
+//! - **Choice, per run:** `ONYX_SHADERS=engine` makes every pipeline from engine programs;
 //!   `lifter` (the default) keeps lane D's lifter cache. Not per pipeline: the two read views in
 //!   different forms from the same game slots (the lifter raw views with a remainder, the engine
 //!   real constant-buffer views and the title's buffer views), so one run serves one form. A
@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
-static ENGINE_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made from engine programs (VICTORY_SHADERS=engine)");
+static ENGINE_PIPELINES: host::Counter = host::Counter::new("gfx: pipelines made from engine programs (ONYX_SHADERS=engine)");
 static ENGINE_MISSING: host::Counter = host::Counter::new("gfx: containers with no engine program in the cache (each once; its pipelines are skipped)");
 static BIND_REFUSED: host::Counter = host::Counter::new("gfx: engine programs whose binding (.bind) gfx refuses (named in the log)");
 static PAIRS_USED: host::Counter = host::Counter::new("gfx: mesh pipelines made with lane G's mesh-pixel pairs");
@@ -32,7 +32,7 @@ static PACKED_PAIRED: host::Counter = host::Counter::new("gfx: pipelines refused
 static MESH_FORM: host::Counter = host::Counter::new("gfx: pipelines skipped: an engine program whose form is not its place's (vertex, mesh, pixel)");
 static OVERRIDES_USED: host::Counter = host::Counter::new("gfx: engine programs taken from the override folder");
 
-/// `VICTORY_SHADERS=engine`.
+/// `ONYX_SHADERS=engine`.
 #[cfg(test)]
 thread_local! {
     /// Tests: this thread runs as an engine run with the cache's raw twins (`raw_views`), whatever
@@ -46,23 +46,23 @@ pub(crate) fn on() -> bool {
         return true;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_SHADERS").as_deref() {
+    *ON.get_or_init(|| match std::env::var("ONYX_SHADERS").as_deref() {
         Ok("engine") => true,
         Ok("auto") => {
-            host::log!("gfx: VICTORY_SHADERS=auto runs as engine: the choice is per run (engine.rs says why)");
+            host::log!("gfx: ONYX_SHADERS=auto runs as engine: the choice is per run (engine.rs says why)");
             true
         }
         _ => false,
     })
 }
 
-/// The engine cache's shader folder: `VICTORY_ENGINE_CACHE`, or `native-cache-x` beside the
+/// The engine cache's shader folder: `ONYX_ENGINE_CACHE`, or `native-cache-x` beside the
 /// lifter's cache. Its index must say `engine=container` and `slot_remap=1` (gfx binds the slot
 /// table the remap reads) in its first line.
 pub(crate) fn dir() -> std::path::PathBuf {
     static D: OnceLock<std::path::PathBuf> = OnceLock::new();
     D.get_or_init(|| {
-        let d = std::env::var_os("VICTORY_ENGINE_CACHE").map(std::path::PathBuf::from).unwrap_or_else(|| host::paths::cache_dir().with_file_name("native-cache-x")).join("shader");
+        let d = std::env::var_os("ONYX_ENGINE_CACHE").map(std::path::PathBuf::from).unwrap_or_else(|| host::paths::cache_dir().with_file_name("native-cache-x")).join("shader");
         let first = std::fs::read_to_string(d.join("index.tsv")).ok().and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_default();
         let has = |w: &str| first.split('\t').any(|x| x == w);
         if !cfg!(test) && !(has("engine=container") && has("slot_remap=1")) {
@@ -395,10 +395,10 @@ static TRANSLATE_REFUSED: host::Counter = host::Counter::new("gfx: programs the 
 
 /// A container the offline cache lacks, translated with the cache's own settings (its marker) by
 /// the conversion engine and its files written into the cache, its list lines appended: the next
-/// run finds it there. `VICTORY_TRANSLATE_MISSES=0`: not translated.
+/// run finds it there. `ONYX_TRANSLATE_MISSES=0`: not translated.
 fn translate_here(container: &[u8], key: &str) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("VICTORY_TRANSLATE_MISSES").as_deref() != Ok("0")) {
+    if !*ON.get_or_init(|| std::env::var("ONYX_TRANSLATE_MISSES").as_deref() != Ok("0")) {
         return false;
     }
     static MARKER: OnceLock<String> = OnceLock::new();
@@ -849,7 +849,7 @@ pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'stati
     Ok((root, layout, fade))
 }
 
-static ENGINE_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipelines made from engine programs (VICTORY_SHADERS=engine)");
+static ENGINE_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipelines made from engine programs (ONYX_SHADERS=engine)");
 
 /// A compute pipeline's engine program: its root signature, layout and DXIL.
 pub(crate) fn compute(dev: &ID3D12Device, cs: &[u8]) -> Result<(ID3D12RootSignature, Arc<Layout>, Arc<[u8]>), String> {
@@ -1514,7 +1514,7 @@ fn fill_holes(st: &ListState, layout: &Layout) {
                 let rec: [u64; 4] = unsafe { std::ptr::read_unaligned(game as *const [u64; 4]) };
                 let buffer = dim <= 1;
                 // (r3k) gfx writes nothing into the game's records, so where the game made a view
-                // through the API (this handle has one on record, or a tag with VICTORY_SLOT_TRUTH)
+                // through the API (this handle has one on record, or a tag with ONYX_SLOT_TRUTH)
                 // the record is zero here but the console's holds that view's descriptor: a lost
                 // view, whatever the bytes say. Only the rest are judged by the record.
                 let made_here = crate::views::dim(game).is_some() || crate::views::truth::is_tag(&unsafe { std::mem::transmute::<[u64; 4], [u32; 8]>(rec) });

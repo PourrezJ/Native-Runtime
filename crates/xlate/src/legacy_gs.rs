@@ -113,11 +113,11 @@ mod tests {
     use crate::ir::{self, Reg};
     use crate::{Container, FourCC, HwStage};
 
-    /// `VICTORY_GS_CENSUS=1`: every geometry container of the native cache translates, and
+    /// `ONYX_GS_CENSUS=1`: every geometry container of the native cache translates, and
     /// dxil.dll takes it.
     #[test]
     fn every_geometry_container_translates() {
-        if std::env::var_os("VICTORY_GS_CENSUS").is_none() {
+        if std::env::var_os("ONYX_GS_CENSUS").is_none() {
             return;
         }
         let dir = ::host::paths::cache_dir().join("shader");
@@ -139,12 +139,12 @@ mod tests {
         assert!(why.is_empty());
     }
 
-    /// `VICTORY_GS_CENSUS=1`: every geometry container of the native cache: its signatures, its
+    /// `ONYX_GS_CENSUS=1`: every geometry container of the native cache: its signatures, its
     /// emits (count, and whether one sits off the entry's straight line), its loads through
     /// s[0:1] / s[8:9] (the global table) and the system registers it reads.
     #[test]
     fn census() {
-        if std::env::var_os("VICTORY_GS_CENSUS").is_none() {
+        if std::env::var_os("ONYX_GS_CENSUS").is_none() {
             return;
         }
         let dir = ::host::paths::cache_dir().join("shader");

@@ -38,7 +38,7 @@ pub mod meshfit;
 // (lane G) legacy geometry programs as gs_6_6.
 pub mod legacy_gs;
 pub mod native;
-// Native ray tracing (`VICTORY_NATIVE_RT`), ported from our own night base
+// Native ray tracing (`ONYX_NATIVE_RT`), ported from our own night base
 // (batch-night): the images the host writes at a structure's Dest, the
 // traversal-site finder, verify mode's rewrite.
 pub mod nativert;
@@ -70,12 +70,12 @@ pub use native::{
 };
 
 /// Whether the title's ray-tracing structure builder runs, so that its rays
-/// have structures to trace: only with `VICTORY_BVH_BUILDER=1` (off by
+/// have structures to trace: only with `ONYX_BVH_BUILDER=1` (off by
 /// default). Read once; every crate that asks goes through here, so they
 /// cannot disagree.
 pub fn bvh_builder_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| builder_setting(std::env::var_os("VICTORY_BVH_BUILDER").as_deref()))
+    *ON.get_or_init(|| builder_setting(std::env::var_os("ONYX_BVH_BUILDER").as_deref()))
 }
 
 /// [`bvh_builder_on`] for a value of the setting.
@@ -118,8 +118,8 @@ impl std::fmt::Display for ShaderError {
 
 impl std::error::Error for ShaderError {}
 
-/// xlate: a container's name for the native ray-tracing lists (`VICTORY_NATIVE_RT_ONLY`,
-/// `VICTORY_RT_PROGRAMS`), 64 hex digits in place of the old crate's blake3 hash (four FNV-1a
+/// xlate: a container's name for the native ray-tracing lists (`ONYX_NATIVE_RT_ONLY`,
+/// `ONYX_RT_PROGRAMS`), 64 hex digits in place of the old crate's blake3 hash (four FNV-1a
 /// 64 lanes). Lists written with blake3 names no longer match: that mode is not the route
 /// (PLAN Decision 9, item 3).
 pub fn name_hash(bytes: &[u8]) -> String {

@@ -94,7 +94,7 @@ extern "win64" fn do_frame(bink: usize) -> usize {
 
 /// The set a decode wrote, from the struct's +0x14 at the decode's return: Bink advances it
 /// when a frame completes (X-586), so the set just written is taken to be the one before it
-/// (inferred; `VICTORY_BINK_SET=0` takes +0x14 itself). The two proof counters say which set
+/// (inferred; `ONYX_BINK_SET=0` takes +0x14 itself). The two proof counters say which set
 /// changed in a run.
 fn written_set(fb: usize) -> Option<u32> {
     static AT_INDEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -102,14 +102,14 @@ fn written_set(fb: usize) -> Option<u32> {
     if count == 0 {
         return None;
     }
-    if *AT_INDEX.get_or_init(|| std::env::var("VICTORY_BINK_SET").is_ok_and(|v| v == "0")) {
+    if *AT_INDEX.get_or_init(|| std::env::var("ONYX_BINK_SET").is_ok_and(|v| v == "0")) {
         Some(idx % count)
     } else {
         Some((idx + count - 1) % count)
     }
 }
 
-static CHANGED_BEFORE: host::Counter = host::Counter::new("stream: Bink decodes whose luma changed in the set before +0x14 (the set converted, unless VICTORY_BINK_SET=0)");
+static CHANGED_BEFORE: host::Counter = host::Counter::new("stream: Bink decodes whose luma changed in the set before +0x14 (the set converted, unless ONYX_BINK_SET=0)");
 static CHANGED_AT: host::Counter = host::Counter::new("stream: Bink decodes whose luma changed in the set at +0x14");
 
 /// A sample of a set's first plane (256 words across pitch x height bytes): for the proof

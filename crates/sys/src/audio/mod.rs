@@ -1,7 +1,7 @@
 //! Audio on the PC. The game's own mixer and its WASAPI Spatial Audio output (Windows' own,
 //! reached by the game through COM, X-538..X-540) are kept; what the console's audio imports
 //! did is answered here: memory blocks, the Opus decode (Windows' Media Foundation decoder,
-//! `opus.rs`, with `VICTORY_SOUND=1`), and the effect round trip (`dsp.rs`).
+//! `opus.rs`, with `ONYX_SOUND=1`), and the effect round trip (`dsp.rs`).
 //! With the switch off, voice commands are answered with empty results (counted), so the
 //! game's 256 voice ids come back and nothing sounds.
 //! Named gaps:
@@ -19,8 +19,8 @@ use std::sync::{Mutex, OnceLock};
 
 static HEAPS: host::Counter = host::Counter::new("sys: audio heaps made (PC memory)");
 static ALLOCS: host::Counter = host::Counter::new("sys: audio memory blocks handed out");
-static COMMANDS: host::Counter = host::Counter::new("sys: audio commands answered with empty results (VICTORY_SOUND off: no decode)");
-static DSP: host::Counter = host::Counter::new("sys: audio effect calls answered (the round trip with VICTORY_SOUND=1, else nothing)");
+static COMMANDS: host::Counter = host::Counter::new("sys: audio commands answered with empty results (ONYX_SOUND off: no decode)");
+static DSP: host::Counter = host::Counter::new("sys: audio effect calls answered (the round trip with ONYX_SOUND=1, else nothing)");
 
 #[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
 extern "win64" {
@@ -199,7 +199,7 @@ pub(crate) unsafe extern "win64" fn apu_enqueue(_h: usize, cmd: *const u32, _x: 
         return 0x8007_0057u32 as i32;
     }
     let (kind, id) = (*cmd, *cmd.add(1));
-    // Sound on (VICTORY_SOUND=1): lane E's decode runs start, submit and stop.
+    // Sound on (ONYX_SOUND=1): lane E's decode runs start, submit and stop.
     if opus::on() && opus::enqueue(cmd as *const u8) {
         return 0;
     }
@@ -381,7 +381,7 @@ mod tests {
     #[test]
     fn every_voice_command_gets_the_results_the_game_handles() {
         unsafe {
-            // The silent answers directly: with VICTORY_SOUND=1 the enqueue hands them to the decode.
+            // The silent answers directly: with ONYX_SOUND=1 the enqueue hands them to the decode.
             for (kind, id) in [(1u32, 7), (3, 7), (5, 7)] {
                 silent(kind, id);
             }

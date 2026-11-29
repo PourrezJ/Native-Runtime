@@ -485,12 +485,12 @@ pub fn lift(key: &str, p: &Program) -> Result<Lifted, String> {
     lift_with(key, p, &Env::default())
 }
 
-/// VICTORY_REAL_CONSTANTS=1 at conversion: constant buffers are read as real constant buffers
+/// ONYX_REAL_CONSTANTS=1 at conversion: constant buffers are read as real constant buffers
 /// at the game's own register (lane C binds CBVs there; the game's constants are on the 256-byte
 /// line by lane X's patch). Off: raw views plus a remainder. The cache records which
 /// (index.tsv's first line, `constants=real` / `constants=raw`), and gfx stops on a mismatch.
 pub fn real_constants() -> bool {
-    std::env::var("VICTORY_REAL_CONSTANTS").is_ok_and(|v| v == "1")
+    std::env::var("ONYX_REAL_CONSTANTS").is_ok_and(|v| v == "1")
 }
 
 /// S_ROUND_MODE (guide 12.5 SOPP; MODE.FP_ROUND: bits 1:0 fp32, 3:2 fp16 and fp64; 0 nearest
@@ -796,8 +796,8 @@ fn lift_mode(key: &str, p: &Program, env: &Env, tree: bool) -> Result<Lifted, St
     // Screen-door fade (list slot 142; lane C's root constants at b3): the game's per-quad sample
     // mask, 16 bits a pixel, pixel (x & 1, y & 1) at bit 16 * ((y & 1) * 2 + (x & 1)) (AMD's
     // PA_SC_AA_MASK layout), written as the pixel's coverage. All ones (lane C's default) is no
-    // fade. VICTORY_FADE_MASK=0: not declared (a root signature without the parameter).
-    let fade = p.stage == PIXEL && c.ngg.is_none() && std::env::var("VICTORY_FADE_MASK").map_or(true, |v| v != "0");
+    // fade. ONYX_FADE_MASK=0: not declared (a root signature without the parameter).
+    let fade = p.stage == PIXEL && c.ngg.is_none() && std::env::var("ONYX_FADE_MASK").map_or(true, |v| v != "0");
     let ins = if fade {
         writeln!(h, "cbuffer lane_c_fade : register(b3, space{LANE_C_SPACE}) {{ uint2 fade_; }};").unwrap();
         let pos = if ins.starts_with("In ") { String::new() } else { format!("{}float4 fpos_ : SV_Position", if ins.is_empty() { "" } else { ", " }) };

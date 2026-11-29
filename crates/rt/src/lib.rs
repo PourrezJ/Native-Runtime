@@ -192,11 +192,11 @@ pub mod at {
     /// The constructor: one pointer to our builder in the game's object, the rest zeroed.
     pub unsafe fn make(this: *mut c_void, dev: ID3D12Device5) {
         let words = this as *mut *mut c_void;
-        // DIAGNOSTIC `VICTORY_RT_OFF=1`: no builder at all, so every build, copy and rehydrate is
+        // DIAGNOSTIC `ONYX_RT_OFF=1`: no builder at all, so every build, copy and rehydrate is
         // answered as for none and no structure reaches the card (rays find nothing).
-        let off = std::env::var("VICTORY_RT_OFF").as_deref() == Ok("1");
+        let off = std::env::var("ONYX_RT_OFF").as_deref() == Ok("1");
         if off {
-            host::log!("rt: DIAGNOSTIC VICTORY_RT_OFF=1: no builder, no structure is built");
+            host::log!("rt: DIAGNOSTIC ONYX_RT_OFF=1: no builder, no structure is built");
         }
         let Some(b) = (if off { None } else { Builder::new(dev) }) else {
             // No builder (its programs or buffers refused, counted): calls are answered as for none.

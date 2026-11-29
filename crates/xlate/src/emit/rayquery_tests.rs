@@ -481,7 +481,7 @@ fn the_synthetic_walk_decodes_as_written() {
 
 #[test]
 fn the_rt_count_validates_and_binds_the_faults() {
-    // VICTORY_NATIVE_RT_COUNT: valid DXIL (`lower_with` validates), other code, the faults bound.
+    // ONYX_NATIVE_RT_COUNT: valid DXIL (`lower_with` validates), other code, the faults bound.
     let n = native(&program());
     let plain = lower_with(&n, true);
     super::TEST_NATIVE_RT_COUNT.set(Some(true));
@@ -608,7 +608,7 @@ fn a_walk_of_the_image_finds_the_primitive_each_ray_aims_at_on_the_card() {
     assert_eq!(hits, 15);
 }
 
-// (translator lane) VICTORY_RT_COMMIT (`scratch\port\L4-shaders.md` E3b): the same walk
+// (translator lane) ONYX_RT_COMMIT (`scratch\port\L4-shaders.md` E3b): the same walk
 // with the trace at the walk's entry (`victory_rt_trace`, as `crate::rtverify::trace_stubs`
 // writes it) and the query in commit mode: opaque geometry (geometry 0) is committed by the
 // hardware and shown once through the candidate path, non-opaque geometry (geometry 1) comes as
@@ -747,7 +747,7 @@ fn committed_walks_find_the_primitive_each_ray_aims_at_on_warp() {
 }
 
 /// The walk's output on the card (16 dwords a thread), the trace's instance mask `mask`
-/// (`VICTORY_RT_MASK`; none: the switch off, 0xFF), or none without a DXR 1.1 device.
+/// (`ONYX_RT_MASK`; none: the switch off, 0xFF), or none without a DXR 1.1 device.
 fn walk(scene: &Scene, mask: Option<u8>) -> Option<Vec<u32>> {
     let (memory, _) = title_memory(scene);
     let (_, rays) = rays(scene);
@@ -802,7 +802,7 @@ fn walk(scene: &Scene, mask: Option<u8>) -> Option<Vec<u32>> {
     Some(out[0].clone())
 }
 
-/// `VICTORY_RT_MASK`: the trace's instance mask is the one the title's code tests the
+/// `ONYX_RT_MASK`: the trace's instance mask is the one the title's code tests the
 /// record's +48 dword against. Off, the masks only off, the translation is the old one. With
 /// instance masks 0xFF, 0x01 and 0x58 and the title's mask 0x58, the second instance's
 /// candidates (the title would leave its record at once: `0x01 & 0x58 == 0`) are no longer
@@ -982,7 +982,7 @@ fn a_walk_query_keeps_facing_non_opaque_hits_as_far_on_warp() {
 /// (`XLATE_KIT_PROBE=<container>`: `XboxRayQuery` over the ShortStack or HT traversal header, a
 /// Proceed loop that commits a non-opaque candidate when `Alpha[geometry + contribution] & 1`,
 /// then stores (status, t, primitive, instance) a thread for the ray from (x, 0, -3) along +z).
-/// With `VICTORY_NATIVE_RT` on, the title's walk runs as compiled over the images in title
+/// With `ONYX_NATIVE_RT` on, the title's walk runs as compiled over the images in title
 /// memory (read through the directory) and its marker nodes are answered from a ray query over
 /// the host's structure. Kit output stays out of the tree: the path comes from the environment.
 #[test]
@@ -1034,9 +1034,9 @@ fn the_kits_own_walk_over_images_finds_the_closest_accepted_triangle_on_the_card
         table[9] = (TLAS_AT >> 32) as u32;
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         // The kit's walks are 32 lanes wide: WARP's waves are 4, so this needs the card
-        // (`VICTORY_CARD=1`, outside a card run).
+        // (`ONYX_CARD=1`, outside a card run).
         let Ok(host) = Host::new(false) else {
-            eprintln!("no card allowed (VICTORY_CARD=1); skipped");
+            eprintln!("no card allowed (ONYX_CARD=1); skipped");
             return;
         };
         if !inline_rays(&host) {
@@ -1157,7 +1157,7 @@ fn bench_scene(one: bool) -> Scene {
 /// by the console compiler) and `plain.cso` (the same source with a plain `RayQuery`, by the
 /// SDK's dxc): one ray a pixel of 1280 x 720, the alpha test in the Proceed loop). Prints the
 /// mean milliseconds of each over 20 dispatches, the candidates a ray, and whether the forms
-/// agree ray by ray. Card only (`VICTORY_CARD=1`).
+/// agree ray by ray. Card only (`ONYX_CARD=1`).
 ///
 /// (lane F) Then the same with `_m` probes (`kit_ss_ahs_m.bin`, `plain_m.cso`: the trace's
 /// instance mask 0x40, the instances' masks 0x40 and 0x80 in turn, so half are left out) and `_f`
@@ -1185,7 +1185,7 @@ fn the_image_form_against_a_plain_ray_query_on_the_card() {
     let alpha: Vec<u32> = (0..128u32).map(|k| (k * 7 / 3) & 1).collect();
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else {
-        eprintln!("no card allowed (VICTORY_CARD=1); skipped");
+        eprintln!("no card allowed (ONYX_CARD=1); skipped");
         return;
     };
     assert!(inline_rays(&host), "DXR 1.1");

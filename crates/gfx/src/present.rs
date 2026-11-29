@@ -106,7 +106,7 @@ fn make_presenter(queue: *mut c_void, surface: &D3D12_RESOURCE_DESC) -> windows:
     }
 }
 
-/// Off (`VICTORY_LAYOUTS=0`): the presented surface moved between `from` and `to` with an
+/// Off (`ONYX_LAYOUTS=0`): the presented surface moved between `from` and `to` with an
 /// enhanced barrier (all of it, the copy's sync and access on the copy side).
 fn src_barrier(list: &ID3D12GraphicsCommandList, src: &ID3D12Resource, from: D3D12_BARRIER_LAYOUT, to: D3D12_BARRIER_LAYOUT) -> windows::core::Result<()> {
     let copy = |l: D3D12_BARRIER_LAYOUT| l == D3D12_BARRIER_LAYOUT_COPY_SOURCE;
@@ -236,7 +236,7 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         list.Reset(alloc, None)?;
         // The surface's subresource 0 (the one copied) from the layout the lists submitted so far
         // left it in (layouts.rs; `layout`: the one it was made in, for one not seen), and back.
-        // Off (`VICTORY_LAYOUTS=0`), as before: the layout gfx last put it in (COMMON: the
+        // Off (`ONYX_LAYOUTS=0`), as before: the layout gfx last put it in (COMMON: the
         // legacy states interoperate).
         let l7: ID3D12GraphicsCommandList7 = list.cast()?;
         let on = crate::layouts::on();
@@ -258,14 +258,14 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         let from = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(src), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
         let bx = D3D12_BOX { left: rect.left as u32, top: rect.top as u32, front: 0, right: rect.right as u32, bottom: rect.bottom as u32, back: 1 };
         list.CopyTextureRegion(&dst, 0, 0, 0, &from, Some(&bx));
-        // Diag `VICTORY_PRESENT_TINT=1`: at the first still's present the window buffer is
+        // Diag `ONYX_PRESENT_TINT=1`: at the first still's present the window buffer is
         // cleared to magenta instead (a still from the window must then hold it).
-        let copy_off = cfg!(debug_assertions) && std::env::var("VICTORY_PRESENT_COPY").as_deref() == Ok("0");
+        let copy_off = cfg!(debug_assertions) && std::env::var("ONYX_PRESENT_COPY").as_deref() == Ok("0");
         let runs = !crate::lists_left_out() && !copy_off;
         let n = host::meter::presents() + 1;
-        // `VICTORY_PRESENT_TINT=all`: every present is magenta (nothing of the game's frame shown):
+        // `ONYX_PRESENT_TINT=all`: every present is magenta (nothing of the game's frame shown):
         // whether what gfx presents reaches the screen at all, seen by eye.
-        let tint_mode = if cfg!(debug_assertions) { std::env::var("VICTORY_PRESENT_TINT").ok() } else { None };
+        let tint_mode = if cfg!(debug_assertions) { std::env::var("ONYX_PRESENT_TINT").ok() } else { None };
         if tint_mode.as_deref() == Some("all") || (tint_mode.as_deref() == Some("1") && host::stills::frames().first() == Some(&n)) {
             tint(pr, list, &back)?;
         }
@@ -288,7 +288,7 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         }
         list.Close()?;
         let q = typed::<ID3D12CommandQueue>(pr.queue);
-        // Diag `VICTORY_PRESENT_COPY=0`: the copy into the swap chain is left out (the present itself
+        // Diag `ONYX_PRESENT_COPY=0`: the copy into the swap chain is left out (the present itself
         // still goes): a card hang bisected between the present and the game's lists.
         if runs {
             q.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -326,7 +326,7 @@ fn device(pr: &Presenter) -> windows::core::Result<ID3D12Device> {
     Ok(dev.unwrap())
 }
 
-static TINTS: host::Counter = host::Counter::new("gfx: diag presents cleared to magenta (VICTORY_PRESENT_TINT)");
+static TINTS: host::Counter = host::Counter::new("gfx: diag presents cleared to magenta (ONYX_PRESENT_TINT)");
 
 /// The back buffer (in the copy-destination state) cleared to magenta, back in that state.
 unsafe fn tint(pr: &Presenter, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource) -> windows::core::Result<()> {
@@ -552,13 +552,13 @@ fn clock_us() -> u64 {
 
 fn pace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_FRAME_PACE").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("ONYX_FRAME_PACE").as_deref() != Ok("0"))
 }
 
 /// A frame-event wait as the console's: it returns at the next boundary of the frame interval the
 /// game set (an origin event at offset 0 is the interval's start), once per boundary, so the game
 /// loop runs at the console's rate and not at the PC's (gate4c: about 300 presents a second
-/// against the game's 33,333 us). `VICTORY_FRAME_PACE=0`: not held. False: the timeout came first.
+/// against the game's 33,333 us). `ONYX_FRAME_PACE=0`: not held. False: the timeout came first.
 /// Block the calling thread `us` microseconds on a high-resolution waitable timer (false: the
 /// system has none).
 fn timer_to(us: u64) -> bool {

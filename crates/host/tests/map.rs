@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("victory-host-{name}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("onyx-host-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -15,11 +15,11 @@ fn scratch(name: &str) -> PathBuf {
 fn probe(name: &str, exe: &str, env: &[(&str, &str)]) -> (i32, String, String) {
     let dir = scratch(name);
     let out = Command::new(env!("CARGO_BIN_EXE_probe"))
-        .env("VICTORY_EXE", exe)
-        .env("VICTORY_SITES", dir.join("sites"))
-        .env("VICTORY_CACHE", dir.join("cache"))
-        .env_remove("VICTORY_RUN")
-        .env("VICTORY_OVERLAY", "0")
+        .env("ONYX_EXE", exe)
+        .env("ONYX_SITES", dir.join("sites"))
+        .env("ONYX_CACHE", dir.join("cache"))
+        .env_remove("ONYX_RUN")
+        .env("ONYX_OVERLAY", "0")
         .envs(env.iter().copied())
         .output()
         .unwrap();
@@ -48,7 +48,7 @@ fn a_game_folder_dll_loads_at_run_time() {
     let game = scratch("dll-game");
     std::fs::copy(&dll, game.join("testdll.dll")).unwrap();
     let g = game.display().to_string();
-    let (code, out, err) = probe("dll", TESTEE, &[("TESTEE_DLL", "1"), ("VICTORY_GAME", g.as_str())]);
+    let (code, out, err) = probe("dll", TESTEE, &[("TESTEE_DLL", "1"), ("ONYX_GAME", g.as_str())]);
     assert_eq!(code, 0, "{out}
 {err}");
     assert!(out.contains("testee: dll ok"), "{out}
@@ -66,7 +66,7 @@ fn it_relocates_when_its_base_is_taken() {
 
 #[test]
 fn an_unwritten_import_stops_loudly_when_touched() {
-    let (code, out, err) = probe("missing", TESTEE, &[("TESTEE_MISSING", "1"), ("VICTORY_STRICT", "1")]);
+    let (code, out, err) = probe("missing", TESTEE, &[("TESTEE_MISSING", "1"), ("ONYX_STRICT", "1")]);
     assert_eq!(code, 3, "{out}\n{err}");
     assert!(err.contains("STOP unwritten import xtest.dll!XTestMissing"), "{err}");
 }
@@ -91,7 +91,7 @@ fn a_crash_leaves_a_named_report() {
 
 #[test]
 fn the_census_lists_first_touches_in_order() {
-    let (code, out, err) = probe("census", TESTEE, &[("VICTORY_CENSUS", "1")]);
+    let (code, out, err) = probe("census", TESTEE, &[("ONYX_CENSUS", "1")]);
     assert_eq!(code, 0, "{out}\n{err}");
     let touches: Vec<&str> = err.lines().filter(|l| l.starts_with("census ") && !l.starts_with("census load")).collect();
     assert!(touches.len() > 10, "{err}");
@@ -110,7 +110,7 @@ fn patch_sites_are_checked_by_hash() {
         std::fs::create_dir_all(dir.join("s")).unwrap();
         std::fs::write(dir.join("s").join("test.patches.txt"), format!("# a test site\nheader 0 2 {hash:016x}\n")).unwrap();
         let sites = dir.join("s").display().to_string();
-        let (code, out, err) = probe(name, TESTEE, &[("VICTORY_SITES", sites.as_str()), ("VICTORY_DRY", "1"), ("VICTORY_STRICT", strict)]);
+        let (code, out, err) = probe(name, TESTEE, &[("ONYX_SITES", sites.as_str()), ("ONYX_DRY", "1"), ("ONYX_STRICT", strict)]);
         assert_eq!(code, want, "{out}\n{err}");
         let says = match (want, strict) {
             (0, "1") => "1 patch sites checked",
@@ -147,7 +147,7 @@ fn a_call_hook_site_runs_the_hook_after_the_original() {
     let dir = scratch("hook-files");
     std::fs::write(dir.join("test.patches.txt"), format!("testee_call {site:#x} 5 {hash:016x} call-hook testee_call testee_call2\n")).unwrap();
     let sites = dir.display().to_string();
-    let (code, out, err) = probe("hook", TESTEE, &[("TESTEE_HOOK", "1"), ("VICTORY_SITES", sites.as_str())]);
+    let (code, out, err) = probe("hook", TESTEE, &[("TESTEE_HOOK", "1"), ("ONYX_SITES", sites.as_str())]);
     assert_eq!(code, 0, "{out}\n{err}");
     assert!(out.contains("probe: hook saw 321 1 2 3\nprobe: second hook saw 321"), "both hooks, in order: {out}\n{err}");
     assert!(out.contains("testee: hooked call gave 322"), "{out}\n{err}");
@@ -158,7 +158,7 @@ fn a_call_hook_site_runs_the_hook_after_the_original() {
     let dir = scratch("inline-files");
     std::fs::write(dir.join("test.patches.txt"), format!("testee_inline {site:#x} 5 {hash:016x} inline-call testee_inline RCX rdx R8\n")).unwrap();
     let sites = dir.display().to_string();
-    let (code, out, err) = probe("inline", TESTEE, &[("TESTEE_HOOK", "1"), ("VICTORY_SITES", sites.as_str())]);
+    let (code, out, err) = probe("inline", TESTEE, &[("TESTEE_HOOK", "1"), ("ONYX_SITES", sites.as_str())]);
     assert_eq!(code, 0, "{out}\n{err}");
     assert!(out.contains("probe: inline saw 1 2 3"), "{out}\n{err}");
     assert!(out.contains("testee: hooked call gave"), "{out}\n{err}");
@@ -170,7 +170,7 @@ fn a_call_hook_site_runs_the_hook_after_the_original() {
 fn presents_give_a_line_a_second_and_a_scorecard_at_exit() {
     let dir = scratch("meter-logs");
     let logs = dir.display().to_string();
-    let (code, out, err) = probe("meter", TESTEE, &[("TESTEE_PRESENT", "1"), ("VICTORY_RUN", "m"), ("VICTORY_LOGS", logs.as_str())]);
+    let (code, out, err) = probe("meter", TESTEE, &[("TESTEE_PRESENT", "1"), ("ONYX_RUN", "m"), ("ONYX_LOGS", logs.as_str())]);
     assert_eq!(code, 0, "{out}\n{err}");
     assert!(err.lines().any(|l| l.starts_with("sec 1: ") && l.contains("frames, frame ms median") && l.contains("process processor ms/s")), "{err}");
     let json = std::fs::read_to_string(dir.join("m.score.json")).unwrap_or_else(|e| panic!("{e}\n{err}"));
@@ -208,7 +208,7 @@ fn presents_give_a_line_a_second_and_a_scorecard_at_exit() {
 fn stills_of_the_window_at_fixed_presents() {
     let dir = scratch("stills-logs");
     let logs = dir.display().to_string();
-    let (code, out, err) = probe("stills", TESTEE, &[("TESTEE_PRESENT", "1"), ("TESTEE_WINDOW", "1"), ("VICTORY_OVERLAY", "1"), ("VICTORY_STILLS", "10,30"), ("VICTORY_STILLS_FROM", "window"), ("VICTORY_RUN", "s"), ("VICTORY_LOGS", logs.as_str())]);
+    let (code, out, err) = probe("stills", TESTEE, &[("TESTEE_PRESENT", "1"), ("TESTEE_WINDOW", "1"), ("ONYX_OVERLAY", "1"), ("ONYX_STILLS", "10,30"), ("ONYX_STILLS_FROM", "window"), ("ONYX_RUN", "s"), ("ONYX_LOGS", logs.as_str())]);
     assert_eq!(code, 0, "{out}
 {err}");
     for n in ["00010", "00030"] {
@@ -231,7 +231,7 @@ fn the_game_exe_maps_and_binds_short_of_its_entry() {
         eprintln!("skipped: {} not here", exe.display());
         return;
     }
-    let (code, out, err) = probe("game", &exe.display().to_string(), &[("VICTORY_DRY", "1"), ("VICTORY_SITES", r"C:\nonexistent")]);
+    let (code, out, err) = probe("game", &exe.display().to_string(), &[("ONYX_DRY", "1"), ("ONYX_SITES", r"C:\nonexistent")]);
     eprintln!("{err}");
     assert_eq!(code, 0, "{out}\n{err}");
     assert!(err.contains("dry run: everything mapped and bound"), "{err}");

@@ -619,15 +619,15 @@ fn the_32_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
 const BASE: u64 = 0x12_3456_7800;
 
 /// The node test over title memory where 128-byte box nodes meet 64 KiB page ends
-/// (`VICTORY_BVH_PAGE_REUSE`, `intersect.rs` `bvh_second_half`): the buffer sits so that the
+/// (`ONYX_BVH_PAGE_REUSE`, `intersect.rs` `bvh_second_half`): the buffer sits so that the
 /// first node, a 32-bit box node, ends its page with its first half and starts the next with
 /// its second (the second half's own look), and the next nodes lie inside that page (the second
 /// half through the first half's copy). Then the same with that next page missing: the first
 /// node's last two children and every later node read zeros, and a box child in a missing page
 /// is not hit. Each thread's result against [`bvh::intersect`] of the words the instruction
-/// reads. WARP only (never the card). Run with each of `VICTORY_BVH_PAGE_REUSE=0` (the
+/// reads. WARP only (never the card). Run with each of `ONYX_BVH_PAGE_REUSE=0` (the
 /// second half's own look, which then finds the first half's page in the thread's cache) and
-/// `VICTORY_BVH_PAGE_CACHE=0` too.
+/// `ONYX_BVH_PAGE_CACHE=0` too.
 #[test]
 fn the_node_test_across_page_ends_and_a_missing_page_matches_the_reference_on_warp() {
     // Records, then the nodes from a page's last 64 bytes on.
@@ -711,7 +711,7 @@ fn the_node_test_across_page_ends_and_a_missing_page_matches_the_reference_on_wa
     }
 }
 
-/// `VICTORY_BVH_CENSUS=1`: each node test adds 1 to the census dword of what it found
+/// `ONYX_BVH_CENSUS=1`: each node test adds 1 to the census dword of what it found
 /// ([`super::CENSUS_WHAT`]): the scene of the test above, with its missing page, against the
 /// reference's results. The test returns are unchanged. WARP only (never the card).
 #[test]
@@ -785,7 +785,7 @@ fn the_census_counts_each_node_test_by_what_it_found_on_warp() {
     assert!(seen[..5].iter().all(|&n| n > 0), "{seen:?}");
 }
 
-/// `VICTORY_RAY_LOG=1`: in the group the header names, while it holds records, each node test
+/// `ONYX_RAY_LOG=1`: in the group the header names, while it holds records, each node test
 /// writes the thread, its byte offset, its 12 operand dwords and its 4 results; the count says
 /// how many there were; another group, or a header that holds none, logs nothing; what the
 /// tests return is the same as without the log. WARP only (never the card).
@@ -1019,7 +1019,7 @@ fn a_picked_views_address_comes_from_the_hosts_table() {
     assert!(ran > 0, "no SM 6.6 device available");
 }
 
-/// `VICTORY_SLOT_REMAP` (bb-translator, the picture lane's layout): a buffer view picked from
+/// `ONYX_SLOT_REMAP` (bb-translator, the picture lane's layout): a buffer view picked from
 /// the table at an index the program computes (`s0`) is read at the host slot the remap
 /// table after the view addresses gives for that index. Indices inside the heap, just below
 /// NVIDIA's 1,000,000 views and past it each reach the slot the table maps them to; with the
@@ -1108,7 +1108,7 @@ fn a_picked_view_is_read_at_the_slot_the_remap_table_gives() {
     assert_eq!(run(&plain, 2), b[0], "without the remap, index 2 is slot 2");
 }
 
-/// Renderer port 5 under `VICTORY_SLOT_REMAP`: with raw twins at [`super::SLOT_STRIDES_COUNT`],
+/// Renderer port 5 under `ONYX_SLOT_REMAP`: with raw twins at [`super::SLOT_STRIDES_COUNT`],
 /// a raw view picked at index `i` is read at the host slot of the table's second run
 /// (`SLOT_REMAP_TWIN_BYTES`), dword `SLOT_STRIDES_COUNT + i`, not the first run's. Indices
 /// inside the heap and past NVIDIA's 1,000,000 views. WARP only (never the card).
@@ -1325,7 +1325,7 @@ fn a_structured_load_steps_by_the_views_own_stride() {
     }
 }
 
-/// `VICTORY_COUNT_UNMADE` (guards lane, ZERO-AUDIT M1): a pick whose remap entry is the null
+/// `ONYX_COUNT_UNMADE` (guards lane, ZERO-AUDIT M1): a pick whose remap entry is the null
 /// slot (the table's last entry says which), or carries `UNMADE_BIT`, adds 1 to the root UAV
 /// `u<SLOT_UNMADE>`; a pick of a made slot adds 0, and the flagged one still reads its slot.
 /// The program of the test above, one thread a lane. WARP only (never the card).
@@ -1416,12 +1416,12 @@ fn a_pick_of_an_unmade_view_is_counted_once() {
     assert_eq!(run(7), (b[0], THREADS), "a flagged slot counts, and reads its slot");
 }
 
-/// `VICTORY_MEMORY_PAGE_GROUPS`: two loads a lane off one base address, the second 2,044 bytes
+/// `ONYX_MEMORY_PAGE_GROUPS`: two loads a lane off one base address, the second 2,044 bytes
 /// on, through the host's directory of title memory: lane 0's second load crosses into the next
 /// page (its own look), lanes 1-30 stay in their first load's page (that load's look), lane 31's
 /// second load reaches a page with no copy (zeros, and the page noted for the host). Title
 /// memory here holds each dword's own address. WARP only (never the card). Run also with
-/// `VICTORY_MEMORY_PAGE_GROUPS=0`: the same results.
+/// `ONYX_MEMORY_PAGE_GROUPS=0`: the same results.
 #[test]
 fn loads_off_one_base_read_through_the_directory_on_warp() {
     use super::{MEMORY_FAULTS, MEMORY_PAGES, USER_MEMORY_BASE};
@@ -1602,7 +1602,7 @@ fn mask_operations_on_a_joined_number_give_the_number() {
     }
 }
 
-/// `VICTORY_RT_LOOP_CAP`: a traversal-style step counter that only stops at 2^32
+/// `ONYX_RT_LOOP_CAP`: a traversal-style step counter that only stops at 2^32
 /// (`s_add_i32 s18, s18, 1` .. `s_cmp_eq_u32 s18, -1`) becomes the title's 65,535 cap
 /// (`s_cmpk_gt_u32 s18, 0xfffe`), a compare with no counter before it stays, and a program
 /// without a node test is left alone; the capped program declares the census sink its count
@@ -1807,7 +1807,7 @@ fn a_root_constant_buffer_is_read_within_the_bytes_behind_it_on_warp() {
     }
 }
 
-/// `VICTORY_PAGE_MARKS_ROOT=1`: stores through a root UAV of the title's mark the 64 KiB pages
+/// `ONYX_PAGE_MARKS_ROOT=1`: stores through a root UAV of the title's mark the 64 KiB pages
 /// they reach in `u<SLOT_PAGE_MARKS>`, from the title address the host gives for the view's byte
 /// 0 (`USER_ROOT_MARK`), and the shader says all its root-UAV stores are marked
 /// (`PAGE_MARKS_ROOT_FLAG`). The root view begins 64 bytes before a page's end, and 32 threads

@@ -39,10 +39,10 @@ fn pattern(n: usize, bytes: usize, ints: bool) -> Vec<u8> {
 }
 
 /// The scene set's programs of `stage` ("compute", "mesh"): their program keys; with
-/// VICTORY_COMPUTE_KEYS (a file of keys, one per line) only those.
+/// ONYX_COMPUTE_KEYS (a file of keys, one per line) only those.
 fn scene(stage: &str) -> Vec<String> {
     let all = scene_all(stage);
-    match std::env::var_os("VICTORY_COMPUTE_KEYS").and_then(|f| std::fs::read_to_string(f).ok()) {
+    match std::env::var_os("ONYX_COMPUTE_KEYS").and_then(|f| std::fs::read_to_string(f).ok()) {
         Some(t) => {
             let want: std::collections::BTreeSet<&str> = t.lines().map(str::trim).collect();
             all.into_iter().filter(|k| want.contains(k.as_str())).collect()
@@ -52,7 +52,7 @@ fn scene(stage: &str) -> Vec<String> {
 }
 
 fn scene_all(stage: &str) -> Vec<String> {
-    let path = std::env::var_os("VICTORY_SCENE_PROGRAMS").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../scratch/port/scene-programs.tsv"));
+    let path = std::env::var_os("ONYX_SCENE_PROGRAMS").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../scratch/port/scene-programs.tsv"));
     let Ok(t) = std::fs::read_to_string(&path) else { return vec![] };
     t.lines().skip(1).filter_map(|l| {
         let f: Vec<&str> = l.split('\t').collect();
@@ -295,9 +295,9 @@ fn run_set(stage: &str) {
     // RSRC2 census: [TIDIG_COMP_CNT below the group's dimensions, LDS size disagreeing with
     // the code's use of LDS, programs looked at, with LDS, with a group of 2 or 3 dimensions].
     let mut census = [0usize; 6];
-    let only: Option<usize> = std::env::var("VICTORY_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
+    let only: Option<usize> = std::env::var("ONYX_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
     // One program, told in full (its refusal and the user registers it was given).
-    let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
+    let one = std::env::var("ONYX_COMPUTE_KEY").ok();
     for key in keys.iter().filter(|k| one.as_ref().is_none_or(|o| o == *k)).take(only.unwrap_or(usize::MAX)) {
         let mut no = |r: String| why.entry(r).or_default().push(key.clone());
         let Ok(b) = std::fs::read(shader::programs_dir().join(format!("{key}.prog"))) else { no("no extracted program".into()); continue };
@@ -416,7 +416,7 @@ fn run_set(stage: &str) {
     for (r, k) in v.iter().take(40) {
         eprintln!("  {:5}  {r}  (e.g. {})", k.len(), k[0]);
     }
-    if let Ok(out) = std::env::var(if mesh { "VICTORY_MESH_TSV" } else { "VICTORY_COMPUTE_TSV" }) {
+    if let Ok(out) = std::env::var(if mesh { "ONYX_MESH_TSV" } else { "ONYX_COMPUTE_TSV" }) {
         let mut s = String::from("key\tresult\n");
         for k in &ran {
             s += &format!("{k}\texecuted\n");
@@ -442,8 +442,8 @@ fn the_scene_sets_compute_programs_lift_and_compile() {
         return;
     }
     let envs = envs();
-    let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
-    let only: Option<usize> = std::env::var("VICTORY_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
+    let one = std::env::var("ONYX_COMPUTE_KEY").ok();
+    let only: Option<usize> = std::env::var("ONYX_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
     let keys: Vec<&String> = keys.iter().filter(|k| one.as_ref().is_none_or(|o| o == *k)).take(only.unwrap_or(usize::MAX)).collect();
     // One outcome per program: Ok(declared registers and views) or Err(reason). The lifter's
     // structure pass is slow on large programs: the set is shared over threads.
@@ -503,7 +503,7 @@ fn the_scene_sets_compute_programs_lift_and_compile() {
     for (r, n) in &decl {
         eprintln!("  {n:5}  {r}");
     }
-    if let Ok(out) = std::env::var("VICTORY_COMPILED_TSV") {
+    if let Ok(out) = std::env::var("ONYX_COMPILED_TSV") {
         std::fs::write(out, compiled.join("
 ")).unwrap();
     }
@@ -558,7 +558,7 @@ impl Warp {
     }
 
     /// (lane G) On the card (the first hardware adapter) with `card`, else WARP. Card runs are
-    /// the orchestrator's alone (`VICTORY_CARD=1`).
+    /// the orchestrator's alone (`ONYX_CARD=1`).
     fn on(card: bool) -> Warp {
         unsafe {
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
@@ -831,7 +831,7 @@ fn on_warp(w: &mut Warp, cs: &[u8], l: &shader::lift::Lifted, p: &shader::store:
         let pso: Result<ID3D12PipelineState, _> = w.dev.CreateComputePipelineState(&pd);
         drop(std::mem::ManuallyDrop::into_inner(pd.pRootSignature));
         let pso = pso.map_err(|e| format!("pipeline refused: {e}"))?;
-        if std::env::var_os("VICTORY_COMPARE_TRACE").is_some() {
+        if std::env::var_os("ONYX_COMPARE_TRACE").is_some() {
             eprintln!("  pipeline made ({} bytes of DXIL)", cs.len());
         }
         w.list.SetDescriptorHeaps(&[Some(w.views.clone()), Some(w.samplers.clone())]);
@@ -1018,7 +1018,7 @@ fn same(a: u32, b: u32) -> bool {
     a == b || f32::from_bits(a).is_nan() && f32::from_bits(b).is_nan()
 }
 
-/// The compare over the scene set's compute programs (VICTORY_COMPUTE_KEYS: a list of keys, e.g.
+/// The compare over the scene set's compute programs (ONYX_COMPUTE_KEYS: a list of keys, e.g.
 /// the ones that lift): each program's one group through the group runner and, from the same
 /// inputs, through its lifted HLSL on WARP; every UAV dword compared. Reports runs to its end,
 /// compared, agrees, disagrees (the first difference), and why the others are not checkable.
@@ -1032,8 +1032,8 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
     let envs = envs();
     let dxc = shader::dxc::Dxc::new().unwrap();
     let mut w = Warp::new();
-    let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
-    let only: Option<usize> = std::env::var("VICTORY_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
+    let one = std::env::var("ONYX_COMPUTE_KEY").ok();
+    let only: Option<usize> = std::env::var("ONYX_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
     // Rounding apart: the console's V_RCP/V_SQRT/V_EXP/V_LOG are 1-ulp approximations (guide
     // 12.x) and filtered samples weigh with the unit's own fixed-point precision, so a program
     // whose every mismatch is within ULPS is tallied on its own, not as agreeing.
@@ -1073,7 +1073,7 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
             Ok(c) => c,
             Err(e) => { no(format!("dxc: {}", reason(e.lines().next().unwrap_or("")))); continue }
         };
-        if std::env::var_os("VICTORY_COMPARE_TRACE").is_some() {
+        if std::env::var_os("ONYX_COMPARE_TRACE").is_some() {
             eprintln!("on WARP: {key}");
         }
         let pc = match on_warp(&mut w, &cs, &l, &p, env, &user, &binds, None) {
@@ -1138,10 +1138,10 @@ fn the_scene_sets_compute_programs_agree_on_warp() {
     }
 }
 
-/// Debugging aid: VICTORY_COMPUTE_KEY's lifted HLSL written to VICTORY_HLSL_OUT.
+/// Debugging aid: ONYX_COMPUTE_KEY's lifted HLSL written to ONYX_HLSL_OUT.
 #[test]
 fn dump_one_lifted_program() {
-    let (Ok(key), Ok(out)) = (std::env::var("VICTORY_COMPUTE_KEY"), std::env::var("VICTORY_HLSL_OUT")) else { return };
+    let (Ok(key), Ok(out)) = (std::env::var("ONYX_COMPUTE_KEY"), std::env::var("ONYX_HLSL_OUT")) else { return };
     let envs = envs();
     let b = std::fs::read(shader::programs_dir().join(format!("{key}.prog"))).unwrap();
     let p = shader::store::Program::from_bytes(&b).unwrap();
@@ -1205,7 +1205,7 @@ fn mesh_as_compute(h: &str) -> Result<(String, Vec<String>, u32, u32), String> {
 /// runs to its end, compared, agrees, within 4 ulps, disagrees.
 ///
 /// WARP's compiler crashes the process on some very large programs, so the sweep runs in a
-/// child process that journals each key (VICTORY_MESH_JOURNAL); the parent starts it again past
+/// child process that journals each key (ONYX_MESH_JOURNAL); the parent starts it again past
 /// a key it died on, which is tallied "WARP crashed the process".
 #[test]
 fn the_scene_sets_mesh_programs_agree_on_warp() {
@@ -1215,8 +1215,8 @@ fn the_scene_sets_mesh_programs_agree_on_warp() {
         return;
     }
     const ULPS: u32 = 4;
-    let journal = std::env::var_os("VICTORY_MESH_JOURNAL");
-    if journal.is_none() && std::env::var_os("VICTORY_COMPUTE_KEY").is_none() {
+    let journal = std::env::var_os("ONYX_MESH_JOURNAL");
+    if journal.is_none() && std::env::var_os("ONYX_COMPUTE_KEY").is_none() {
         return mesh_parent(keys.len(), ULPS);
     }
     let done: std::collections::BTreeSet<String> = journal.as_ref().and_then(|j| std::fs::read_to_string(j).ok()).unwrap_or_default().lines().filter_map(|x| x.split('\t').next().map(str::to_string)).collect();
@@ -1229,8 +1229,8 @@ fn the_scene_sets_mesh_programs_agree_on_warp() {
     let envs = envs();
     let dxc = shader::dxc::Dxc::new().unwrap();
     let mut w = Warp::new();
-    let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
-    let only: Option<usize> = std::env::var("VICTORY_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
+    let one = std::env::var("ONYX_COMPUTE_KEY").ok();
+    let only: Option<usize> = std::env::var("ONYX_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
     let (mut lifted, mut compiled, mut ran) = (0usize, 0usize, 0usize);
     let (mut agree, mut near, mut disagree, mut unchecked): (Vec<String>, Vec<(String, String)>, Vec<(String, String)>, BTreeMap<String, Vec<String>>) = Default::default();
     for key in keys.iter().filter(|k| one.as_ref().is_none_or(|o| o == *k) && !done.contains(*k)).take(only.unwrap_or(usize::MAX)) {
@@ -1289,7 +1289,7 @@ fn the_scene_sets_mesh_programs_agree_on_warp() {
         stage = 3;
         let nf = fields.len() as u64;
         let bytes = 16 + nv as u64 * nf * 16 + np as u64 * 16;
-        if std::env::var_os("VICTORY_COMPARE_TRACE").is_some() {
+        if std::env::var_os("ONYX_COMPARE_TRACE").is_some() {
             eprintln!("on WARP: {key}");
         }
         jot(format!("{key}\tstarted"));
@@ -1378,13 +1378,13 @@ fn the_scene_sets_mesh_programs_agree_on_warp() {
     }
 }
 
-/// The mesh sweep's parent: runs the child (this test with VICTORY_MESH_JOURNAL) until it ends
+/// The mesh sweep's parent: runs the child (this test with ONYX_MESH_JOURNAL) until it ends
 /// cleanly, a key the child died on journaled "WARP crashed the process", then tallies.
 fn mesh_parent(total: usize, ulps: u32) {
-    let j = std::env::temp_dir().join(format!("victory-mesh-journal-{}.tsv", std::process::id()));
+    let j = std::env::temp_dir().join(format!("onyx-mesh-journal-{}.tsv", std::process::id()));
     let _ = std::fs::remove_file(&j);
     for _ in 0..200 {
-        let st = std::process::Command::new(std::env::current_exe().unwrap()).args(["the_scene_sets_mesh_programs_agree_on_warp", "--exact", "--nocapture", "--test-threads=1"]).env("VICTORY_MESH_JOURNAL", &j).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap();
+        let st = std::process::Command::new(std::env::current_exe().unwrap()).args(["the_scene_sets_mesh_programs_agree_on_warp", "--exact", "--nocapture", "--test-threads=1"]).env("ONYX_MESH_JOURNAL", &j).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap();
         if st.success() {
             break;
         }
@@ -1416,7 +1416,7 @@ fn mesh_parent(total: usize, ulps: u32) {
     for (r, k) in v.iter().take(25) {
         eprintln!("  {:5}  not checkable: {r}  (e.g. {})", k.len(), k[0]);
     }
-    if let Ok(out) = std::env::var("VICTORY_MESH_JOURNAL_OUT") {
+    if let Ok(out) = std::env::var("ONYX_MESH_JOURNAL_OUT") {
         std::fs::copy(&j, out).unwrap();
     }
 }
@@ -1800,7 +1800,7 @@ fn the_engines_compute_programs_agree_with_the_reference() {
     let envs = envs();
     let dxc = shader::dxc::Dxc::new().unwrap();
     let mut w = Some(Warp::new());
-    let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
+    let one = std::env::var("ONYX_COMPUTE_KEY").ok();
     let (mut translated, mut ran, mut same_code, mut same_out, mut both) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut out_differ: Vec<String> = vec![];
     // Where the container program's entry differs from the record's: launch word, wave size,
@@ -1891,7 +1891,7 @@ fn the_engines_compute_programs_agree_with_the_reference() {
         }
         let Some((g, user, cuser, binds, mem0)) = got else { no(format!("the group runner stops on the container's program: {}", reason(&why))); continue };
         ran += 1;
-        if std::env::var_os("VICTORY_COMPARE_TRACE").is_some() {
+        if std::env::var_os("ONYX_COMPARE_TRACE").is_some() {
             eprintln!("engine on WARP: {key}");
         }
         let mut binds = binds;
@@ -1971,11 +1971,11 @@ fn the_engines_compute_programs_agree_with_the_reference() {
     }
 }
 
-/// Debugging aid: VICTORY_COMPUTE_KEY's stored record code against its container's native
+/// Debugging aid: ONYX_COMPUTE_KEY's stored record code against its container's native
 /// programs (lengths, first differing byte, the decoded instruction counts).
 #[test]
 fn record_and_container_code_side_by_side() {
-    let Ok(key) = std::env::var("VICTORY_COMPUTE_KEY") else { return };
+    let Ok(key) = std::env::var("ONYX_COMPUTE_KEY") else { return };
     let dir = host::paths::cache_dir().join("shader");
     let h = std::fs::read_to_string(dir.join("index.tsv")).unwrap().lines().find(|l| l.starts_with(&key)).unwrap().split('\t').nth(6).unwrap().to_string();
     let container = std::fs::read(dir.join("containers").join(format!("{h}.dxbc"))).unwrap();
@@ -1984,7 +1984,7 @@ fn record_and_container_code_side_by_side() {
     let progs = xlate::native::native_programs(c.part(xlate::FourCC::DXIL).unwrap().data).unwrap();
     eprintln!("record: {} bytes, {} instructions", p.code.len(), shader::isa::decode(&p.code).map(|c| c.len()).unwrap_or(0));
     let names = |c: &[u8]| shader::isa::decode(c).map(|v| v.iter().map(|i| format!("{:#x} {} {:08x?}", i.off, i.name().unwrap_or("?"), i.w)).collect::<Vec<_>>()).unwrap_or_default();
-    if std::env::var_os("VICTORY_LIST").is_some() {
+    if std::env::var_os("ONYX_LIST").is_some() {
         eprintln!("record:
   {}", names(&p.code).join("
   "));
@@ -2000,10 +2000,10 @@ fn record_and_container_code_side_by_side() {
     }
 }
 
-/// Debugging aid: VICTORY_COMPUTE_KEY's mesh compute twin (xlate) layout and bindings.
+/// Debugging aid: ONYX_COMPUTE_KEY's mesh compute twin (xlate) layout and bindings.
 #[test]
 fn mesh_twin_layout_of_one_program() {
-    let Ok(key) = std::env::var("VICTORY_COMPUTE_KEY") else { return };
+    let Ok(key) = std::env::var("ONYX_COMPUTE_KEY") else { return };
     let dir = host::paths::cache_dir().join("shader");
     let h = std::fs::read_to_string(dir.join("index.tsv")).unwrap().lines().find(|l| l.starts_with(&key)).unwrap().split('\t').nth(6).unwrap().to_string();
     let container = std::fs::read(dir.join("containers").join(format!("{h}.dxbc"))).unwrap();
@@ -2042,8 +2042,8 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
     let envs = envs();
     let dxc = shader::dxc::Dxc::new().unwrap();
     let mut w = Some(Warp::new());
-    let one = std::env::var("VICTORY_COMPUTE_KEY").ok();
-    let only: Option<usize> = std::env::var("VICTORY_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
+    let one = std::env::var("ONYX_COMPUTE_KEY").ok();
+    let only: Option<usize> = std::env::var("ONYX_COMPUTE_LIMIT").ok().and_then(|v| v.parse().ok());
     let (mut translated, mut ran, mut both, mut same_out, mut half_rows) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut record_stops, mut record_differ): (BTreeMap<String, usize>, BTreeMap<String, Vec<String>>) = Default::default();
     let (mut agree, mut near, mut disagree, mut unchecked): (Vec<String>, Vec<(String, String)>, Vec<(String, String)>, BTreeMap<String, Vec<String>>) = Default::default();
@@ -2110,7 +2110,7 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
         let rows = lay.rows.iter().map(|r| r.2 as u64 + 1).max().unwrap_or(0);
         let tri0 = 16 + lay.max_vertices as u64 * rows * 16;
         let bytes = tri0 + lay.max_primitives as u64 * 16;
-        if std::env::var_os("VICTORY_COMPARE_TRACE").is_some() {
+        if std::env::var_os("ONYX_COMPARE_TRACE").is_some() {
             eprintln!("engine mesh on WARP: {key}");
         }
         let mut binds = binds;
@@ -2209,12 +2209,12 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
             Some(d) if widest <= ULPS => near.push((key.clone(), format!("{d} ({count} words, at most {widest} ulps)"))),
             Some(d) => disagree.push((key.clone(), format!("{d} ({count} words)"))),
         }
-        // (lane G) `VICTORY_MESH_DRAW=1`: the engine's mesh form itself (xlate::emit::translate,
+        // (lane G) `ONYX_MESH_DRAW=1`: the engine's mesh form itself (xlate::emit::translate,
         // the DXIL the engine cache holds) drawn on WARP with a white pixel program, from the
         // same inputs, against a plain PC mesh shader drawing the reference executor's
         // positions and kept triangles: lit texels of each, and whether the two images are the
         // same texel for texel.
-        if std::env::var_os("VICTORY_MESH_DRAW").is_some() {
+        if std::env::var_os("ONYX_MESH_DRAW").is_some() {
             let r = (|| -> Result<(usize, usize, usize), String> {
                 let ms = xlate::emit::translate(&container).map_err(|e| format!("engine: {e}"))?;
                 let ps = dxc.compile(WHITE_PS, "ps_6_6", &[])?;
@@ -2255,7 +2255,7 @@ fn the_engines_mesh_programs_agree_with_the_reference() {
     eprintln!("  (a) engine against the container's program: agrees {}, within {ULPS} ulps {}, disagrees {}", agree.len(), near.len(), disagree.len());
     eprintln!("  (b) container's program against the record's: same outputs {same_out} of {both}");
     eprintln!("  16-bit output rows set aside (not compared): {half_rows}");
-    if std::env::var_os("VICTORY_MESH_DRAW").is_some() {
+    if std::env::var_os("ONYX_MESH_DRAW").is_some() {
         eprintln!("  drawn (the engine's mesh form against a plain mesh shader of the reference's outputs): same image {}, differ or not drawn {}", drawn.len(), drawn_differ.len());
         for d in drawn.iter().chain(&drawn_differ) {
             eprintln!("    {d}");
@@ -2465,10 +2465,10 @@ fn the_mesh_draw_compare_sees_a_triangle() {
 
 // ---- (lane G) R3 and R4: the cache's mesh programs under hostile data, and their pipelines ----
 
-/// The engine cache these runs read (`VICTORY_HOSTILE_CACHE`, a cache's `shader` folder;
+/// The engine cache these runs read (`ONYX_HOSTILE_CACHE`, a cache's `shader` folder;
 /// unset, `native-cache-x20\shader` beside the cache folder).
 fn hostile_cache() -> std::path::PathBuf {
-    std::env::var_os("VICTORY_HOSTILE_CACHE").map(Into::into).unwrap_or_else(|| {
+    std::env::var_os("ONYX_HOSTILE_CACHE").map(Into::into).unwrap_or_else(|| {
         let c = host::paths::cache_dir();
         c.parent().map_or(c.clone(), |p| p.to_path_buf()).join("native-cache-x20").join("shader")
     })
@@ -2665,7 +2665,7 @@ struct Tally {
 /// its key, and the next child goes on after it.
 fn hostile_job(job: &Job, budget: std::time::Duration) -> Tally {
     use std::io::BufRead;
-    let file = std::env::temp_dir().join(format!("victory-hostile-{}.tsv", std::process::id()));
+    let file = std::env::temp_dir().join(format!("onyx-hostile-{}.tsv", std::process::id()));
     let mut text = format!("{}\t{}\t{}\t{}\n", job.card, job.seeds, job.groups, job.pso);
     for (d, k) in &job.forms {
         text += &format!("{}\t{k}\n", d.display());
@@ -2678,9 +2678,9 @@ fn hostile_job(job: &Job, budget: std::time::Duration) -> Tally {
         let left = budget.saturating_sub(start.elapsed());
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["hostile_child", "--exact", "--ignored", "--nocapture", "--test-threads", "1"])
-            .env("VICTORY_HOSTILE_JOB", &file)
-            .env("VICTORY_HOSTILE_FROM", from.to_string())
-            .env("VICTORY_HOSTILE_UNTIL_MS", left.as_millis().to_string())
+            .env("ONYX_HOSTILE_JOB", &file)
+            .env("ONYX_HOSTILE_FROM", from.to_string())
+            .env("ONYX_HOSTILE_UNTIL_MS", left.as_millis().to_string())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -2725,20 +2725,20 @@ fn hostile_job(job: &Job, budget: std::time::Duration) -> Tally {
 }
 
 /// The child of [`hostile_job`] (not a check of its own): runs the job file's programs from
-/// `VICTORY_HOSTILE_FROM` until `VICTORY_HOSTILE_UNTIL_MS`, one line each on stdout.
-/// `VICTORY_HOSTILE_CASE`: that case alone.
+/// `ONYX_HOSTILE_FROM` until `ONYX_HOSTILE_UNTIL_MS`, one line each on stdout.
+/// `ONYX_HOSTILE_CASE`: that case alone.
 #[test]
 #[ignore]
 fn hostile_child() {
-    let Some(file) = std::env::var_os("VICTORY_HOSTILE_JOB") else { return };
+    let Some(file) = std::env::var_os("ONYX_HOSTILE_JOB") else { return };
     let text = std::fs::read_to_string(file).unwrap();
     let mut lines = text.lines();
     let h: Vec<&str> = lines.next().unwrap().split('\t').collect();
     let (card, seeds, groups, pso) = (h[0] == "true", h[1].parse::<u64>().unwrap(), h[2].parse::<u32>().unwrap(), h[3] == "true");
     let forms: Vec<(&str, &str)> = lines.map(|l| l.split_once('\t').unwrap()).collect();
-    let from: usize = std::env::var("VICTORY_HOSTILE_FROM").unwrap().parse().unwrap();
-    let until = std::time::Duration::from_millis(std::env::var("VICTORY_HOSTILE_UNTIL_MS").unwrap().parse().unwrap());
-    let only = std::env::var("VICTORY_HOSTILE_CASE").ok();
+    let from: usize = std::env::var("ONYX_HOSTILE_FROM").unwrap().parse().unwrap();
+    let until = std::time::Duration::from_millis(std::env::var("ONYX_HOSTILE_UNTIL_MS").unwrap().parse().unwrap());
+    let only = std::env::var("ONYX_HOSTILE_CASE").ok();
     let dxc = shader::dxc::Dxc::new().unwrap();
     let ps = dxc.compile(WHITE_PS, "ps_6_6", &[]).unwrap();
     let mut w = Warp::on(card);
@@ -2865,22 +2865,22 @@ fn the_door_mesh_program_survives_hostile_data_on_warp() {
     door_hostile(false);
 }
 
-/// CARD (`VICTORY_CARD=1`, the orchestrator's alone): the door's hostile runs on the card.
+/// CARD (`ONYX_CARD=1`, the orchestrator's alone): the door's hostile runs on the card.
 #[test]
 #[ignore]
 fn card_the_door_mesh_program_survives_hostile_data() {
-    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
-        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+    if std::env::var("ONYX_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need ONYX_CARD=1");
         return;
     }
     door_hostile(true);
 }
 
 /// The cache's mesh programs that read a root view at a computed offset (a `view <p> root`
-/// line whose reach is 0), in key order; `VICTORY_HOSTILE_KEY`: that program alone.
+/// line whose reach is 0), in key order; `ONYX_HOSTILE_KEY`: that program alone.
 fn computed_root_mesh_programs() -> Vec<(std::path::PathBuf, String)> {
     let dir = hostile_cache().join("dxil");
-    if let Ok(k) = std::env::var("VICTORY_HOSTILE_KEY") {
+    if let Ok(k) = std::env::var("ONYX_HOSTILE_KEY") {
         return vec![(dir, k)];
     }
     let Ok(rd) = std::fs::read_dir(&dir) else { return vec![] };
@@ -2935,12 +2935,12 @@ fn mesh_programs_with_computed_root_offsets_survive_hostile_data_on_warp() {
     sample_hostile(false);
 }
 
-/// CARD (`VICTORY_CARD=1`): the sample's hostile runs on the card.
+/// CARD (`ONYX_CARD=1`): the sample's hostile runs on the card.
 #[test]
 #[ignore]
 fn card_mesh_programs_with_computed_root_offsets_survive_hostile_data() {
-    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
-        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+    if std::env::var("ONYX_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need ONYX_CARD=1");
         return;
     }
     sample_hostile(true);
@@ -2952,11 +2952,11 @@ fn card_mesh_programs_with_computed_root_offsets_survive_hostile_data() {
 /// (pipelines 794, 777, 776: 311, 223 and 76 ms for 4, 2 and 1 dispatches).
 const SLOW_COMPUTE: [&str; 3] = ["77e8be7372d9290dc5d8d955217b43c9", "9001604c19935e3d70b1f20fb108734e", "d83d89bf6c050d538da65517276a6967"];
 
-/// R3's form for compute programs (lane I2): each program of `VICTORY_HOSTILE_KEYS` (a file of
+/// R3's form for compute programs (lane I2): each program of `ONYX_HOSTILE_KEYS` (a file of
 /// keys, one a line: the compute programs of a submission the card did not finish), else the
 /// three slow ones, from the engine cache as gfx loads it, one group under every hostile case
 /// (random bytes, the root limit at 0, a root view of 16 bytes, no table views, all ones, all
-/// zeros), `VICTORY_HOSTILE_SEEDS` seeds (default 2). On WARP.
+/// zeros), `ONYX_HOSTILE_SEEDS` seeds (default 2). On WARP.
 ///
 /// Fails: a group that ends WARP's process or loses the device, or one that does not end within
 /// SLOW_GROUP when what it reads is what the title did NOT write (every word zero, or no table
@@ -2969,7 +2969,7 @@ const SLOW_COMPUTE: [&str; 3] = ["77e8be7372d9290dc5d8d955217b43c9", "9001604c19
 #[test]
 fn compute_programs_survive_hostile_data_on_warp() {
     let dir = hostile_cache().join("dxil");
-    let keys: Vec<String> = match std::env::var_os("VICTORY_HOSTILE_KEYS") {
+    let keys: Vec<String> = match std::env::var_os("ONYX_HOSTILE_KEYS") {
         Some(f) => std::fs::read_to_string(f).unwrap().lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect(),
         None => SLOW_COMPUTE.iter().map(|k| k.to_string()).collect(),
     };
@@ -2978,7 +2978,7 @@ fn compute_programs_survive_hostile_data_on_warp() {
         eprintln!("SKIPPED: none of the {} programs in {}", keys.len(), dir.display());
         return;
     }
-    let seeds = std::env::var("VICTORY_HOSTILE_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+    let seeds = std::env::var("ONYX_HOSTILE_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
     let t = hostile_job(&Job { card: false, seeds, groups: 1, pso: false, forms: forms.clone() }, std::time::Duration::from_secs(3600));
     let mut by_time = t.ran_ms.clone();
     by_time.sort_by_key(|x| std::cmp::Reverse(x.1));
@@ -3063,7 +3063,7 @@ fn mesh_pipelines(card: bool) {
     assert_eq!(made_over, over.len());
 }
 
-/// R4 (lane G): every mesh form of the cache (`VICTORY_HOSTILE_CACHE`, default x20) makes its
+/// R4 (lane G): every mesh form of the cache (`ONYX_HOSTILE_CACHE`, default x20) makes its
 /// pipeline on WARP with the white pixel program; the forms meshfit made for programs over
 /// 32 KiB (packed, and the trimmed pairs' mesh halves) counted on their own. Ignored: some
 /// minutes.
@@ -3073,12 +3073,12 @@ fn every_mesh_form_of_the_cache_makes_its_pipeline_on_warp() {
     mesh_pipelines(false);
 }
 
-/// CARD (`VICTORY_CARD=1`): the same on the card.
+/// CARD (`ONYX_CARD=1`): the same on the card.
 #[test]
 #[ignore]
 fn card_every_mesh_form_of_the_cache_makes_its_pipeline() {
-    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
-        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+    if std::env::var("ONYX_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need ONYX_CARD=1");
         return;
     }
     mesh_pipelines(true);

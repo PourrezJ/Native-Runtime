@@ -1,12 +1,12 @@
 //! Stills for the picture check (PLAN 17.3): the game's window at fixed frame numbers, into
-//! `logs_dir()\<run>-stills\frame-NNNNN.bmp`. `VICTORY_STILLS=n,n,...` picks the presents
+//! `logs_dir()\<run>-stills\frame-NNNNN.bmp`. `ONYX_STILLS=n,n,...` picks the presents
 //! (default every 150th up to 1500: ten stills in about 50 seconds at 30 fps); only with
-//! `VICTORY_RUN` set.
+//! `ONYX_RUN` set.
 //!
 //! A still is the presented surface itself: gfx copies the game's frame (before our copy into
 //! the swap chain, at its real size) into a read-back buffer in present n's own list and hands
 //! a grab here (`give`); the stills thread waits for the card and writes it. Exact: present n.
-//! Diag `VICTORY_STILLS_FROM=window`: the old capture, the window through PrintWindow with full
+//! Diag `ONYX_STILLS_FROM=window`: the old capture, the window through PrintWindow with full
 //! content (what the compositor has; present n or the one after); `=both`: both, the window's
 //! as frame-NNNNN-window.bmp.
 
@@ -47,14 +47,14 @@ static GRABS: Mutex<Vec<(u64, Grab)>> = Mutex::new(Vec::new());
 /// The presents stills are taken at.
 pub fn frames() -> &'static [u64] {
     static F: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    F.get_or_init(|| match std::env::var("VICTORY_STILLS") {
+    F.get_or_init(|| match std::env::var("ONYX_STILLS") {
         Ok(v) => v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
         Err(_) => (1..=10).map(|i| i * 150).collect(),
     })
 }
 
 fn from() -> Option<String> {
-    std::env::var("VICTORY_STILLS_FROM").ok()
+    std::env::var("ONYX_STILLS_FROM").ok()
 }
 fn from_window() -> bool {
     from().as_deref() == Some("window")
@@ -62,7 +62,7 @@ fn from_window() -> bool {
 
 /// Whether present `n` (counted from 1) wants its surface read back for a still.
 pub fn wanted(n: u64) -> bool {
-    if std::env::var_os("VICTORY_RUN").is_none() || from_window() {
+    if std::env::var_os("ONYX_RUN").is_none() || from_window() {
         return false;
     }
     if frames().contains(&n) {
@@ -90,7 +90,7 @@ pub(crate) fn after_present(n: u64) {
     if !frames().contains(&n) && !ASKED.lock().unwrap_or_else(|e| e.into_inner()).contains(&n) {
         return;
     }
-    let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
+    let Some(run) = std::env::var_os("ONYX_RUN") else { return };
     let grab = {
         let mut g = GRABS.lock().unwrap_or_else(|e| e.into_inner());
         g.iter().position(|x| x.0 == n).map(|i| g.swap_remove(i).1)

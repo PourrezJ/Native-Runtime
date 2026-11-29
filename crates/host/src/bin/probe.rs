@@ -1,4 +1,4 @@
-//! The child process of host's tests: maps `VICTORY_EXE` with a test table and runs it.
+//! The child process of host's tests: maps `ONYX_EXE` with a test table and runs it.
 //! `PROBE_HOLD_BASE=1` takes the exe's preferred base first, so the mapper must relocate.
 
 unsafe extern "win64" fn answer(x: u32) -> u32 {

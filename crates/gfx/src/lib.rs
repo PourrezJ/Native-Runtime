@@ -37,8 +37,8 @@ mod pending;
 mod places;
 mod writewatch;
 mod present;
-mod output; // lane I1 r3l: VICTORY_OUTPUT
-mod pix; // diag: VICTORY_PIX_CAPTURE
+mod output; // lane I1 r3l: ONYX_OUTPUT
+mod pix; // diag: ONYX_PIX_CAPTURE
 mod card;
 mod engine;
 mod later;
@@ -105,7 +105,7 @@ static EXPORTS: &[host::Export] = &[
 static WARP: AtomicBool = AtomicBool::new(false);
 
 /// Make the device on the software renderer (WARP) instead of the card. Tests call this;
-/// a run can ask for it with `VICTORY_WARP=1`.
+/// a run can ask for it with `ONYX_WARP=1`.
 pub fn use_warp() {
     WARP.store(true, Relaxed);
 }
@@ -174,12 +174,12 @@ unsafe extern "system" fn on_debug_message(_c: D3D12_MESSAGE_CATEGORY, sev: D3D1
         removal_report();
     }
     // The owner's rule: an error is recorded and the run goes on (one run gathers them all);
-    // `VICTORY_D3D_ERRORS=stop` stops at the first, for bisecting.
+    // `ONYX_D3D_ERRORS=stop` stops at the first, for bisecting.
     if bad && !EXPECTED.get() && d3d_ledger::stop_on_error() {
         if let Some(v) = viewcache::making() {
             host::log!("gfx: the error was at {v}; from {}", host::callers(6));
         }
-        host::stop!("gfx: a debug-layer error (the d3d12 ERROR line before; VICTORY_D3D_ERRORS=stop)");
+        host::stop!("gfx: a debug-layer error (the d3d12 ERROR line before; ONYX_D3D_ERRORS=stop)");
     }
 }
 
@@ -207,7 +207,7 @@ pub(crate) mod d3d_ledger {
 
     pub(crate) fn stop_on_error() -> bool {
         static STOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *STOP.get_or_init(|| std::env::var("VICTORY_D3D_ERRORS").as_deref() == Ok("stop"))
+        *STOP.get_or_init(|| std::env::var("ONYX_D3D_ERRORS").as_deref() == Ok("stop"))
     }
 
     /// The text with what varies between instances of one message made constant: numbers (hex
@@ -286,7 +286,7 @@ pub(crate) mod d3d_ledger {
         if !SUMMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             host::log!("gfx: Direct3D messages: {de} distinct errors, {te} errors; {dw} distinct warnings, {tw} warnings (<run>.d3d-messages.tsv)");
         }
-        let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
+        let Some(run) = std::env::var_os("ONYX_RUN") else { return };
         let mut p = host::paths::logs_dir().join(run);
         p.as_mut_os_string().push(".d3d-messages.tsv");
         let _ = std::fs::write(p, text);
@@ -295,7 +295,7 @@ pub(crate) mod d3d_ledger {
 
 static REAL_DEVICE: OnceLock<ID3D12Device> = OnceLock::new();
 
-/// The pipeline prebuild (`victory-prebuild`): every description in `lists` built into this
+/// The pipeline prebuild (`onyx-prebuild`): every description in `lists` built into this
 /// cache's pipeline library, before the game starts (pipelib.rs). Its report.
 pub fn prebuild(lists: &[std::path::PathBuf]) -> String {
     match the_device() {
@@ -488,11 +488,11 @@ fn queues_report(prefix: &str) {
 /// record for a removal (DRED), once, before any device: turning them on while a device exists
 /// removes it (every test in a process shares the one WARP device, so a test's own device made
 /// before another test's `make_device` was lost with DXGI_ERROR_DEVICE_RESET). Tests that make
-/// their own device call this first. `VICTORY_DEBUG_LAYER=0` leaves it off.
+/// their own device call this first. `ONYX_DEBUG_LAYER=0` leaves it off.
 pub(crate) fn debug_first() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
-        if cfg!(debug_assertions) && std::env::var("VICTORY_DEBUG_LAYER").as_deref() != Ok("0") {
+        if cfg!(debug_assertions) && std::env::var("ONYX_DEBUG_LAYER").as_deref() != Ok("0") {
             // The card's own record of what it was executing, read if the device is removed.
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             if D3D12GetDebugInterface(&mut dred).is_ok() {
@@ -505,24 +505,24 @@ pub(crate) fn debug_first() {
                 }
             }
             let mut debug: Option<ID3D12Debug> = None;
-            // VICTORY_D3D_DEBUG=0: no debug layer (a measured release run); on otherwise.
-            let want_debug = std::env::var("VICTORY_D3D_DEBUG").as_deref() != Ok("0");
+            // ONYX_D3D_DEBUG=0: no debug layer (a measured release run); on otherwise.
+            let want_debug = std::env::var("ONYX_D3D_DEBUG").as_deref() != Ok("0");
             if !want_debug {
-                host::log!("gfx: device step: the debug layer left off (VICTORY_D3D_DEBUG=0)");
+                host::log!("gfx: device step: the debug layer left off (ONYX_D3D_DEBUG=0)");
             }
             match if want_debug { step("debug interface", || D3D12GetDebugInterface(&mut debug)) } else { Ok(()) } {
                 Ok(()) => {
                     if let Some(d) = debug {
                         host::log!("gfx: device step: enable debug layer ...");
                         d.EnableDebugLayer();
-                        // VICTORY_D3D_GBV=1: Direct3D's GPU-based validation. It instruments every
+                        // ONYX_D3D_GBV=1: Direct3D's GPU-based validation. It instruments every
                         // shader and names, with the draw, a descriptor that is uninitialised, of the
                         // wrong kind, past the heap, or a resource in the wrong state: the faults that
                         // otherwise only show as a hung card (gate5o to gate5v). Slow; diagnosis only.
-                        if std::env::var("VICTORY_D3D_GBV").as_deref() == Ok("1") {
+                        if std::env::var("ONYX_D3D_GBV").as_deref() == Ok("1") {
                             if let Ok(d1) = d.cast::<ID3D12Debug1>() {
                                 d1.SetEnableGPUBasedValidation(true);
-                                host::log!("gfx: device step: GPU-based validation on (VICTORY_D3D_GBV=1)");
+                                host::log!("gfx: device step: GPU-based validation on (ONYX_D3D_GBV=1)");
                             }
                         }
                         host::log!("gfx: device step: enable debug layer done");
@@ -545,7 +545,7 @@ fn make_device() -> windows::core::Result<ID3D12Device> {
     debug_first();
     unsafe {
         let mut dev: Option<ID3D12Device> = None;
-        if WARP.load(Relaxed) || std::env::var_os("VICTORY_WARP").is_some() {
+        if WARP.load(Relaxed) || std::env::var_os("ONYX_WARP").is_some() {
             let f: IDXGIFactory4 = step("DXGI factory", || CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)))?;
             let a: IDXGIAdapter = step("WARP adapter", || f.EnumWarpAdapter())?;
             step("D3D12CreateDevice on WARP", || D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut dev))?;
@@ -749,7 +749,7 @@ struct Pre {
     /// Lists: what must outlive this list's next submission.
     held: Mutex<Vec<Arc<Held>>>,
     /// Lists: in `OPEN_LISTS` (holds releases and card marks): set at its first recorded call
-    /// since its creation or reset (`victory_list_record`), cleared at its reset and at its
+    /// since its creation or reset (`onyx_list_record`), cleared at its reset and at its
     /// submission (unless it `reruns`).
     holder: AtomicBool,
     /// Queues: our fence, signalled after each of the game's submissions, and what waits on it.
@@ -884,7 +884,7 @@ fn wrap(kind: Kind, real: impl Interface) -> *mut Obj {
     wrap_raw(kind, real.into_raw())
 }
 
-/// Lane B's object census (`VICTORY_CENSUS_OBJECTS=1`): what the game reads and writes in our
+/// Lane B's object census (`ONYX_CENSUS_OBJECTS=1`): what the game reads and writes in our
 /// objects' tails is watched from this offset of the game's pointer. Not from +0x18, where the
 /// tail starts: the watched part begins on a page, and the game's pointer and `Pre` stay 16-byte
 /// aligned only with the boundary at +0x20, so the tail's first 8 bytes go unwatched (the
@@ -1199,7 +1199,7 @@ pub fn real_resource(game_resource: *mut c_void) -> Option<ID3D12Resource> {
 const SLOTS: usize = 256;
 
 /// A slot nobody has written: answered 0 (S_OK, a null object, nothing done), counted and
-/// logged once by its name (`VICTORY_STRICT=1`: a stop, PLAN rule 7).
+/// logged once by its name (`ONYX_STRICT=1`: a stop, PLAN rule 7).
 unsafe extern "win64" fn unwritten<const K: usize, const S: usize>() -> usize {
     host::go_on(&format!("gfx: {} slot {} is not written (answered 0)", NAMES[K], S));
     0
@@ -1556,10 +1556,10 @@ fn object_name(real: *mut c_void) -> String {
 static EXECUTED_NOT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static EXECUTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Diag `VICTORY_SUBMITS_UPTO` (u32::MAX when unset).
+/// Diag `ONYX_SUBMITS_UPTO` (u32::MAX when unset).
 fn submits_upto() -> u32 {
     static UPTO: OnceLock<u32> = OnceLock::new();
-    *UPTO.get_or_init(|| if cfg!(debug_assertions) { std::env::var("VICTORY_SUBMITS_UPTO").ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX) } else { u32::MAX })
+    *UPTO.get_or_init(|| if cfg!(debug_assertions) { std::env::var("ONYX_SUBMITS_UPTO").ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX) } else { u32::MAX })
 }
 
 /// Whether submissions are being left out now (the present's copy is left out with them).
@@ -1895,7 +1895,7 @@ fn record_root(key: u64, blob: &[u8]) {
     }
     let mut g = FILE.lock().unwrap();
     let (seen, f) = g.get_or_insert_with(|| {
-        let f = std::env::var_os("VICTORY_RUN").and_then(|run| {
+        let f = std::env::var_os("ONYX_RUN").and_then(|run| {
             let mut p = host::paths::logs_dir().join(run);
             p.as_mut_os_string().push(".roots.tsv");
             let mut f = std::fs::File::create(&p).ok()?;
@@ -1957,7 +1957,7 @@ fn dest(h: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
 }
 
 /// A view made at a game handle, shown to the card when the writing call ends (with
-/// VICTORY_SLOT_TRUTH its record takes a tag first: views/truth.rs).
+/// ONYX_SLOT_TRUTH its record takes a tag first: views/truth.rs).
 struct Shown(usize);
 impl Drop for Shown {
     fn drop(&mut self) {
@@ -2045,13 +2045,13 @@ fn set_heaps(list: *mut c_void) {
 /// Real constant buffers (BACKEND.md, the first patch, with lanes X and D): the game's constant
 /// allocations on Direct3D 12's 256-byte line (lane X's patch), its CBV ranges and root CBVs kept
 /// CBVs (roots.rs), slot 17 a real constant-buffer view and slots 41/42 root constant-buffer
-/// views, converted programs reading `cbuffer`s (lane D). `VICTORY_REAL_CONSTANTS=1` until the
+/// views, converted programs reading `cbuffer`s (lane D). `ONYX_REAL_CONSTANTS=1` until the
 /// three parts ride one train; then the default, with `=0` the raw-view form.
 pub(crate) fn real_constants() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     // Engine runs read a table's constant buffers through real constant-buffer views, but for a
     // port-5 cache (engine.rs port_cbv): raw views of the title's bytes, on 16-byte lines.
-    *ON.get_or_init(|| std::env::var("VICTORY_REAL_CONSTANTS").as_deref() == Ok("1") || engine::on() && !engine::port_cbv())
+    *ON.get_or_init(|| std::env::var("ONYX_REAL_CONSTANTS").as_deref() == Ok("1") || engine::on() && !engine::port_cbv())
 }
 
 /// The shader-visible sampler heap's GPU start and increment (engine user data for sampler
@@ -2074,7 +2074,7 @@ fn off_256(what: &str, addr: u64, gpu: u64, counter: &'static host::Counter) -> 
     if counter.get() <= 8 {
         host::log!("gfx: {what} at game address {addr:#x}, card address {gpu:#x}: off the 256-byte line");
     }
-    let gathering = std::env::var("VICTORY_LISTEN").as_deref() == Ok("1") || matches!(std::env::var("VICTORY_UNWRITTEN").as_deref(), Ok("continue" | "ok"));
+    let gathering = std::env::var("ONYX_LISTEN").as_deref() == Ok("1") || matches!(std::env::var("ONYX_UNWRITTEN").as_deref(), Ok("continue" | "ok"));
     if !gathering {
         host::stop!("gfx: a constant buffer off the 256-byte line with real constant buffers on (lane X's alignment patch missed a site; a null view)", ());
     }
@@ -2175,10 +2175,10 @@ fn still_home(o: *mut c_void, what: &str) {
         return;
     }
     let now = home.map_or("none".to_string(), |h| format!("{:p} at offset {:#x}", h.resource.as_raw(), h.offset));
-    // A gathering run (VICTORY_LISTEN=1, VICTORY_UNWRITTEN=continue or ok) counts it, logs it once
+    // A gathering run (ONYX_LISTEN=1, ONYX_UNWRITTEN=continue or ok) counts it, logs it once
     // per address with both resources, and goes on: the run is for everything after it too.
     static GATHERING: OnceLock<bool> = OnceLock::new();
-    let gathering = *GATHERING.get_or_init(|| std::env::var("VICTORY_LISTEN").as_deref() == Ok("1") || matches!(std::env::var("VICTORY_UNWRITTEN").as_deref(), Ok("continue" | "ok")));
+    let gathering = *GATHERING.get_or_init(|| std::env::var("ONYX_LISTEN").as_deref() == Ok("1") || matches!(std::env::var("ONYX_UNWRITTEN").as_deref(), Ok("continue" | "ok")));
     if gathering {
         STALE_HOMES.hit();
         static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
@@ -3132,7 +3132,7 @@ fn layout_of_state(s: i32) -> D3D12_BARRIER_LAYOUT {
         D3D12_RESOURCE_STATE_GENERIC_READ => D3D12_BARRIER_LAYOUT_GENERIC_READ,
         D3D12_RESOURCE_STATE_COMMON => D3D12_BARRIER_LAYOUT_COMMON,
         _ if s.0 & !(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0) == 0 => D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
-        // Off (`VICTORY_LAYOUTS=0`): as before the layout model.
+        // Off (`ONYX_LAYOUTS=0`): as before the layout model.
         _ if !layouts::on() => D3D12_BARRIER_LAYOUT_COMMON,
         // Combined read states (Enhanced Barriers spec, "Equivalent D3D12_BARRIER_LAYOUT for each
         // D3D12_RESOURCE_STATES bit"): with the depth read, the depth-read layout (it allows
@@ -4021,7 +4021,7 @@ static CACHED_GRAPHICS: host::Counter = host::Counter::new("gfx: graphics pipeli
 /// does (lanes1: the code sizes at +0x30/+0x50 were the previous record's in 6 of 6): a pipeline
 /// made here must find its programs by that code, never by the record id.
 ///
-/// `VICTORY_SLOT57=packet` (off unless set, until `shader-tool packet-check` reads zero on the
+/// `ONYX_SLOT57=packet` (off unless set, until `shader-tool packet-check` reads zero on the
 /// game's records): answered from the description's own packet and metadata (shader's packet.rs)
 /// as slot 86 would be from the stream they give; a description it cannot answer fails as before.
 unsafe extern "win64" fn dev_cached_graphics(this: *mut c_void, desc: *const u8, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
@@ -4051,12 +4051,12 @@ unsafe extern "win64" fn dev_cached_graphics(this: *mut c_void, desc: *const u8,
     E_FAIL
 }
 
-static CACHED_GRAPHICS_MADE: host::Counter = host::Counter::new("gfx: slot 57 answered from the description's packet and metadata (VICTORY_SLOT57=packet: slot 86's path)");
-static CACHED_GRAPHICS_REFUSED: host::Counter = host::Counter::new("gfx: slot 57 descriptions the packet decode refused (VICTORY_SLOT57=packet: answered failed, slot 86 at first use)");
+static CACHED_GRAPHICS_MADE: host::Counter = host::Counter::new("gfx: slot 57 answered from the description's packet and metadata (ONYX_SLOT57=packet: slot 86's path)");
+static CACHED_GRAPHICS_REFUSED: host::Counter = host::Counter::new("gfx: slot 57 descriptions the packet decode refused (ONYX_SLOT57=packet: answered failed, slot 86 at first use)");
 
 fn cached_from_packet() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_SLOT57").as_deref() == Ok("packet"))
+    *ON.get_or_init(|| std::env::var("ONYX_SLOT57").as_deref() == Ok("packet"))
 }
 
 /// Slot 86's stream built from a slot-57 description, with what it points at.
@@ -4161,7 +4161,7 @@ unsafe extern "win64" fn dev_create_compute(this: *mut c_void, desc: *const D3D1
     S_OK
 }
 
-// --- The draw census (VICTORY_CENSUS=1) ------------------------------------------------------
+// --- The draw census (ONYX_CENSUS=1) ------------------------------------------------------
 // For presents 0, 1, 2 and every 300th: each draw's pipeline, its programs, and the targets it
 // draws into, named as the surface the game presents or not: a black frame names what was drawn
 // into what.
@@ -4176,7 +4176,7 @@ struct Target {
 
 fn census_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_CENSUS").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("ONYX_CENSUS").as_deref() == Ok("1"))
 }
 
 /// Target views by their game handle (census only).
@@ -4323,12 +4323,12 @@ static HANG_TRAPS: host::Counter = host::Counter::new("gfx: the game's hang hand
 /// address 0, +0x23cf683; run 46: two render workers waited in `ready` for a pipeline the driver
 /// was compiling, 30 s passed and the handler ended the run): the console's hang detector is not
 /// a PC game's; the write is not made, the handler returns and the game goes on waiting.
-/// `VICTORY_HANG_TRAP=1`: the game's own trap.
+/// `ONYX_HANG_TRAP=1`: the game's own trap.
 ///
 /// # Safety
 /// Called by the site only.
 pub(crate) unsafe extern "win64" fn hang_trap() {
-    if std::env::var_os("VICTORY_HANG_TRAP").is_some_and(|v| v == "1") {
+    if std::env::var_os("ONYX_HANG_TRAP").is_some_and(|v| v == "1") {
         unsafe { std::ptr::write_volatile(std::ptr::null_mut::<u32>(), 0x4d8b_d421) };
     }
     HANG_TRAPS.hit();
@@ -4422,7 +4422,7 @@ pub(crate) fn ours() -> Entry {
     IN_GFX.set(true);
     Entry(Some(host::meter::ours(host::meter::Layer::Gfx)), None)
 }
-/// `ours` at game entry `i` (`name`): with `VICTORY_CALL_COSTS=1` its calls and time are summed
+/// `ours` at game entry `i` (`name`): with `ONYX_CALL_COSTS=1` its calls and time are summed
 /// per entry, and the top 15 by time logged each second (`call_costs`).
 pub(crate) fn ours_at(i: usize, name: &'static str) -> Entry {
     let mut e = ours();
@@ -4432,7 +4432,7 @@ pub(crate) fn ours_at(i: usize, name: &'static str) -> Entry {
     }
     e
 }
-/// A part of an entry's work timed on its own (`VICTORY_CALL_COSTS=1`), at table index `i` of
+/// A part of an entry's work timed on its own (`ONYX_CALL_COSTS=1`), at table index `i` of
 /// 200 and up: listed with the entries, left out of their total (it is inside one of them).
 pub(crate) struct Timed(Option<(usize, std::time::Instant)>);
 pub(crate) fn part(i: usize, name: &'static str) -> Timed {
@@ -4475,12 +4475,12 @@ static CALL_COSTS: [(AtomicU64, AtomicU64); CALL_SITES] = [const { (AtomicU64::n
 static CALL_SLOW: [AtomicU64; CALL_SITES] = [const { AtomicU64::new(0) }; CALL_SITES];
 static CALL_NAMES: [OnceLock<&'static str>; CALL_SITES] = [const { OnceLock::new() }; CALL_SITES];
 
-/// `VICTORY_CALL_COSTS=1`: each game entry's calls and time (on the game's threads), the top 15
+/// `ONYX_CALL_COSTS=1`: each game entry's calls and time (on the game's threads), the top 15
 /// by time logged once a second.
 fn call_costs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_CALL_COSTS").as_deref() == Ok("1");
+        let on = std::env::var("ONYX_CALL_COSTS").as_deref() == Ok("1");
         if on {
             std::thread::spawn(|| {
                 let mut sec = 0u64;
@@ -4585,10 +4585,10 @@ unsafe extern "win64" fn list_timestamp_to(this: *mut c_void, at: usize, value: 
     if unsafe { (v.base__.GetType)(r) } == D3D12_COMMAND_LIST_TYPE_COPY {
         host::stop!("gfx: a timestamp to an address on a copy list (copy-queue timestamps not checked)", return);
     }
-    // `VICTORY_SLOT72=0`: record nothing on the list (for isolating a card hang; the game's
+    // `ONYX_SLOT72=0`: record nothing on the list (for isolating a card hang; the game's
     // address keeps what it held).
     static OFF: OnceLock<bool> = OnceLock::new();
-    if *OFF.get_or_init(|| std::env::var("VICTORY_SLOT72").as_deref() == Ok("0")) {
+    if *OFF.get_or_init(|| std::env::var("ONYX_SLOT72").as_deref() == Ok("0")) {
         return;
     }
     let mut pages = pre(this).stamp_pages.lock().unwrap();
@@ -4792,10 +4792,10 @@ fn pc_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> windows:
 /// with `buffer_load_format_x` (a structured descriptor's element is a 32-bit word), so its PC
 /// view is typed R32_UINT, never `pc_format`'s R8G8B8A8_UNORM stand-in (run 11/13: a counter's
 /// 0xFF byte read as 1.0 = 0x3F800000, times the probes' 16 x 16 / 32, gave [0xFC000000, 1, 1]).
-/// `VICTORY_WORD_VIEWS_UNORM=1`: the old stand-in, for a bisect.
+/// `ONYX_WORD_VIEWS_UNORM=1`: the old stand-in, for a bisect.
 fn buffer_format(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, stride: u32) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
     static OLD: OnceLock<bool> = OnceLock::new();
-    if f.0 == 0 && stride == 4 && !*OLD.get_or_init(|| std::env::var("VICTORY_WORD_VIEWS_UNORM").as_deref() == Ok("1")) {
+    if f.0 == 0 && stride == 4 && !*OLD.get_or_init(|| std::env::var("ONYX_WORD_VIEWS_UNORM").as_deref() == Ok("1")) {
         WORD_VIEWS.hit();
         return windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
     }
@@ -4830,14 +4830,14 @@ static STRUCTURED_RAW: host::Counter = host::Counter::new("gfx: engine-run struc
 /// structured form: xlate lowers every untyped access (loads, stores, atomics) of a buffer with
 /// a stride to raw bytes through the slot's twin (emit/lower.rs `buffer`); typed accesses
 /// (`buffer_*_format_*`, `bufferLoad`/`bufferStore`) read the slot's own view and are of typed
-/// views. `VICTORY_STRUCTURED_TWINS=1` keeps the old form (the title's structured view in the
+/// views. `ONYX_STRUCTURED_TWINS=1` keeps the old form (the title's structured view in the
 /// slot, a raw twin beside it).
 /// The title's (format, stride, raw flag): structured where [`title_buffer_form`] makes it so (a
 /// stride that is not the format's size; typed where they agree).
 fn structured_on_host_raw(f: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, stride: u32, raw: bool) -> bool {
     static OLD: OnceLock<bool> = OnceLock::new();
     let structured = !raw && stride != 0 && (f == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN || format_bytes(f.0 as u32) != Some(stride as u64));
-    let on = structured && !*OLD.get_or_init(|| std::env::var("VICTORY_STRUCTURED_TWINS").as_deref() == Ok("1"));
+    let on = structured && !*OLD.get_or_init(|| std::env::var("ONYX_STRUCTURED_TWINS").as_deref() == Ok("1"));
     if on {
         STRUCTURED_RAW.hit();
     }
@@ -5322,7 +5322,7 @@ fn submit(this: usize, game: &[usize]) {
         }
         // A PC list runs once at a time (Direct3D's rule; the console runs it again at once).
         sched::ran_before(&parts);
-        // Diag: `VICTORY_SUBMITS_UPTO=<n>` executes the lists of the first n submissions only (the
+        // Diag: `ONYX_SUBMITS_UPTO=<n>` executes the lists of the first n submissions only (the
         // signals still follow): a card hang bisected by submission.
         let upto = submits_upto();
         // Lane I2 (diag): these lists' pass records go with the value signalled below; done ones
@@ -5330,7 +5330,7 @@ fn submit(this: usize, game: &[usize]) {
         passes::submitted(real_of(this), fence, q.signalled.load(Relaxed) + 1, game, waited);
         let run = EXECUTED.fetch_add(1, Relaxed) < upto;
         if !run && first(&EXECUTED_NOT, 8) {
-            host::log!("gfx: a submission's lists left out (VICTORY_SUBMITS_UPTO={upto})");
+            host::log!("gfx: a submission's lists left out (ONYX_SUBMITS_UPTO={upto})");
         }
         // With the layout model off, the layouts these lists' whole-texture barriers left reach
         // their textures here, under the order lock stream's read-backs take: a read-back's
@@ -5496,7 +5496,7 @@ fn not_holding(list: *mut c_void) {
     pre(list).holder.store(false, Relaxed);
 }
 
-/// The first recorded call of a list since its creation or reset (`victory_list_record`).
+/// The first recorded call of a list since its creation or reset (`onyx_list_record`).
 extern "win64" fn list_first(list: *mut c_void) {
     holding(list);
 }
@@ -5513,16 +5513,16 @@ const RECORDING_FROM: usize = 11;
 /// record (128). They make no list a holder.
 const NOT_RECORDING: [usize; 6] = [71, 75, 101, 128, 131, 132];
 std::arch::global_asm!(
-    ".globl victory_list_record",
+    ".globl onyx_list_record",
     ".p2align 4",
-    "victory_list_record:",
+    "onyx_list_record:",
     "cmp byte ptr [rcx - {back}], 0",
-    "je victory_list_first",
+    "je onyx_list_first",
     "jmp qword ptr [r11]",
-    ".globl victory_list_first",
+    ".globl onyx_list_first",
     ".p2align 4",
-    ".if {W}", ".seh_proc victory_list_first", ".endif",
-    "victory_list_first:",
+    ".if {W}", ".seh_proc onyx_list_first", ".endif",
+    "onyx_list_first:",
     "sub rsp, 0x118", ".if {W}", ".seh_stackalloc 0x118", ".endif",
     ".if {W}", ".seh_endprologue", ".endif",
     "mov [rsp+0xa0], rcx", "mov [rsp+0xa8], rdx", "mov [rsp+0xb0], r8", "mov [rsp+0xb8], r9",
@@ -5549,7 +5549,7 @@ std::arch::global_asm!(
     W = const (cfg!(windows) as u32),
 );
 extern "C" {
-    fn victory_list_record();
+    fn onyx_list_record();
 }
 
 /// The entry under each list slot's thunk (0 where it has none).
@@ -5561,12 +5561,12 @@ pub(crate) fn under_record(slot: usize) -> usize {
     UNDER_RECORD[slot].load(Relaxed)
 }
 
-/// The list table's recording slots through `victory_list_record`.
+/// The list table's recording slots through `onyx_list_record`.
 fn record_table(t: &mut [usize]) {
     for (s, e) in t.iter_mut().enumerate().skip(RECORDING_FROM).filter(|(s, _)| !NOT_RECORDING.contains(s)) {
         UNDER_RECORD[s].store(*e, Relaxed);
         let at: &'static usize = Box::leak(Box::new(*e));
-        *e = host::emit_thunk(at as *const usize as usize, victory_list_record as *const () as usize);
+        *e = host::emit_thunk(at as *const usize as usize, onyx_list_record as *const () as usize);
     }
 }
 // exe: X-125
@@ -5860,7 +5860,7 @@ fn cursor_moved(list: *const u8) -> Option<(u64, u64)> {
 }
 /// Diag builds: a marker before each draw and dispatch naming its pipeline and root signature
 /// (the game sets no markers; capture tools and the debug layer then name them).
-/// Diag: the first draws and dispatches the card runs, logged; `VICTORY_DRAWS_FROM=<n>` leaves
+/// Diag: the first draws and dispatches the card runs, logged; `ONYX_DRAWS_FROM=<n>` leaves
 /// out every draw and dispatch of pipeline numbers n and above (a card hang bisected by pipeline).
 /// True: leave this one out.
 pub(crate) fn first_draws(list: *mut c_void, what: std::fmt::Arguments) -> bool {
@@ -5870,10 +5870,10 @@ pub(crate) fn first_draws(list: *mut c_void, what: std::fmt::Arguments) -> bool 
     let pipeline = pre(list).pipeline.load(Relaxed);
     let n = if pipeline.is_null() { 0 } else { pre(pipeline).number.load(Relaxed) };
     static FROM: OnceLock<u64> = OnceLock::new();
-    let from = *FROM.get_or_init(|| std::env::var("VICTORY_DRAWS_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(u64::MAX));
+    let from = *FROM.get_or_init(|| std::env::var("ONYX_DRAWS_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(u64::MAX));
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if first(&N, 24) {
-        host::log!("gfx: {what} with game pipeline {n} on {}{}", object_name(real_of(list)), if n >= from { " (left out: VICTORY_DRAWS_FROM)" } else { "" });
+        host::log!("gfx: {what} with game pipeline {n} on {}{}", object_name(real_of(list)), if n >= from { " (left out: ONYX_DRAWS_FROM)" } else { "" });
     }
     n >= from
 }
@@ -5896,11 +5896,11 @@ pub(crate) const OWNER_AT: usize = 1 << 63;
 /// whether stream made it, the layout gfx last moved it to; or the game address and its home).
 /// The picture question: a draw that leaves black reads a black, unbound or unfilled source.
 fn bound_views(list: *mut c_void) {
-    // Off unless `VICTORY_VIEWS_LOG=1` (gate6c): at the world's door this dump, with its stream
+    // Off unless `ONYX_VIEWS_LOG=1` (gate6c): at the world's door this dump, with its stream
     // lookups per view, ran for some 870 mesh pipelines inside one frame, and the game's watchdog
     // ends a frame that takes 30 s.
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("VICTORY_VIEWS_LOG").as_deref() == Ok("1")) {
+    if !*ON.get_or_init(|| std::env::var("ONYX_VIEWS_LOG").as_deref() == Ok("1")) {
         return;
     }
     if !cfg!(debug_assertions) {
@@ -6413,17 +6413,17 @@ unsafe extern "win64" fn list_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z
     }
 }
 
-/// DIAGNOSTIC ONLY, off unless VICTORY_LEAVE_OUT=<container digest>[,..] is set: the mesh
+/// DIAGNOSTIC ONLY, off unless ONYX_LEAVE_OUT=<container digest>[,..] is set: the mesh
 /// dispatches of pipelines whose stages name one of those containers are left out and counted.
 /// It exists to see the rest of a frame past a program that hangs the card (gate5q: the cascade
 /// shadows' skinned draw); it is a dropped pass and never a default.
 static LEFT_OUT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-static LEFT_OUT_DRAWS: host::Counter = host::Counter::new("gfx: DIAGNOSTIC mesh dispatches left out by VICTORY_LEAVE_OUT (a dropped pass: never a default)");
+static LEFT_OUT_DRAWS: host::Counter = host::Counter::new("gfx: DIAGNOSTIC mesh dispatches left out by ONYX_LEAVE_OUT (a dropped pass: never a default)");
 pub(crate) fn leave_out_note(n: u64, stages: &str) {
     static WANT: OnceLock<Vec<String>> = OnceLock::new();
-    let want = WANT.get_or_init(|| std::env::var("VICTORY_LEAVE_OUT").map(|v| v.split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect()).unwrap_or_default());
+    let want = WANT.get_or_init(|| std::env::var("ONYX_LEAVE_OUT").map(|v| v.split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect()).unwrap_or_default());
     if want.iter().any(|w| stages.contains(w.as_str())) {
-        host::log!("gfx: DIAGNOSTIC pipeline {n} left out by VICTORY_LEAVE_OUT ({stages})");
+        host::log!("gfx: DIAGNOSTIC pipeline {n} left out by ONYX_LEAVE_OUT ({stages})");
         LEFT_OUT.lock().unwrap().push(n);
     }
 }
@@ -7192,11 +7192,11 @@ pub(crate) fn own_layout(list: *mut c_void, o: *mut c_void) -> Option<u32> {
 static LAYOUT_DISAGREES: host::Counter = host::Counter::new("gfx: barriers out of layout 31 (PRESENT) where gfx last recorded another layout for the texture");
 
 /// What the console's PRESENT (31) is sent as: COMMON, the PC's PRESENT. The present's legacy
-/// barriers need it. (`VICTORY_LAYOUT31=generic|shader` stays for comparison runs only; both
+/// barriers need it. (`ONYX_LAYOUT31=generic|shader` stays for comparison runs only; both
 /// were run on the card, gate2f and gate2g, and changed nothing.)
 fn layout31() -> u32 {
     static L: OnceLock<u32> = OnceLock::new();
-    *L.get_or_init(|| match std::env::var("VICTORY_LAYOUT31").as_deref() {
+    *L.get_or_init(|| match std::env::var("ONYX_LAYOUT31").as_deref() {
         Ok("generic") => D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32,
         Ok("shader") => D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32,
         _ => D3D12_BARRIER_LAYOUT_COMMON.0 as u32,
@@ -7235,17 +7235,17 @@ static TWIN_BARRIER_LINES: AtomicU32 = AtomicU32::new(0);
 static DEPTH_WRITTEN: host::Counter = host::Counter::new("gfx: depth textures the console lets shaders write: unordered or target layouts taken as depth-write (the shader writes do not reach them yet)");
 static SYNC_NONE: host::Counter = host::Counter::new("gfx: enhanced barrier sides with sync NONE sent with SYNC_ALL (the PC bars other accesses in the same submission)");
 pub(crate) static PARKED_COMMON: host::Counter = host::Counter::new("gfx: texture barrier sides with no access in the common layout given the common access (the console's PRESENT park, legal on the PC)");
-static NO_ACCESS_KEPT: host::Counter = host::Counter::new("gfx: texture barrier sides with no access and sync NONE kept (a layout with no access of its own, or the undefined one with VICTORY_UNDEFINED_SYNC=0: reused in one submission, error 1417)");
+static NO_ACCESS_KEPT: host::Counter = host::Counter::new("gfx: texture barrier sides with no access and sync NONE kept (a layout with no access of its own, or the undefined one with ONYX_UNDEFINED_SYNC=0: reused in one submission, error 1417)");
 pub(crate) static UNDEFINED_SYNCED: [host::Counter; 2] = [
     host::Counter::new("gfx: texture barrier before-sides in the undefined layout (a discard) sent with SYNC_ALL and no access (error 1417's class: accessed earlier in the submission)"),
     host::Counter::new("gfx: texture barrier after-sides in the undefined layout (a park) sent with SYNC_ALL and no access (error 1417's class: accessed later in the submission)"),
 ];
 /// Error 1417's fix (lane S, round 3; on the card in s-on: 1417 at 0): a texture barrier side in
 /// the undefined layout with no access and sync NONE takes SYNC_ALL. On unless
-/// `VICTORY_UNDEFINED_SYNC=0`, which keeps NONE there (orch before round 3).
+/// `ONYX_UNDEFINED_SYNC=0`, which keeps NONE there (orch before round 3).
 fn undefined_synced() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_UNDEFINED_SYNC").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("ONYX_UNDEFINED_SYNC").as_deref() != Ok("0"))
 }
 static DQ_READ: host::Counter = host::Counter::new("gfx: the game's texture barriers into or out of DIRECT_QUEUE_GENERIC_READ (the first 24 logged with their list)");
 static PARKED_IN_LAYOUT: host::Counter = host::Counter::new("gfx: texture barrier sides with no access in a layout other than common given that layout's own access and SYNC_ALL (error 1417's class, gate6a)");
@@ -7392,7 +7392,7 @@ unsafe extern "win64" fn list_enhanced_barriers(this: *mut c_void, n: u32, group
                 // LayoutBefore and LayoutAfter: word 2's halves. 31 on either side is the same
                 // substitution (`layout31`), so the game's "into 31" and its later "out of 31"
                 // name one real layout by construction. The layouts the layer holds are
-                // `layouts`' (fed below, after every rewrite here). Off (`VICTORY_LAYOUTS=0`):
+                // `layouts`' (fed below, after every rewrite here). Off (`ONYX_LAYOUTS=0`):
                 // the whole texture's "after" is kept per list and given to the texture at the
                 // list's submission (`whole_layouts`, `submitted_layouts`), read by the present,
                 // the read-backs and the out-of-31 check.

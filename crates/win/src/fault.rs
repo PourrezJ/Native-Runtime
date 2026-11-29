@@ -138,9 +138,9 @@ unsafe extern "C" fn caught(signal: i32, info: *const [usize; 4], context: *cons
             text += &format!("  {i:2} {}\n", place(*c));
         }
     }
-    // `VICTORY_FAULT_DUMP=<address>,<bytes>` (hexadecimal): that memory as it is at the fault,
+    // `ONYX_FAULT_DUMP=<address>,<bytes>` (hexadecimal): that memory as it is at the fault,
     // for reading a name or a record the faulting code had in hand. Read only if readable.
-    if let Some((at, n)) = std::env::var("VICTORY_FAULT_DUMP").ok().and_then(|v| {
+    if let Some((at, n)) = std::env::var("ONYX_FAULT_DUMP").ok().and_then(|v| {
         let (a, n) = v.split_once(',')?;
         Some((usize::from_str_radix(a.trim_start_matches("0x"), 16).ok()?, usize::from_str_radix(n.trim_start_matches("0x"), 16).ok()?))
     }) {

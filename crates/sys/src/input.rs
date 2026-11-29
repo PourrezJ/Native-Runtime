@@ -4,8 +4,8 @@
 //! Both objects keep their own code; only their table pointers are swapped for copies with
 //! those slots ours.
 //!
-//! `VICTORY_INPUT_RECORD=<file>`: every change of the pad is written as a line
-//! `<present> <buttons hex> <lt> <rt> <lx> <ly> <rx> <ry>`. `VICTORY_INPUT_PLAY=<file>`: the
+//! `ONYX_INPUT_RECORD=<file>`: every change of the pad is written as a line
+//! `<present> <buttons hex> <lt> <rt> <lx> <ly> <rx> <ry>`. `ONYX_INPUT_PLAY=<file>`: the
 //! pad reads as the last line at or before the present the game is on, whatever the real pad
 //! does. ponytail: playback needs a pad plugged in (readings come from Windows); a virtual
 //! device if runs must go with none.
@@ -37,7 +37,7 @@ static RECORDED: host::Counter = host::Counter::new("sys: pad changes recorded")
 fn mode() -> std::sync::MutexGuard<'static, Option<Mode>> {
     let mut g = MODE.lock().unwrap_or_else(|e| e.into_inner());
     if g.is_none() {
-        *g = Some(if let Some(p) = std::env::var_os("VICTORY_INPUT_PLAY") {
+        *g = Some(if let Some(p) = std::env::var_os("ONYX_INPUT_PLAY") {
             match std::fs::read_to_string(&p) {
                 Ok(t) => Mode::Play(parse(&t)),
                 Err(e) => {
@@ -45,7 +45,7 @@ fn mode() -> std::sync::MutexGuard<'static, Option<Mode>> {
                     Mode::Off // the run goes on with live input
                 }
             }
-        } else if let Some(p) = std::env::var_os("VICTORY_INPUT_RECORD") {
+        } else if let Some(p) = std::env::var_os("ONYX_INPUT_RECORD") {
             match std::fs::File::create(&p) {
                 Ok(f) => Mode::Record(f, None),
                 Err(e) => {
@@ -175,7 +175,7 @@ mod tests {
 
     #[test]
     fn a_recording_plays_back_by_present() {
-        let file = std::env::temp_dir().join(format!("victory-input-{}.txt", std::process::id()));
+        let file = std::env::temp_dir().join(format!("onyx-input-{}.txt", std::process::id()));
         let p = |b, x| Pad { buttons: b, axes: [0.0, 0.0, x, -x, 0.0, 0.0] };
         *MODE.lock().unwrap() = Some(Mode::Record(std::fs::File::create(&file).unwrap(), None));
         for (n, pd) in [(1, p(0, 0.0)), (2, p(0, 0.0)), (3, p(1, 0.5)), (9, p(0, 0.1))] {

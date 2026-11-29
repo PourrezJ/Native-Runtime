@@ -1,4 +1,4 @@
-//! The contract check (diag and test builds; `VICTORY_CONTRACTS=0`, every crate's switch, or `VICTORY_CONTRACT=0` off): at an engine draw,
+//! The contract check (diag and test builds; `ONYX_CONTRACTS=0`, every crate's switch, or `ONYX_CONTRACT=0` off): at an engine draw,
 //! dispatch or mesh dispatch, what each program's `.bind` says it reads against what gfx bound.
 //! Run the first few times a pipeline meets a shape of bindings, cached after. Each failure is counted
 //! by kind ("gfx: contract: ...") and logged once per pipeline, binding and kind; never a stop.
@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(debug_assertions) && ["VICTORY_CONTRACTS", "VICTORY_CONTRACT"].iter().all(|v| std::env::var(v).as_deref() != Ok("0")))
+    *ON.get_or_init(|| cfg!(debug_assertions) && ["ONYX_CONTRACTS", "ONYX_CONTRACT"].iter().all(|v| std::env::var(v).as_deref() != Ok("0")))
 }
 
 macro_rules! kinds {
@@ -145,7 +145,7 @@ pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64,
     }
 }
 
-/// (lane I2) `VICTORY_WATCH_PROGRAM` (watch.rs): a watched program's table entries (title address
+/// (lane I2) `ONYX_WATCH_PROGRAM` (watch.rs): a watched program's table entries (title address
 /// and bytes of each view its bind file says it reads) and root constants, kept at every use.
 fn watch(st: &ListState, layout: &Layout) {
     if crate::watch::keys().is_empty() {
@@ -166,7 +166,7 @@ fn watch(st: &ListState, layout: &Layout) {
     }
 }
 
-/// (lane I1, r3k) `VICTORY_SLOT_TRUTH` (views/truth.rs): each table entry a checked program's bind
+/// (lane I1, r3k) `ONYX_SLOT_TRUTH` (views/truth.rs): each table entry a checked program's bind
 /// file names, the game's record against the host slot behind it, at the call.
 fn truth(st: &ListState, layout: &Layout) {
     if !crate::views::truth::on() {

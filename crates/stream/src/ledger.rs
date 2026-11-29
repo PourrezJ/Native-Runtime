@@ -1,7 +1,7 @@
 //! The texture ledger (the owner's "did every texture get its bytes?"): one row per texture
 //! address the game makes, streams, writes or views, what stream made there, how its bytes came
 //! and whether they did, and whether its console layout is proven against the owner's kit's XG
-//! (`layout::kit_proven`). Written to `<run>.textures.tsv` (logs folder, `VICTORY_RUN`) with
+//! (`layout::kit_proven`). Written to `<run>.textures.tsv` (logs folder, `ONYX_RUN`) with
 //! the run's other files at exit, a stop, a crash and a stall, with one SUMMARY line in the log.
 //! A leaf lock: nothing is called under it, and the writer only tries it.
 

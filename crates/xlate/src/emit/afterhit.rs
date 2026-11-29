@@ -1,9 +1,9 @@
-//! `VICTORY_RT_AFTERHIT=1` / `=check` (with native ray tracing, [`super::native_rt`]): the
+//! `ONYX_RT_AFTERHIT=1` / `=check` (with native ray tracing, [`super::native_rt`]): the
 //! walkers' reads of the hit's instance record and triangle node, made after a walk, answered
 //! from the lane's ray query instead of the records the host writes into its images (the port's
 //! L4/L5 option 2; `scratch\port\L4-after-hit-reads.md`). Translator lane.
 //!
-//! The sites come from a table the switch is given (`VICTORY_RT_AFTERHIT_SITES`, a path: one
+//! The sites come from a table the switch is given (`ONYX_RT_AFTERHIT_SITES`, a path: one
 //! `hash<TAB>site<TAB>field` line each, site the byte offset in the program's native code);
 //! no table, nothing is rewritten. A program is listed only when every after-walk read it makes
 //! of the hit is one of the fields below (the table's maker checks that). `inst+60`, the BLAS
@@ -78,7 +78,7 @@ pub fn rt_afterhit() -> u8 {
         return m;
     }
     static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_RT_AFTERHIT").as_deref() {
+    *MODE.get_or_init(|| match std::env::var("ONYX_RT_AFTERHIT").as_deref() {
         Ok("1") => 1,
         Ok("check") => 2,
         _ => 0,
@@ -113,15 +113,15 @@ fn parse(text: &str) -> Table {
 fn table() -> &'static Table {
     static T: OnceLock<Table> = OnceLock::new();
     T.get_or_init(|| {
-        let Some(path) = std::env::var_os("VICTORY_RT_AFTERHIT_SITES") else {
+        let Some(path) = std::env::var_os("ONYX_RT_AFTERHIT_SITES") else {
             if rt_afterhit() != 0 {
-                eprintln!("VICTORY_RT_AFTERHIT without VICTORY_RT_AFTERHIT_SITES: nothing rewritten");
+                eprintln!("ONYX_RT_AFTERHIT without ONYX_RT_AFTERHIT_SITES: nothing rewritten");
             }
             return Table::new();
         };
         let t = std::fs::read_to_string(&path).map(|s| parse(&s)).unwrap_or_default();
         eprintln!(
-            "after-hit reads from the ray query (VICTORY_RT_AFTERHIT): {} programs, {} sites, from {}",
+            "after-hit reads from the ray query (ONYX_RT_AFTERHIT): {} programs, {} sites, from {}",
             t.len(),
             t.values().map(HashMap::len).sum::<usize>(),
             std::path::Path::new(&path).display()
@@ -171,8 +171,8 @@ pub fn afterhit_key() -> Vec<u8> {
     if rt_afterhit() == 0 {
         return Vec::new();
     }
-    let mut v = format!("VICTORY_RT_AFTERHIT={}", rt_afterhit()).into_bytes();
-    if let Some(p) = std::env::var_os("VICTORY_RT_AFTERHIT_SITES") {
+    let mut v = format!("ONYX_RT_AFTERHIT={}", rt_afterhit()).into_bytes();
+    if let Some(p) = std::env::var_os("ONYX_RT_AFTERHIT_SITES") {
         v.extend(std::fs::read(p).unwrap_or_default());
     }
     v
@@ -182,13 +182,13 @@ pub fn afterhit_key() -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// Every site the table (`VICTORY_RT_AFTERHIT_SITES`) names in the dumped tracers
-    /// (`VICTORY_RT_PROGRAMS`, the user's own cache, read in place) is answered from the query,
+    /// Every site the table (`ONYX_RT_AFTERHIT_SITES`) names in the dumped tracers
+    /// (`ONYX_RT_PROGRAMS`, the user's own cache, read in place) is answered from the query,
     /// on and in check mode, with second images; each translation validates. Returns early
     /// when either is unset.
     #[test]
     fn every_listed_site_is_served_and_validates() {
-        let (Some(dir), Some(sites)) = (std::env::var_os("VICTORY_RT_PROGRAMS"), std::env::var_os("VICTORY_RT_AFTERHIT_SITES")) else {
+        let (Some(dir), Some(sites)) = (std::env::var_os("ONYX_RT_PROGRAMS"), std::env::var_os("ONYX_RT_AFTERHIT_SITES")) else {
             return;
         };
         let text = std::fs::read_to_string(sites).unwrap();

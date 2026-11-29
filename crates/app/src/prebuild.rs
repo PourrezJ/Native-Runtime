@@ -1,8 +1,8 @@
 //! The pipeline prebuild: every pipeline description the runs recorded (`<run>.pipelines.tsv`,
 //! or every one in a folder) built into the cache's pipeline library before the game starts.
-//!   victory-prebuild <file or folder> ...
-//! The environment is the run's (VICTORY_CACHE, VICTORY_SHADERS=engine, VICTORY_ENGINE_CACHE),
-//! with VICTORY_MISSING_PROGRAMS=skip and a diag build, so a refused description is counted.
+//!   onyx-prebuild <file or folder> ...
+//! The environment is the run's (ONYX_CACHE, ONYX_SHADERS=engine, ONYX_ENGINE_CACHE),
+//! with ONYX_MISSING_PROGRAMS=skip and a diag build, so a refused description is counted.
 
 fn main() {
     let mut lists = Vec::new();
@@ -17,7 +17,7 @@ fn main() {
         }
     }
     if lists.is_empty() {
-        eprintln!("victory-prebuild <run>.pipelines.tsv or a folder of them ...");
+        eprintln!("onyx-prebuild <run>.pipelines.tsv or a folder of them ...");
         std::process::exit(2);
     }
     // gfx's own crates registered as for a run (host's paths, counters and log).

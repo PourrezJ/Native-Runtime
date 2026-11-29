@@ -1,4 +1,4 @@
-//! VICTORY_ARCHIVE_LOG=1: one log line per archive (`.rpf`) open, read, completion, seek, size
+//! ONYX_ARCHIVE_LOG=1: one log line per archive (`.rpf`) open, read, completion, seek, size
 //! and close, from both ways the game reads files: Windows file calls (the host's CreateFileW
 //! and the ReadFile family, `via` "file") and DirectStorage (stream's, `via` "dstorage"). Off by
 //! default; each line names the archive, the offset and length asked, the bytes returned, the
@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 /// Whether the log is on.
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_ARCHIVE_LOG").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("ONYX_ARCHIVE_LOG").as_deref() == Ok("1"))
 }
 
 /// Whether a path names an archive.

@@ -177,7 +177,7 @@ mod tests {
             body,
             epilogue(&st, "gi").unwrap()
         );
-        let dxc = crate::dxc::Dxc::new().expect("DXC (VICTORY_DXC)");
+        let dxc = crate::dxc::Dxc::new().expect("DXC (ONYX_DXC)");
         if let Err(e) = dxc.compile(&hlsl, "ms_6_6", &[]) {
             panic!("{e}\n{hlsl}");
         }

@@ -88,13 +88,13 @@ mod cube_lod_tests;
 mod diff_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
-// (translator lane) wired in for VICTORY_RT_COMMIT's WARP case; native RT's own cases run on the card.
+// (translator lane) wired in for ONYX_RT_COMMIT's WARP case; native RT's own cases run on the card.
 #[cfg(all(test, windows))]
 mod rayquery_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod leaks;
-// (translator lane) VICTORY_RT_AFTERHIT: the hit's reads after a walk from the ray query.
+// (translator lane) ONYX_RT_AFTERHIT: the hit's reads after a walk from the ray query.
 mod afterhit;
 pub use afterhit::{RT_AFTERHIT_EACH, RT_AFTERHIT_PROGRAMS, afterhit_key, afterhit_programs, rt_afterhit};
 mod lower;
@@ -168,7 +168,7 @@ thread_local! {
 
 // Native ray tracing, ported from our own night base (batch-night 35337113 and
 // later; its design is NATIVE-RT.md).
-/// Native ray tracing (`VICTORY_NATIVE_RT=1`, off by default): the `image_bvh*` test answers
+/// Native ray tracing (`ONYX_NATIVE_RT=1`, off by default): the `image_bvh*` test answers
 /// the marker nodes of the images the host writes at a structure's Dest (`victory_gpu`'s
 /// `nativert`) from an inline `RayQuery` over the host's structure (`rayquery.rs`). Off, the
 /// translation is unchanged byte for byte. Part of the translation: the shader cache keys on it.
@@ -180,46 +180,46 @@ pub fn native_rt() -> bool {
     native_rt_on() && NATIVE_HERE.get() != Some(false)
 }
 
-/// `VICTORY_NATIVE_RT=1` (or `=check`) itself, whatever program is being translated.
+/// `ONYX_NATIVE_RT=1` (or `=check`) itself, whatever program is being translated.
 fn native_rt_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_RT").is_some_and(|v| v == "1" || v == "check"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_NATIVE_RT").is_some_and(|v| v == "1" || v == "check"))
 }
 
-/// `VICTORY_NATIVE_RT=check`: the port's check mode of this layer. Native ray tracing with
+/// `ONYX_NATIVE_RT=check`: the port's check mode of this layer. Native ray tracing with
 /// second images and [`native_rt_verify`]'s rewrite for the listed programs: the title's walk
 /// over the DLL's BVH and the ray query over the host's image answer each ray in the same
 /// dispatch, the title's answer goes on, and the mismatches are counted.
 pub fn native_rt_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_RT").is_some_and(|v| v == "check"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_NATIVE_RT").is_some_and(|v| v == "check"))
 }
 
-/// With [`native_rt`]: second images (on with it; `VICTORY_RT_SECOND=0` turns them off) keep the console's structure
+/// With [`native_rt`]: second images (on with it; `ONYX_RT_SECOND=0` turns them off) keep the console's structure
 /// builder running, so every Dest holds its BVH, and the host writes its images at a second
 /// title address the registry gives (`victory_gpu`'s `nativert`, `scratch/nativedxr/CONTRACT.md`
 /// verify mode). Programs that answer node tests natively are redirected to the images
 /// ([`crate::rtverify::redirect`]); the rest walk the DLL's BVH with the console's test. What
-/// `VICTORY_NATIVE_RT_ONLY` needs. Part of the translation: the shader cache keys on it.
+/// `ONYX_NATIVE_RT_ONLY` needs. Part of the translation: the shader cache keys on it.
 pub fn rt_second() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_RT_SECOND.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // On with native ray tracing unless `VICTORY_RT_SECOND=0` (the DLL then does not build and
+    // On with native ray tracing unless `ONYX_RT_SECOND=0` (the DLL then does not build and
     // every program walks the images at Dest: no per-program fallback).
-    native_rt_on() && (native_rt_check() || *ON.get_or_init(|| std::env::var_os("VICTORY_RT_SECOND").is_none_or(|v| v != "0")))
+    native_rt_on() && (native_rt_check() || *ON.get_or_init(|| std::env::var_os("ONYX_RT_SECOND").is_none_or(|v| v != "0")))
 }
 
-/// With [`rt_second`]: `VICTORY_NATIVE_RT_ONLY` a list of 16-digit program hashes (or prefixes)
+/// With [`rt_second`]: `ONYX_NATIVE_RT_ONLY` a list of 16-digit program hashes (or prefixes)
 /// that answer their node tests natively; every other program keeps the console's test over the
 /// DLL's BVH. Whether `hash` is listed; none when there is no list (or no second images, without
 /// which an unlisted program would walk the host's images: the list is then ignored).
 fn native_listed(hash: &str) -> Option<bool> {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let list = LIST.get_or_init(|| {
-        std::env::var("VICTORY_NATIVE_RT_ONLY")
+        std::env::var("ONYX_NATIVE_RT_ONLY")
             .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
             .unwrap_or_default()
     });
@@ -250,7 +250,7 @@ impl Drop for NativeHere {
 }
 
 // (translator lane) Option 2, `scratch\port\L4-shaders.md` E3b.
-/// With second images: `VICTORY_RT_COMMIT=1` (off by default) traces each walk at its entry with
+/// With second images: `ONYX_RT_COMMIT=1` (off by default) traces each walk at its entry with
 /// the title's own minimum distance and mask and no forced flags, so the hardware commits opaque
 /// geometry itself; the title's loop sees only non-opaque candidates, and the committed hit once
 /// when the query is done ([`crate::rtverify::trace_stubs`], `rayquery.rs`). A program is taken
@@ -261,7 +261,7 @@ pub fn rt_commit() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    rt_second() && *ON.get_or_init(|| std::env::var_os("VICTORY_RT_COMMIT").is_some_and(|v| v == "1"))
+    rt_second() && *ON.get_or_init(|| std::env::var_os("ONYX_RT_COMMIT").is_some_and(|v| v == "1"))
 }
 
 thread_local! {
@@ -323,32 +323,32 @@ impl Drop for QueryHere {
     }
 }
 
-/// (lane F) `VICTORY_RT_QUERY_PLANS=<file>`: the walks to replace by one ray query each
+/// (lane F) `ONYX_RT_QUERY_PLANS=<file>`: the walks to replace by one ray query each
 /// ([`crate::rtverify::QueryPlan`]), by program hash (game facts: outside the tree).
 fn rt_query_plans() -> &'static [crate::rtverify::QueryPlan] {
     static P: std::sync::OnceLock<Vec<crate::rtverify::QueryPlan>> = std::sync::OnceLock::new();
     P.get_or_init(|| {
-        std::env::var_os("VICTORY_RT_QUERY_PLANS")
+        std::env::var_os("ONYX_RT_QUERY_PLANS")
             .and_then(|f| std::fs::read_to_string(f).ok())
-            .map(|t| crate::rtverify::QueryPlan::parse(&t).unwrap_or_else(|e| panic!("VICTORY_RT_QUERY_PLANS: {e}")))
+            .map(|t| crate::rtverify::QueryPlan::parse(&t).unwrap_or_else(|e| panic!("ONYX_RT_QUERY_PLANS: {e}")))
             .unwrap_or_default()
     })
 }
 
-/// (lane F) `VICTORY_RT_PLAIN=<file>`, with native ray tracing: the walks in plain form
+/// (lane F) `ONYX_RT_PLAIN=<file>`, with native ray tracing: the walks in plain form
 /// ([`crate::rtplain`]), a line each: `<program hash prefix> <loop first, hex> [closest|first]`
 /// (game facts: outside the tree; no hit form: the walk's own). `*` for the loop: every walk of
 /// the program; `*` for the program: every program.
 fn rt_plain_sites() -> &'static [(String, Option<usize>, Option<bool>)] {
     static P: std::sync::OnceLock<Vec<(String, Option<usize>, Option<bool>)>> = std::sync::OnceLock::new();
     P.get_or_init(|| {
-        let Some(text) = std::env::var_os("VICTORY_RT_PLAIN").and_then(|f| std::fs::read_to_string(f).ok()) else { return Vec::new() };
+        let Some(text) = std::env::var_os("ONYX_RT_PLAIN").and_then(|f| std::fs::read_to_string(f).ok()) else { return Vec::new() };
         text.lines()
             .map(|l| l.split('#').next().unwrap().trim())
             .filter(|l| !l.is_empty())
             .map(|l| {
                 let w: Vec<&str> = l.split_whitespace().collect();
-                let first = w.get(1).filter(|f| **f != "*").map(|f| usize::from_str_radix(f.trim_start_matches("0x"), 16).unwrap_or_else(|e| panic!("VICTORY_RT_PLAIN: {l}: {e}")));
+                let first = w.get(1).filter(|f| **f != "*").map(|f| usize::from_str_radix(f.trim_start_matches("0x"), 16).unwrap_or_else(|e| panic!("ONYX_RT_PLAIN: {l}: {e}")));
                 (w[0].to_ascii_lowercase(), first, w.get(2).map(|f| *f != "first"))
             })
             .collect()
@@ -391,7 +391,7 @@ impl Drop for CommitHere {
     }
 }
 
-/// With [`native_rt`]: `VICTORY_NATIVE_RT_VERIFY=1` runs each traversal loop twice, over the
+/// With [`native_rt`]: `ONYX_NATIVE_RT_VERIFY=1` runs each traversal loop twice, over the
 /// console's structure and over the image, and counts the mismatches (`RT_VERIFY_*` of the
 /// fault buffer). Part of the translation: the shader cache keys on it.
 pub fn native_rt_verify() -> bool {
@@ -400,10 +400,10 @@ pub fn native_rt_verify() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    native_rt() && (native_rt_check() || *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_RT_VERIFY").is_some_and(|v| v == "1")))
+    native_rt() && (native_rt_check() || *ON.get_or_init(|| std::env::var_os("ONYX_NATIVE_RT_VERIFY").is_some_and(|v| v == "1")))
 }
 
-/// With [`native_rt`]: `VICTORY_NATIVE_RT_COUNT=1` counts, per wave with one atomic, the node
+/// With [`native_rt`]: `ONYX_NATIVE_RT_COUNT=1` counts, per wave with one atomic, the node
 /// tests answered from the ray query (marked nodes), those left to the console's test, and the
 /// traces started (`RT_COUNT_*` of the fault buffer): whether the RT cores do the work. Part of
 /// the translation: the shader cache keys on it.
@@ -413,10 +413,10 @@ pub fn native_rt_count() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    native_rt() && *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_RT_COUNT").is_some_and(|v| v == "1"))
+    native_rt() && *ON.get_or_init(|| std::env::var_os("ONYX_NATIVE_RT_COUNT").is_some_and(|v| v == "1"))
 }
 
-/// With [`native_rt`]: `VICTORY_RT_MASK=1` (off by default) traces with the instance mask the
+/// With [`native_rt`]: `ONYX_RT_MASK=1` (off by default) traces with the instance mask the
 /// title's own traversal tests instance records against, where the site finder proves one
 /// (`crate::rtsites` `Mask::Literal`), instead of 0xFF. Part of the translation: the shader
 /// cache keys on it.
@@ -426,7 +426,7 @@ pub fn rt_mask() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    native_rt() && *ON.get_or_init(|| std::env::var_os("VICTORY_RT_MASK").is_some_and(|v| v == "1"))
+    native_rt() && *ON.get_or_init(|| std::env::var_os("ONYX_RT_MASK").is_some_and(|v| v == "1"))
 }
 
 // ported from Belobug/VIctory-Belobug-AMD PR #245 (simon0302010, 241e8286; from
@@ -444,7 +444,7 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
-/// With the `diagnostics` feature, `VICTORY_SHADER_LOOP_LIMIT` (decimal or
+/// With the `diagnostics` feature, `ONYX_SHADER_LOOP_LIMIT` (decimal or
 /// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
 /// every lane of a full-screen pass still runs for seconds (2^20 times a
 /// 4K screen is about 10^13 iterations); a much lower limit shows whether
@@ -454,7 +454,7 @@ pub fn loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         if cfg!(feature = "diagnostics") {
-            parse_loop_limit(std::env::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref())
+            parse_loop_limit(std::env::var("ONYX_SHADER_LOOP_LIMIT").ok().as_deref())
         } else {
             lower::LOOP_LIMIT
         }
@@ -462,11 +462,11 @@ pub fn loop_limit() -> u32 {
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
-/// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
+/// lane's (`lower.rs` `first_lane`); on unless `ONYX_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.
 pub fn helper_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_HELPER_OWN").is_none_or(|v| v != "0"))
 }
 
 /// Which of a translated program's group barriers wait for the whole
@@ -475,7 +475,7 @@ pub fn helper_own() -> bool {
 /// reaches is undefined on the host, and NVIDIA's wait is for every
 /// thread: the group stands until Windows resets the card. (The console's
 /// barrier is the wave's, whatever lanes are live, and a wave that ended
-/// is not waited for.) `VICTORY_GROUP_SYNC`:
+/// is not waited for.) `ONYX_GROUP_SYNC`:
 /// - unset or `2`: every barrier waits, as before.
 /// - `1`: the title's `s_barrier` waits only in a block every lane runs,
 ///   in a program no lane can be cut out of at the iteration limit.
@@ -489,7 +489,7 @@ pub fn helper_own() -> bool {
 /// does).
 pub fn group_sync() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_GROUP_SYNC").ok().as_deref().map(str::trim) {
+    *MODE.get_or_init(|| match std::env::var("ONYX_GROUP_SYNC").ok().as_deref().map(str::trim) {
         Some("0") => 0,
         Some("1") => 1,
         _ => 2,
@@ -500,7 +500,7 @@ pub fn group_sync() -> u8 {
 // globally coherent root UAVs for the builders, the half the fences above
 // did not take.
 /// Whether the ray-tracing structure builder's root UAVs are globally
-/// coherent (`VICTORY_BVH_ROOT_COHERENT=1`; off by default until a run).
+/// coherent (`ONYX_BVH_ROOT_COHERENT=1`; off by default until a run).
 /// Its threads of different groups take turns through atomics (a tree built
 /// from its leaves up): a parent is made by the thread that comes last, from
 /// what the others wrote through the same root views. The fences around the
@@ -510,28 +510,28 @@ pub fn group_sync() -> u8 {
 /// shader cache keys on it.
 pub fn builder_root_coherent() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_ROOT_COHERENT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_BVH_ROOT_COHERENT").is_some_and(|v| v == "1"))
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
-/// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
+/// two fences (`ONYX_BVH_FENCES=0`: they do not). Part of the
 /// translation: the shader cache keys on it.
 pub fn builder_fences() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_BVH_FENCES").is_none_or(|v| v != "0"))
 }
 
 /// Whether the structure builder's accesses through its root views stay near
 /// them, and a size in a structure's header that cannot be one counts as none
-/// (`VICTORY_BVH_BOUNDS=0`: neither). Part of the translation: the shader
+/// (`ONYX_BVH_BOUNDS=0`: neither). Part of the translation: the shader
 /// cache keys on it.
 pub fn builder_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
 // ported from Belobug/VIctory-Belobug-AMD a023216a (GPL-3.0-or-later)
-/// `VICTORY_CONSOLE_THREAD_TICKETS=1` (off by default): a console-lane program in a 2-D or 3-D
+/// `ONYX_CONSOLE_THREAD_TICKETS=1` (off by default): a console-lane program in a 2-D or 3-D
 /// group of more than one host wave takes each host wave's console threads from an LDS counter
 /// (`lower.rs` `wave_base`), as console wave64 programs on host waves of 32 already do, instead
 /// of rounding the wave's first flat id down to the wave size: exact only when every host wave
@@ -546,7 +546,7 @@ pub fn console_thread_tickets() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CONSOLE_THREAD_TICKETS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_CONSOLE_THREAD_TICKETS").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]
@@ -555,45 +555,45 @@ thread_local! {
     pub(crate) static TEST_TICKETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// `VICTORY_MEMORY_PAGE_GROUPS` (on unless 0): a by-address load, store or atomic off a base
+/// `ONYX_MEMORY_PAGE_GROUPS` (on unless 0): a by-address load, store or atomic off a base
 /// address an earlier one of the same console block used, in that one's 64 KiB page, takes the
 /// page's directory entry from it instead of a look of its own (`lower.rs` `memory_grouped`;
 /// the idea after XSEmu's page groups, our own code): the same bytes, one directory load fewer.
 /// Part of the translation: the shader cache keys on it.
-/// A list of hashes instead (`VICTORY_MEMORY_PAGE_GROUPS=<hash>,...`): only the programs it
+/// A list of hashes instead (`ONYX_MEMORY_PAGE_GROUPS=<hash>,...`): only the programs it
 /// names (to find one program's part in a picture).
 pub fn memory_page_groups() -> bool {
     if let Some(on) = GROUPS_HERE.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_PAGE_GROUPS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_MEMORY_PAGE_GROUPS").is_none_or(|v| v != "0"))
 }
 
-/// `VICTORY_BVH_PAGE_REUSE` (on unless 0): the second half of a 128-byte box node that lies in
+/// `ONYX_BVH_PAGE_REUSE` (on unless 0): the second half of a 128-byte box node that lies in
 /// the first half's 64 KiB page is read through the first half's copy, without a second look in
 /// title memory's directory (`intersect.rs` `bvh_second_half`): the same bytes, one directory
 /// load and one view fewer per such node. Part of the translation: the shader cache keys on it.
 pub fn bvh_page_reuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_PAGE_REUSE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_BVH_PAGE_REUSE").is_none_or(|v| v != "0"))
 }
 
-/// `VICTORY_BVH_PAGE_CACHE` (on unless 0): each thread of a program with ray node tests over
+/// `ONYX_BVH_PAGE_CACHE` (on unless 0): each thread of a program with ray node tests over
 /// title memory keeps the last page it found a copy of, in a group-shared slot of its own, and
 /// reads a node in that page through that copy without a look in the directory
 /// (`intersect.rs` `bvh_cached`): the same bytes. Part of the translation: the shader cache keys
 /// on it.
 pub fn bvh_page_cache() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_PAGE_CACHE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_BVH_PAGE_CACHE").is_none_or(|v| v != "0"))
 }
 
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
-/// `VICTORY_SHADER_OPT`:
+/// `ONYX_SHADER_OPT`:
 /// - unset: every pass but the last one below (63).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
@@ -608,14 +608,14 @@ pub fn bvh_page_cache() -> bool {
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("ONYX_SHADER_OPT").ok().as_deref()))
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
 /// RDNA, [`set_host_rdna`]): which of the console's float instructions are
 /// written as the one host operation the driver makes the same instruction
 /// of, instead of spelled out in operations every host agrees on.
-/// `VICTORY_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
+/// `ONYX_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
 /// of them when it is unset, `0` none. Nothing on other hosts.
 ///
 /// Measured on an RX 7900 XTX (a frame of the yard, replayed turn by turn with
@@ -628,7 +628,7 @@ pub fn shader_opt() -> u32 {
 pub fn rdna_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
-        let value = std::env::var("VICTORY_RDNA_FLOAT").ok();
+        let value = std::env::var("ONYX_RDNA_FLOAT").ok();
         parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
     })
 }
@@ -664,16 +664,16 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
 
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
-/// `VICTORY_*` switch it reads, the host facts the device hands it (widest
+/// `ONYX_*` switch it reads, the host facts the device hands it (widest
 /// wave, view heap limit) and the settings above. The shader cache keys on
 /// this instead of on the whole executable, so a rebuild that leaves the
 /// translator alone keeps its translations. Call it after the device is made.
 pub fn translation_fingerprint() -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
+    out.extend_from_slice(env!("ONYX_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
+    for name in env!("ONYX_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
         if let Some(value) = std::env::var_os(name) {
@@ -696,7 +696,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
 /// (lane G) The steps (loop back edges taken, all loops together) after which a thread of a
 /// translated program stops: no program can hang the card on data it was not meant to see, a
 /// loop's own cap ([`loop_limit`], per loop entry) being multiplied by every loop around it.
-/// `VICTORY_STEP_BUDGET` (decimal or `0x` hex; `0` none) sets it for every stage; unset, 2^20
+/// `ONYX_STEP_BUDGET` (decimal or `0x` hex; `0` none) sets it for every stage; unset, 2^20
 /// for compute programs and 2^16 for the others, far above any loop the title runs to its end
 /// under the per-loop caps (128 pixel, 256 vertex and mesh, 4,096 compute). A thread stopped
 /// returns (a pixel discarded first). Part of the translation: the shader cache keys on it.
@@ -707,7 +707,7 @@ pub fn step_budget(compute: bool) -> u32 {
     }
     static SET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let set = *SET.get_or_init(|| {
-        std::env::var("VICTORY_STEP_BUDGET").ok().and_then(|v| {
+        std::env::var("ONYX_STEP_BUDGET").ok().and_then(|v| {
             let v = v.trim();
             match v.strip_prefix("0x") {
                 Some(hex) => u32::from_str_radix(hex, 16).ok(),
@@ -718,13 +718,13 @@ pub fn step_budget(compute: bool) -> u32 {
     set.unwrap_or(if compute { 1 << 20 } else { 1 << 16 })
 }
 
-/// (lane G) `VICTORY_STEP_BUDGET_COUNT=1`: a thread [`step_budget`] stops adds 1 to dword 0 of
+/// (lane G) `ONYX_STEP_BUDGET_COUNT=1`: a thread [`step_budget`] stops adds 1 to dword 0 of
 /// the root UAV `u<SLOT_STEP_BUDGET>`, which the host binds per pipeline and reads back (a run
 /// says which pipelines a budget stopped). Off until gfx binds it: without that bind the view
 /// would be taken for one of the title's. Part of the translation.
 pub fn step_budget_count() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STEP_BUDGET_COUNT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_STEP_BUDGET_COUNT").is_some_and(|v| v == "1"))
 }
 
 thread_local! {
@@ -732,7 +732,7 @@ thread_local! {
     pub(crate) static TEST_STEP_BUDGET: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
+/// `ONYX_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable. Pure, for testing.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
@@ -744,7 +744,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
 }
 
-/// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
+/// `ONYX_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0. Pure, for testing.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
     let parsed = value
@@ -782,14 +782,14 @@ pub struct HostShader {
     /// [`ROOT_CBV_SPACE`].
     pub root_uavs: Vec<u8>,
     /// Of those, the ones it stores or does atomics through: only these
-    /// are copied back after a draw (`VICTORY_WRITE_SKIP`). Empty for a
+    /// are copied back after a draw (`ONYX_WRITE_SKIP`). Empty for a
     /// shader that writes none.
     // ported from DexNom/VIctory bc3cd4b0 (GPL-3.0-or-later).
     pub written_root_uavs: Vec<u8>,
     /// Descriptor-table entries it stores or does atomics through: (root
     /// parameter, dword offset of the descriptor in the table; `u32::MAX`
     /// for any of that table), or `TABLE_UAVS_ALL` for every table. Only
-    /// these are copied back after a draw (`VICTORY_TABLE_UAV_WRITES`).
+    /// these are copied back after a draw (`ONYX_TABLE_UAV_WRITES`).
     pub written_table_uavs: Vec<(u8, u32)>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
@@ -835,7 +835,7 @@ thread_local! {
 /// left out must be one the pixel program never reads (the packing of 16-bit inputs is still
 /// reckoned from all of them) (D3D12 links no pixel program that
 /// declares an input its mesh program does not write, read or not). For the mesh programs whose
-/// outputs pass D3D12's 32 KiB ([`mesh_output_bytes_of`]; `victory-gpu` `VICTORY_MESH_TRIM`).
+/// outputs pass D3D12's 32 KiB ([`mesh_output_bytes_of`]; `victory-gpu` `ONYX_MESH_TRIM`).
 /// Re-landed from lane-translator3 d78b1744.
 pub fn with_linkage<T>(keep: Vec<(String, u32)>, f: impl FnOnce() -> T) -> T {
     let was = LINK_KEEP.with(|k| k.replace(Some(keep)));
@@ -1074,7 +1074,7 @@ thread_local! {
 
 // ported from notquiteog/victory-nvidia 64ffcc0 (GPL-3.0-or-later)
 /// Runs `f` (a translation) with the wave-wide form of a wave64 compute
-/// program on a host of 32-lane waves allowed, as `VICTORY_WAVE_WIDE=1`
+/// program on a host of 32-lane waves allowed, as `ONYX_WAVE_WIDE=1`
 /// allows it for all: for programs known to come out of it right, while
 /// others stay off it (two programs that moved to it lost the card, runs
 /// 121-124). The form is still tried only after the exact ones, so a
@@ -1088,7 +1088,7 @@ pub fn with_wave_wide<R>(on: bool, f: impl FnOnce() -> R) -> R {
 
 // ported from notquiteog/victory-nvidia 64ffcc0 (GPL-3.0-or-later)
 /// Runs `f` (a translation) with a first-lane read where not every lane runs
-/// taken from the host wave's own first lane, as `VICTORY_FIRSTLANE_OWN=1`
+/// taken from the host wave's own first lane, as `ONYX_FIRSTLANE_OWN=1`
 /// takes it for all: exact where the value is the same in every lane of the
 /// console wave, which holds for the programs it is asked for (the
 /// ray-tracing structure builder's scans, which read a sum of scalars).
@@ -1148,7 +1148,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let mut _verify_index = None;
     let mut commit = false;
     if native_rt_verify() && NATIVE_OFF_HERE.get() == 0 {
-        // (translator lane) VICTORY_RT_COMMIT: the copies traced at their entries, or none.
+        // (translator lane) ONYX_RT_COMMIT: the copies traced at their entries, or none.
         let traced = if rt_commit() {
             crate::rtverify::rewrite_committed(&native.code, native.wave64, native.vgprs).ok().flatten()
         } else {
@@ -1189,7 +1189,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         native.code = r.code;
         native.vgprs = r.vgprs;
         REDIRECTED.set(Some((r.sites, r.skipped.iter().map(|s| s.1).collect())));
-        // (translator lane) VICTORY_RT_COMMIT: every walk traced at its entry, or none.
+        // (translator lane) ONYX_RT_COMMIT: every walk traced at its entry, or none.
         if rt_commit() && r.sites > 0
             && let Some(t) = crate::rtverify::trace_stubs(&orig, &native.code, native.wave64, native.vgprs).ok().and_then(Result::ok)
         {
@@ -1208,7 +1208,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let mut plain = false;
     if !plain_sites.is_empty() && !commit {
         let r = crate::rtplain::rewrite(&native.code, native.wave64, native.vgprs, &plain_sites, &|first| plain_site(&hash, first))?;
-        if std::env::var_os("VICTORY_RT_PLAIN_WHY").is_some() {
+        if std::env::var_os("ONYX_RT_PLAIN_WHY").is_some() {
             eprintln!("rt plain: {} {} of {} walks", &hash.as_str()[..16], r.sites, plain_sites.len());
             for (pop, why) in &r.skipped {
                 eprintln!("rt plain: {} pop {pop:#x}: {why}", &hash.as_str()[..16]);
@@ -1229,7 +1229,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         query = r.sites > 0;
     }
     let _query_here = QueryHere(QUERY_HERE.replace(query));
-    // `VICTORY_RT_LOOP_CAP`: traversal loops that only stop at 2^32 steps stop at the title's
+    // `ONYX_RT_LOOP_CAP`: traversal loops that only stop at 2^32 steps stop at the title's
     // own 65,535, as their sibling loops do ([`rt_loop_cap`]).
     let capped = if rt_loop_cap() { loop_cap_patch(&mut native.code) } else { Vec::new() };
     let was_capped = LOOP_CAPPED.replace(capped);
@@ -1252,7 +1252,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     // A host whose waves are at most 32 lanes refuses `WaveSize(64)` at pipeline creation
     // (NVIDIA: error 622): a program every form left at 64 lanes is a miss by name instead
     // (CS_AlphTransmissionPrefilterMip and six more: groups of 128 to 1024 with LDS shared over
-    // 32 lanes and cross-half lane code; `VICTORY_WAVE_WHY=1` says why).
+    // 32 lanes and cross-half lane code; `ONYX_WAVE_WHY=1` says why).
     match r {
         Ok(h) if lower::host_max_wave() == 32 && wave_size_of(&h.dxil) == Some(64) => Err(ShaderError::Unsupported {
             offset: 0,
@@ -1284,7 +1284,7 @@ pub(crate) fn loop_capped(offset: usize) -> bool {
     LOOP_CAPPED.with_borrow(|c| c.contains(&offset))
 }
 
-/// `VICTORY_RT_LOOP_CAP=1` (off by default; a guard, not the console's behaviour): a ray
+/// `ONYX_RT_LOOP_CAP=1` (off by default; a guard, not the console's behaviour): a ray
 /// traversal loop whose step counter only stops it at 2^32 (`s_add sN, sN, 1` then
 /// `s_cmp_eq_u32 sN, -1`) stops it at the title's own 65,535, the cap of every other traversal
 /// loop of the same programs (`s_cmpk_gt_u32 sN, 0xfffe`). In `CS_Primary_GatherVBuffer_WithFar`
@@ -1300,7 +1300,7 @@ pub fn rt_loop_cap() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_LOOP_CAP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_RT_LOOP_CAP").is_some_and(|v| v == "1"))
 }
 
 /// [`rt_loop_cap`]'s change of `code`, in place (each compare is one dword either way): in a
@@ -1354,7 +1354,7 @@ pub fn loop_cap_patch(code: &mut [u8]) -> Vec<usize> {
 }
 
 /// Runs `f` (the translation of the container whose hash, as the log names it, is `hash`) with
-/// that container's [`two_per_lane`] level when `VICTORY_WAVE_TWO_PER_LANE` names programs by
+/// that container's [`two_per_lane`] level when `ONYX_WAVE_TWO_PER_LANE` names programs by
 /// hash, or is unset ([`TWO_PER_LANE_PROGRAMS`]). For tools that run the stages themselves
 /// (`victory translate`); [`translate`] does it itself.
 pub fn with_program_hash<R>(hash: &str, f: impl FnOnce() -> R) -> R {
@@ -1386,7 +1386,7 @@ thread_local! {
 }
 
 /// [`shader::ray_log`] for the container being translated on this thread: on, and it is the
-/// program `VICTORY_RAY_CAPTURE_PROGRAM` names (tests: every program).
+/// program `ONYX_RAY_CAPTURE_PROGRAM` names (tests: every program).
 pub(crate) fn ray_log_here() -> bool {
     #[cfg(test)]
     if shader::TEST_RAY_LOG.get() {
@@ -1397,15 +1397,15 @@ pub(crate) fn ray_log_here() -> bool {
 
 thread_local! {
     /// [`memory_page_groups`] for the container being translated on this thread, when
-    /// `VICTORY_MEMORY_PAGE_GROUPS` is a list of hashes.
+    /// `ONYX_MEMORY_PAGE_GROUPS` is a list of hashes.
     static GROUPS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// With `VICTORY_MEMORY_PAGE_GROUPS` a list of 16-digit hashes (or prefixes): whether it holds
+/// With `ONYX_MEMORY_PAGE_GROUPS` a list of 16-digit hashes (or prefixes): whether it holds
 /// `hash`; none for unset, `0` or `1`.
 fn page_groups_listed(hash: &str) -> Option<bool> {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let list = LIST.get_or_init(|| match std::env::var("VICTORY_MEMORY_PAGE_GROUPS") {
+    let list = LIST.get_or_init(|| match std::env::var("ONYX_MEMORY_PAGE_GROUPS") {
         Ok(v) if !matches!(v.trim(), "" | "0" | "1") => {
             v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()
         }
@@ -1429,7 +1429,7 @@ fn page_groups_listed(hash: &str) -> Option<bool> {
 /// wave-wide form before (an approximation: fxceless/victory-fork's README traces the water's black
 /// and grey patches to it); in this form every console lane's cross-lane step runs in the console's
 /// order. These two validate but are not yet checked on the card against the interpreter.
-/// `VICTORY_WAVE_TWO_PER_LANE=0` turns the list off.
+/// `ONYX_WAVE_TWO_PER_LANE=0` turns the list off.
 pub const TWO_PER_LANE_PROGRAMS: [&str; 8] = [
     "02384a60fda6f2d0", "22338086ea4c5364", "1d434307d981352a", "3b02415f67c6b0d8",
     "6832a9da15c2e584", "6b82bc7d22016cb5", "5dc3b25986622949", "6f225b641c5b0708",
@@ -1440,7 +1440,7 @@ thread_local! {
     static TWO_ASKED: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
-/// `VICTORY_WAVE_TWO_PER_LANE`: which console wave64 compute programs on a 32-lane host take the
+/// `ONYX_WAVE_TWO_PER_LANE`: which console wave64 compute programs on a 32-lane host take the
 /// form with two console lanes per host lane ([`two_per_lane_try`]), by level:
 /// - `1` (level 1): those that would otherwise take one of the retry forms (host waves meeting in
 ///   pairs, wave-wide branches at group barriers, the forms without skips, the approximate
@@ -1457,20 +1457,20 @@ pub fn two_per_lane() -> u8 {
         return level;
     }
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| match std::env::var("VICTORY_WAVE_TWO_PER_LANE").as_deref().map(str::trim) {
+    *LEVEL.get_or_init(|| match std::env::var("ONYX_WAVE_TWO_PER_LANE").as_deref().map(str::trim) {
         Ok("1") => 1,
         Ok("all") => 2,
         _ => 0,
     })
 }
 
-/// Level 2 or 0 when `VICTORY_WAVE_TWO_PER_LANE` is a list of hashes, or is unset (the list is
+/// Level 2 or 0 when `ONYX_WAVE_TWO_PER_LANE` is a list of hashes, or is unset (the list is
 /// then [`TWO_PER_LANE_PROGRAMS`]), by whether it holds `hash` (the runtime's: the first 16 hex
 /// digits of the container's BLAKE3); none for `1`, `all`, `0` or empty (then [`two_per_lane`]
 /// says).
 fn two_per_lane_listed(hash: &str) -> Option<u8> {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let list = LIST.get_or_init(|| match std::env::var("VICTORY_WAVE_TWO_PER_LANE") {
+    let list = LIST.get_or_init(|| match std::env::var("ONYX_WAVE_TWO_PER_LANE") {
         Ok(v) if !matches!(v.trim(), "" | "0" | "1" | "all") => {
             v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()
         }
@@ -1487,7 +1487,7 @@ fn two_per_lane_listed(hash: &str) -> Option<u8> {
 #[cfg(test)]
 #[test]
 fn the_default_two_per_lane_programs_are_picked_by_their_log_hash() {
-    if std::env::var_os("VICTORY_WAVE_TWO_PER_LANE").is_some() {
+    if std::env::var_os("ONYX_WAVE_TWO_PER_LANE").is_some() {
         return; // the switch says
     }
     assert_eq!(two_per_lane_listed("6b82bc7d22016cb5"), Some(2));
@@ -1540,7 +1540,7 @@ thread_local! {
 /// (`TraceShadowRays`, `GenerateShadowMasks`), the reflection denoiser's temporal resolves, the
 /// irradiance cache, deferred fallbacks, cluster lights, lens-flare mip scans, the scattering
 /// gathers and others (bb-translator's whole-archive sweep of efb9d496: each came out at
-/// wave 32 with `VICTORY_WAVE_LOCAL=idiom`). Left out: `ptfx_CS_lightAtlas_Sprite` and `_Trail`
+/// wave 32 with `ONYX_WAVE_LOCAL=idiom`). Left out: `ptfx_CS_lightAtlas_Sprite` and `_Trail`
 /// (2561af95, c06aa621), the two whose wave-wide form lost the card in runs 121-124, and
 /// e4a9f58e (`ProjDecalResolve_Scalarized`), which has no exact form.
 pub const EXACT_WAVE_PROGRAMS: [&str; 32] = [
@@ -1555,16 +1555,16 @@ pub const EXACT_WAVE_PROGRAMS: [&str; 32] = [
 ];
 
 /// Whether the program whose container hashes to `hash` (hex, at least 16 digits) is one of
-/// [`EXACT_WAVE_PROGRAMS`]. On by default; `VICTORY_WAVE_EXACT=0` turns the list off (the
+/// [`EXACT_WAVE_PROGRAMS`]. On by default; `ONYX_WAVE_EXACT=0` turns the list off (the
 /// head before it). In the shader cache key when set.
 pub fn exact_waves_for(hash: &str) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_EXACT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("ONYX_WAVE_EXACT").is_none_or(|v| v != "0"))
         && hash.get(..16).is_some_and(|h| EXACT_WAVE_PROGRAMS.contains(&h))
 }
 
 /// Runs `f` (a translation) with the approximate local-waves forms of a wave64 compute program
-/// on a 32-lane host left out, as `VICTORY_WAVE_LOCAL=idiom` leaves them out for every program:
+/// on a 32-lane host left out, as `ONYX_WAVE_LOCAL=idiom` leaves them out for every program:
 /// the exact forms only, the wave-wide one included. For the programs of
 /// [`EXACT_WAVE_PROGRAMS`] (`victory-gpu`'s shader cache and `victory translate` pick them).
 pub fn with_exact_waves<R>(on: bool, f: impl FnOnce() -> R) -> R {
@@ -1603,10 +1603,10 @@ thread_local! {
 /// Lane H: whether the group form is taken first ([`emit`]).
 fn group_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    GROUP_FIRST.get() || *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_GROUP").is_some_and(|v| v == "first"))
+    GROUP_FIRST.get() || *ON.get_or_init(|| std::env::var_os("ONYX_WAVE_GROUP").is_some_and(|v| v == "first"))
 }
 
-/// Lane H: runs `f` (translations) with the group form taken first, as `VICTORY_WAVE_GROUP=first`.
+/// Lane H: runs `f` (translations) with the group form taken first, as `ONYX_WAVE_GROUP=first`.
 pub fn with_group_first<R>(f: impl FnOnce() -> R) -> R {
     let was = GROUP_FIRST.replace(true);
     let r = f();
@@ -1625,7 +1625,7 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
-    // Lane H: `VICTORY_WAVE_GROUP=first` (or [`with_group_first`]): every console wave64
+    // Lane H: `ONYX_WAVE_GROUP=first` (or [`with_group_first`]): every console wave64
     // compute program whose thread group is one console wave takes the group form and nothing
     // else (a proof run on a software device, whose waves are 4 lanes).
     if group_first()
@@ -1633,12 +1633,12 @@ pub fn emit(
         && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
     {
         note_form("group form (first)");
-        return lower::with_group_lanes(|| widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some())).map(|(shader, _)| shader);
+        return lower::with_group_lanes(|| widen(c, native, p, std::env::var_os("ONYX_WAVE_WHY").is_some())).map(|(shader, _)| shader);
     }
     // ported from Belobug/VIctory-Belobug-AMD PR #366 (GPL-3.0-or-later);
-    // `VICTORY_LOOP_SCALARS_WIDE=0` leaves these programs to the other forms, as before.
+    // `ONYX_LOOP_SCALARS_WIDE=0` leaves these programs to the other forms, as before.
     if native.wave64
-        && std::env::var_os("VICTORY_LOOP_SCALARS_WIDE").is_none_or(|v| v != "0")
+        && std::env::var_os("ONYX_LOOP_SCALARS_WIDE").is_none_or(|v| v != "0")
         && lower::host_max_wave() == 32
         && st.wide.is_empty()
         && matches!(native.io, crate::native::StageIo::Cs(cs)
@@ -1668,13 +1668,13 @@ pub fn emit(
             note_form(if native.wave64 { "first form" } else { "console wave32" });
         }
     }
-    if native.wave64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+    if native.wave64 && std::env::var_os("ONYX_WAVE_WHY").is_some() {
         match &original {
             Ok((_, wave)) => eprintln!("WAVE64-FIRST wave {wave:?}"),
             Err(e) => eprintln!("WAVE64-FIRST {e}"),
         }
     }
-    // `VICTORY_WAVE_TWO_PER_LANE`: a console wave64 program that would take a retry form (level
+    // `ONYX_WAVE_TWO_PER_LANE`: a console wave64 program that would take a retry form (level
     // 1), or also one whose first form exchanges (level 2), takes two console lanes per host
     // lane, if it can; never one that runs as two plain halves or needs no lane order at all
     let level = two_per_lane();
@@ -1688,7 +1688,7 @@ pub fn emit(
         };
         if wanted {
             let r = two_per_lane_try(c, native, p);
-            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            if std::env::var_os("ONYX_WAVE_WHY").is_some() {
                 match &r {
                     Ok((_, wave)) => eprintln!("WAVE64-RETRY two lanes per host lane: wave {wave:?}"),
                     Err(e) => eprintln!("WAVE64-RETRY two lanes per host lane: {e}"),
@@ -1715,7 +1715,7 @@ pub fn emit(
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
-        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let why = std::env::var_os("ONYX_WAVE_WHY").is_some();
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
             if matches!(r, Ok((_, wave)) if *wave != Some(64)) {
                 note_form(what);
@@ -1730,14 +1730,14 @@ pub fn emit(
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
-        let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
+        let local_on = std::env::var_os("ONYX_WAVE_LOCAL").is_none_or(|v| v != "0");
         // Where the wave operations are the allocation idiom
         // ([`lower::wave_local`]) that is exact. Other programs are taken
         // the same way last of all, each half-wave giving its own results
         // (approximate: a tile-wide result becomes two half-tile ones);
-        // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
+        // `ONYX_WAVE_LOCAL=idiom` refuses those instead.
         // (and for the programs of `EXACT_WAVE_PROGRAMS`, `with_exact_waves`)
-        let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom") || EXACT_WAVES_HERE.get();
+        let strict = std::env::var_os("ONYX_WAVE_LOCAL").is_some_and(|v| v == "idiom") || EXACT_WAVES_HERE.get();
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {
@@ -1770,21 +1770,21 @@ pub fn emit(
                 }
             }
         }
-        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
+        // Off unless asked for (`ONYX_WAVE_WIDE=1`), for a console wave run as two host
         // waves: this form puts group barriers inside branches and loops, and runs 121-124
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
         // (or for this program alone: `with_wave_wide`, notquiteog 64ffcc0)
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1") || WAVE_WIDE_HERE.get();
+        let wide_on = std::env::var_os("ONYX_WAVE_WIDE").is_some_and(|v| v == "1") || WAVE_WIDE_HERE.get();
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             // Lane H: before the forms that need 32-lane host waves to meet inside branches,
             // and before anything approximate: the group form (`group_lanes`), exact on any
             // host (a software device of 4-lane waves too), for a group of one console wave.
-            // `VICTORY_WAVE_GROUP=0` leaves it out.
-            if !exact && std::env::var_os("VICTORY_WAVE_GROUP").is_none_or(|v| v != "0") {
+            // `ONYX_WAVE_GROUP=0` leaves it out.
+            if !exact && std::env::var_os("ONYX_WAVE_GROUP").is_none_or(|v| v != "0") {
                 let again = lower::with_group_lanes(|| widen(c, native, p, why));
                 report("group form", &again);
                 if matches!(&again, Ok((_, None))) {
@@ -1797,8 +1797,8 @@ pub fn emit(
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
-                // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                // (`ONYX_WAVE_DEEP_SKIPS=0` and `ONYX_WAVE_WIDE=0` turn the two off.)
+                let deep_on = std::env::var_os("ONYX_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
                 let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
@@ -1877,8 +1877,8 @@ pub fn emit(
         // on an RTX 5060 Ti). The wave-wide form is exact and makes a pipeline for those two,
         // so it is tried here, where the only other outcome is the pass not running at all.
         // The programs that lost a card with it had another form and never reach this point.
-        // `VICTORY_WAVE_WIDE=0` leaves them refused, as before.
-        if !wide_on && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") {
+        // `ONYX_WAVE_WIDE=0` leaves them refused, as before.
+        if !wide_on && std::env::var_os("ONYX_WAVE_WIDE").is_none_or(|v| v != "0") {
             let deep = form(ir::without_skips(p, true));
             let bases = [
                 deep.as_ref().map(|f| &f.0),
@@ -1894,7 +1894,7 @@ pub fn emit(
                 }
             }
         }
-        // Lane H: and two console lanes per host lane, whatever `VICTORY_WAVE_TWO_PER_LANE` says
+        // Lane H: and two console lanes per host lane, whatever `ONYX_WAVE_TWO_PER_LANE` says
         // (exact), on the program and its forms without skips: the only other outcome here is
         // a wave size of 64, which a 32-lane card refuses (error 622: the pass does not run).
         // Groups of several console waves reach this point (the forms above take one wave).
@@ -1920,9 +1920,9 @@ pub fn emit(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
                 && what == lower::LANE_MASK
-                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
+                && std::env::var_os("ONYX_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
+            let again = widen(c, native, p, std::env::var_os("ONYX_WAVE_WHY").is_some());
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -2129,7 +2129,7 @@ fn emit_program(
         };
     }
     // (DexNom/VIctory 5f4c3df4; mesh outputs too, re-landing lane-translator3's
-    // VICTORY_SIG_ROWS as the console's own modes rather than a flattened row.)
+    // ONYX_SIG_ROWS as the console's own modes rather than a flattened row.)
     if matches!(native.stage, HwStage::Vs | HwStage::Ms)
         && let Some(psv) = c.part(FourCC::PSV0)
     {
@@ -2403,7 +2403,7 @@ mod tests {
     /// is installed.
     #[cfg(windows)]
     fn dump_dxil(container: &[u8]) -> Option<String> {
-        let dxc = match std::env::var_os("VICTORY_PC_DXC") {
+        let dxc = match std::env::var_os("ONYX_PC_DXC") {
             Some(p) => std::path::PathBuf::from(p),
             None => super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
         };
@@ -3170,8 +3170,8 @@ mod tests {
                 root_indexed_views: Vec::new(),
             })
         };
-        let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
-        let vs = file("VICTORY_REF_VS", crate::HwStage::Vs)
+        let ps = file("ONYX_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
+        let vs = file("ONYX_REF_VS", crate::HwStage::Vs)
             .unwrap_or_else(|| super::host::stub_vs(&ps).unwrap());
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),
@@ -3665,10 +3665,10 @@ mod tests {
 
     /// `s_buffer_load_dwordx4`, `x8` and `x16` from a raw SRV read the dwords
     /// the console's range-checked load reads, a call a dword or
-    /// (`VICTORY_SHADER_OPT` with 64) a call for every four: also where a
+    /// (`ONYX_SHADER_OPT` with 64) a call for every four: also where a
     /// call's four dwords lie across the view's end (the dwords out of it
     /// are 0, the others are read). On the software adapter only: run the
-    /// test once plain and once with `VICTORY_SHADER_OPT=127`.
+    /// test once plain and once with `ONYX_SHADER_OPT=127`.
     #[test]
     #[cfg(windows)]
     fn scalar_buffer_loads_read_the_same_dwords_one_call_or_four() {
@@ -3816,7 +3816,7 @@ mod tests {
         }
     }
 
-    /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a table's constant buffer is
+    /// Renderer port 5 (`ONYX_PORT_CBV=1`): a table's constant buffer is
     /// read as raw bytes through the raw twin of its slot, at a constant and
     /// at a computed offset, and gives the dwords the constant buffer read
     /// gives without the switch; the slot itself (a constant buffer view, of
@@ -4369,7 +4369,7 @@ mod barycentric_tests {
         }
     }
 
-    /// `VICTORY_FP16_RTZ` (X-680): a colour export to a target the console exports as FP16 is
+    /// `ONYX_FP16_RTZ` (X-680): a colour export to a target the console exports as FP16 is
     /// the console's round-toward-zero 16-bit float of each channel where the draw's
     /// `USER_FP16_TARGETS` bit for it is set, and the exported value as it is where not. The
     /// reference is the largest 16-bit float (all of them decoded) at most the value's
@@ -4454,11 +4454,11 @@ mod barycentric_tests {
             values.push(f32::from_bits((r & 0x8000_0000) | e << 23 | (r.rotate_left(13) & 0x7f_ffff)));
         }
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        // (`VICTORY_TEST_CARD=1` with `VICTORY_CARD=1`: the card instead of WARP, the
+        // (`ONYX_TEST_CARD=1` with `ONYX_CARD=1`: the card instead of WARP, the
         // orchestrator's proof run; no card then is a failure, never a skip)
-        let card = std::env::var("VICTORY_TEST_CARD").is_ok_and(|v| v.trim() == "1");
+        let card = std::env::var("ONYX_TEST_CARD").is_ok_and(|v| v.trim() == "1");
         let host = if card {
-            Host::card().unwrap_or_else(|e| panic!("VICTORY_TEST_CARD=1 and no card device: {e}"))
+            Host::card().unwrap_or_else(|e| panic!("ONYX_TEST_CARD=1 and no card device: {e}"))
         } else {
             match Host::new(true) {
                 Ok(h) => h,
@@ -4571,7 +4571,7 @@ mod barycentric_tests {
         )
     }
 
-    /// `VICTORY_E5_EXPORT`: a pixel program's colour export asks for the
+    /// `ONYX_E5_EXPORT`: a pixel program's colour export asks for the
     /// host's word of R9G9B9E5 targets in each mode and in no other, and
     /// every mode's program is valid DXIL (the validator must be there: a
     /// skipped validation would pass as if it had run).
@@ -4603,14 +4603,14 @@ mod barycentric_tests {
         }
     }
 
-    /// Second images on the title's own tracers, when `VICTORY_RT_PROGRAMS` names a directory of
+    /// Second images on the title's own tracers, when `ONYX_RT_PROGRAMS` names a directory of
     /// their containers (read in place; nothing is copied here): each program's traversal sites
     /// redirected ([`crate::rtverify::redirect`]) and why others were not, and the translation of
     /// the redirected native program taken by dxil.dll. The five heavy tracers must have every
     /// translation made and some site redirected.
     #[test]
     fn second_images_redirect_the_title_tracers_when_given() {
-        let Some(dir) = std::env::var_os("VICTORY_RT_PROGRAMS") else { return };
+        let Some(dir) = std::env::var_os("ONYX_RT_PROGRAMS") else { return };
         TEST_NATIVE_RT.set(Some(true));
         TEST_RT_SECOND.set(Some(true));
         #[cfg(windows)]
@@ -4649,7 +4649,7 @@ mod barycentric_tests {
     /// and named (run142d dropped 36f04a4e, 3592426e, a1b20bc4 and 0873f80d).
     #[test]
     fn the_check_drops_no_tracer() {
-        let Some(dir) = std::env::var_os("VICTORY_RT_PROGRAMS") else { return };
+        let Some(dir) = std::env::var_os("ONYX_RT_PROGRAMS") else { return };
         TEST_NATIVE_RT.set(Some(true));
         TEST_RT_SECOND.set(Some(true));
         TEST_NATIVE_RT_VERIFY.set(Some(true));
@@ -4693,7 +4693,7 @@ mod barycentric_tests {
     }
 
     /// The structure builder's root views made globally coherent
-    /// (`VICTORY_BVH_ROOT_COHERENT`): the handle's annotation and the
+    /// (`ONYX_BVH_ROOT_COHERENT`): the handle's annotation and the
     /// declaration agree, the program differs from the plain one, and
     /// dxil.dll takes both.
     #[test]
@@ -5060,17 +5060,17 @@ mod barycentric_tests {
 mod trim_tests {
     use super::*;
 
-    /// A real pair, when `VICTORY_TRIM_PAIR` names a mesh program's and a pixel program's console
+    /// A real pair, when `ONYX_TRIM_PAIR` names a mesh program's and a pixel program's console
     /// containers (`;`-separated, read in place): the mesh's output bytes as it is and cut to
-    /// what the pixel program declares (`VICTORY_TRIM_USED`: reads, the pixel program then cut
+    /// what the pixel program declares (`ONYX_TRIM_USED`: reads, the pixel program then cut
     /// alike), dxil.dll's verdict on the cut ones, and whether every input the pixel program
     /// declares is written by the mesh program in the same register.
     #[test]
     fn a_mesh_program_cut_for_its_pixel_program_when_given() {
-        let Some(pair) = std::env::var_os("VICTORY_TRIM_PAIR") else { return };
+        let Some(pair) = std::env::var_os("ONYX_TRIM_PAIR") else { return };
         let paths: Vec<_> = std::env::split_paths(&pair).collect();
         let (ms, ps) = (std::fs::read(&paths[0]).unwrap(), std::fs::read(&paths[1]).unwrap());
-        let used = std::env::var_os("VICTORY_TRIM_USED").is_some();
+        let used = std::env::var_os("ONYX_TRIM_USED").is_some();
         let ps_all = translate(&ps).unwrap();
         let keep = input_semantics(&ps_all.dxil, used).unwrap();
         let ps_cut = if used { with_linkage(keep, || translate(&ps)).unwrap() } else { ps_all.clone() };

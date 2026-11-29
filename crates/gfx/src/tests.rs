@@ -538,7 +538,7 @@ fn the_game_start_runs_through_our_tables_on_warp() {
 
     // Slot 86 (X-160) in diag skip mode: a stream whose vertex program is not converted gives a
     // game pipeline with no real one; draws with it are skipped and counted, the program listed.
-    unsafe { std::env::set_var("VICTORY_MISSING_PROGRAMS", "skip") };
+    unsafe { std::env::set_var("ONYX_MISSING_PROGRAMS", "skip") };
     assert!(programs::skip_missing());
     let mut container = b"DXBC".to_vec();
     container.extend((0u8..16).collect::<Vec<_>>());
@@ -1092,7 +1092,7 @@ fn load_probe_card() {
 /// Whether this machine's runtime takes barrier layout 31 itself (Direct3D 12's
 /// DIRECT_QUEUE_GENERIC_READ_COMPUTE_QUEUE_ACCESSIBLE, the game's frame-end layout for its
 /// targets), and that each substitute gfx can send for it (COMMON, GENERIC_READ, SHADER_RESOURCE:
-/// `VICTORY_LAYOUT31`) takes the game's own pair cleanly: frame 1 ends RENDER_TARGET -> 31 with
+/// `ONYX_LAYOUT31`) takes the game's own pair cleanly: frame 1 ends RENDER_TARGET -> 31 with
 /// sync and access after NONE / NO_ACCESS, frame 2 begins 31 -> RENDER_TARGET with sync and access
 /// before NONE / NO_ACCESS, in two submissions, on WARP with the debug layer. Answered here:
 /// 31 is refused at Close ("LayoutAfter UNKNOWN (31) is incompatible with command list type
@@ -1219,7 +1219,7 @@ fn engine_buffer_views_keep_the_titles_form_on_their_line() {
     assert_eq!(title_first(32, u64::MAX, 4, 8, true), Some(8));
     assert_eq!(title_first(36, u64::MAX, 4, 8, true), None);
     // the console's views carry a format and a stride: typed where they agree, else structured
-    // The host ring (the fixed fold, VICTORY_RING_FOLD=1): the game's (X-715: 216 chunks of 4,096
+    // The host ring (the fixed fold, ONYX_RING_FOLD=1): the game's (X-715: 216 chunks of 4,096
     // slots, read from the game) where it fits; on the 3080's 1,000,000 beside the game's 360,448
     // other slots, 108 chunks (the most that divide 216 in 574,016 slots); a ring that is no whole
     // number of chunks and does not fit has none.
@@ -1759,7 +1759,7 @@ fn the_worlds_calls_run_through_our_tables_on_warp() {
 /// The world test's calls timed: microseconds a call of ours through the table against the same
 /// Direct3D 12 call made straight on the PC objects. Run alone, in release, with and without the
 /// debug layer:
-///   $env:VICTORY_D3D_DEBUG = "0"; cargo test -p gfx --release --offline call_costs -- --ignored --nocapture
+///   $env:ONYX_D3D_DEBUG = "0"; cargo test -p gfx --release --offline call_costs -- --ignored --nocapture
 #[test]
 #[ignore]
 fn call_costs_on_warp() {
@@ -2214,7 +2214,7 @@ fn world(timing: bool) {
     // layout (no access, sync NONE after), then taken up from it (a discard: no access, sync NONE
     // before) and cleared, in the same submission. On the PC NONE there bars the access after the
     // park and the one before the discard (1417); both sides keep no access and take SYNC_ALL.
-    // (The layout model's cases: only with it on, `VICTORY_LAYOUTS`; off, run 1's.)
+    // (The layout model's cases: only with it on, `ONYX_LAYOUTS`; off, run 1's.)
     let model_on = crate::layouts::on();
     let (e_u, u0) = (debug_errors(), [UNDEFINED_SYNCED[0].get(), UNDEFINED_SYNCED[1].get()]);
     let synced_on = undefined_synced();
@@ -2497,7 +2497,7 @@ fn world(timing: bool) {
     let before: Vec<u64> = kinds.iter().map(|k| k.get()).collect();
     let not_known = LAYOUT_NOT_KNOWN.get();
     engine::before_draw(&mut st, &rs, &l);
-    // The check is off in release test builds and under VICTORY_CONTRACTS=0: nothing to count.
+    // The check is off in release test builds and under ONYX_CONTRACTS=0: nothing to count.
     // No list here moved `rt`, so its layout at the draw is not known and not judged, with the
     // layout model on or off: the submitted layout is not the draw's (run 16's 9 of 33; run 25's
     // 7,517 judged that way with the model on).
@@ -3209,7 +3209,7 @@ fn states_on_homes(k: StatesKit) {
     //    close (a transition is an access the layer bars while another queue reads the buffer). A
     //    second reading list joins its submission; a list that then writes the home starts an
     //    ExecuteCommandLists of its own (the home still in the read state otherwise: error 538).
-    //    (Only with its switch on, `VICTORY_READ_CARRY`.)
+    //    (Only with its switch on, `ONYX_READ_CARRY`.)
     let model_on = crate::states::read_carry();
     let reads = |l: P, at: u64| call!(l, 15, fn(P, u64, P, u64, u64), rb_out, at, w1, 0, 12);
     let second = || {
@@ -3364,7 +3364,7 @@ fn a_programs_second_form_is_decided_at_its_first_ask() {
 
 /// Lane D's bounded (.tc) compute forms from an engine cache, made on WARP with the root
 /// signature gfx builds from their binding (Other(271) user data). Run alone, at a cache:
-///   $env:VICTORY_ENGINE_CACHE = "<run>\native-cache-x14"; cargo test -p gfx --offline bounded_forms -- --ignored
+///   $env:ONYX_ENGINE_CACHE = "<run>\native-cache-x14"; cargo test -p gfx --offline bounded_forms -- --ignored
 #[test]
 #[ignore]
 fn bounded_forms_from_the_engine_cache_make_pipelines_on_warp() {
@@ -3374,7 +3374,7 @@ fn bounded_forms_from_the_engine_cache_make_pipelines_on_warp() {
     let params = [0u8; 0x40];
     let mut dev: P = std::ptr::null_mut();
     assert!(unsafe { create(std::ptr::null_mut(), params.as_ptr() as _, &NO_IID, &mut dev) }.is_ok());
-    let keys: Vec<String> = std::fs::read_dir(engine::dir().join("dxil")).expect("an engine cache (VICTORY_ENGINE_CACHE)")
+    let keys: Vec<String> = std::fs::read_dir(engine::dir().join("dxil")).expect("an engine cache (ONYX_ENGINE_CACHE)")
         .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".tc.bind").map(str::to_string))
         .take(64)
         .collect();
@@ -4137,14 +4137,14 @@ fn slot_67_finds_the_program_by_its_code() {
     assert_eq!(desc_layout(desc.as_ptr() as *const u8, &codes), None, "a code that matches no program");
 }
 
-/// CARD (`VICTORY_CARD=1`, the orchestrator's alone; lane I2): the largest shader-visible view heap
+/// CARD (`ONYX_CARD=1`, the orchestrator's alone; lane I2): the largest shader-visible view heap
 /// the card's driver makes, against what it says (OPTIONS19's MaxViewDescriptorHeapSize; the
 /// 3080 said 1,000,000 in run7). Each size is tried on the first hardware adapter and printed.
 #[test]
 #[ignore]
 fn card_view_heap_sizes() {
-    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
-        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+    if std::env::var("ONYX_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need ONYX_CARD=1");
         return;
     }
     unsafe {
@@ -4302,14 +4302,14 @@ fn loads_across_a_views_end_on_warp() {
     assert_eq!((&w[14..17], w[18]), (&[0, 0, 0][..], 0), "an element wholly past reads 0: {w:x?}");
 }
 
-/// CARD (`VICTORY_CARD=1`, the orchestrator's alone): `bounds_probe` on the first hardware adapter
+/// CARD (`ONYX_CARD=1`, the orchestrator's alone): `bounds_probe` on the first hardware adapter
 /// (the 3080). Prints whether its driver keeps the in-bounds dwords of a load across a view's end
 /// (the console's raw range check is per dword, OOB_SELECT 3) or zeroes the whole load.
 #[test]
 #[ignore]
 fn card_loads_across_a_views_end() {
-    if std::env::var("VICTORY_CARD").as_deref() != Ok("1") {
-        eprintln!("SKIPPED: card tests need VICTORY_CARD=1");
+    if std::env::var("ONYX_CARD").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: card tests need ONYX_CARD=1");
         return;
     }
     unsafe {
@@ -4347,7 +4347,7 @@ fn a_target_does_not_take_a_streamed_texture_of_its_shape() {
 #[test]
 fn every_recording_slot_of_the_list_table_makes_its_list_a_holder() {
     let t = unsafe { std::slice::from_raw_parts(table(Kind::List), SLOTS) };
-    let common = victory_list_record as *const () as usize;
+    let common = onyx_list_record as *const () as usize;
     for (s, &e) in t.iter().enumerate() {
         // A thunk: `mov r11, info` (49 bb, 8 bytes), `jmp [rip]` (ff 25 0), the common entry.
         let code = unsafe { std::slice::from_raw_parts(e as *const u8, 24) };
@@ -4488,7 +4488,7 @@ fn a_release_waits_only_for_lists_that_recorded() {
     }
 }
 
-/// r3k, `VICTORY_SLOT_TRUTH` (views/truth.rs) on WARP. Views at an address over two homes, and an
+/// r3k, `ONYX_SLOT_TRUTH` (views/truth.rs) on WARP. Views at an address over two homes, and an
 /// API copy, check clean; then a raw 32-byte copy the game makes behind gfx's back and a free-list
 /// link written over a record are found by the serial leg, the copied record's other memory by the
 /// home leg, a home replaced after its view by the home leg, and a host slot written again before

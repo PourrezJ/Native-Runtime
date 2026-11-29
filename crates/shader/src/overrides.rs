@@ -7,8 +7,8 @@
 //! cache's stays) is taken as it is; `<key>.hlsl` is compiled when first asked for, with
 //! the PC compiler, for the stage's profile, entry point `main`. Each override used is logged
 //! once per run by name; one that does not compile is logged with the compiler's messages and
-//! the converted program is used. `VICTORY_SHADER_OVERRIDES=0` turns the folder off;
-//! `VICTORY_MODS` moves it (host::paths::mods_dir).
+//! the converted program is used. `ONYX_SHADER_OVERRIDES=0` turns the folder off;
+//! `ONYX_MODS` moves it (host::paths::mods_dir).
 //!
 //! `shader-tool show <key>` writes a program's readable form, the starting point for an
 //! `.hlsl` here.
@@ -32,7 +32,7 @@ static USED: host::Counter = host::Counter::new("shader: programs replaced from 
 
 /// The folder, or None when overrides are off.
 pub fn folder() -> Option<PathBuf> {
-    if std::env::var("VICTORY_SHADER_OVERRIDES").as_deref() == Ok("0") {
+    if std::env::var("ONYX_SHADER_OVERRIDES").as_deref() == Ok("0") {
         return None;
     }
     Some(host::paths::mods_dir().join("shaders"))
@@ -89,7 +89,7 @@ mod tests {
     use super::*;
 
     fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join("victory-overrides-test").join(name);
+        let d = std::env::temp_dir().join("onyx-overrides-test").join(name);
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -124,9 +124,9 @@ mod tests {
     /// The switch turns the folder off.
     #[test]
     fn the_switch_turns_the_folder_off() {
-        std::env::set_var("VICTORY_SHADER_OVERRIDES", "0");
+        std::env::set_var("ONYX_SHADER_OVERRIDES", "0");
         assert!(folder().is_none());
-        std::env::remove_var("VICTORY_SHADER_OVERRIDES");
+        std::env::remove_var("ONYX_SHADER_OVERRIDES");
         assert!(folder().is_some_and(|f| f.ends_with(r"mods\shaders")));
     }
 }

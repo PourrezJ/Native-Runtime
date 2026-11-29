@@ -1,6 +1,6 @@
 //! Ported from our own night base (batch-night 35337113 and later, its final state).
 //!
-//! Verify mode of native ray tracing (`VICTORY_NATIVE_RT_VERIFY=1`): each traversal site
+//! Verify mode of native ray tracing (`ONYX_NATIVE_RT_VERIFY=1`): each traversal site
 //! ([`crate::rtsites`]) runs twice, first as the title wrote it over the console's BVH at the
 //! structure's Dest, then a copy of it over the host's image (`crate::nativert`) at the second
 //! address the registry gives for that Dest; the copy's committed distance and hit are compared
@@ -168,7 +168,7 @@ fn descriptor_load(list: &[Instruction], before: usize) -> Option<usize> {
     None
 }
 
-// (translator lane) Option 2 (`VICTORY_RT_COMMIT`, `scratch\port\L4-shaders.md` E3b): the
+// (translator lane) Option 2 (`ONYX_RT_COMMIT`, `scratch\port\L4-shaders.md` E3b): the
 // walk's trace at its entry, with the title's own minimum distance and instance mask.
 /// The walks of `orig` traced at their entry in `code` (`orig` after [`redirect`], the same
 /// offsets): the instruction before each walk's loop goes to a stub that runs it, then
@@ -1047,7 +1047,7 @@ pub fn rewrite(code: &[u8], wave64: bool, vgprs: u16) -> Result<Rewritten, Shade
     Ok(rewrite_with(code, wave64, vgprs, false)?.0)
 }
 
-/// (translator lane) [`rewrite`] for `VICTORY_RT_COMMIT` (`emit::rt_commit`): the copy of each
+/// (translator lane) [`rewrite`] for `ONYX_RT_COMMIT` (`emit::rt_commit`): the copy of each
 /// walk traced at its loop's entry as [`trace_stubs`] traces it, so the check compares the
 /// title's walk with the committed one. All or nothing: `None` unless every site is rewritten
 /// and traced (a literal mask, a node pointer of one or two VGPRs).
@@ -1333,7 +1333,7 @@ fn rewrite_with(code: &[u8], wave64: bool, vgprs: u16, commit: bool) -> Result<(
         asm.bind(copy_start);
         let cmp = asm.label();
         let starts: Vec<usize> = region.clone().map(|_| asm.label()).collect();
-        // (translator lane) VICTORY_RT_COMMIT: the copy's walk traced as it falls into its loop
+        // (translator lane) ONYX_RT_COMMIT: the copy's walk traced as it falls into its loop
         // (the loop's back edges go past it, to the loop's own first instruction).
         let entry = index(site.top_loop.unwrap_or(site.lane_loop).0);
         let literal = match site.mask {
@@ -1451,7 +1451,7 @@ fn rewrite_with(code: &[u8], wave64: bool, vgprs: u16, commit: bool) -> Result<(
     Ok((out, traced))
 }
 
-/// Second images of native ray tracing (`VICTORY_RT_SECOND`, `emit::rt_second`): in a program
+/// Second images of native ray tracing (`ONYX_RT_SECOND`, `emit::rt_second`): in a program
 /// that answers its node tests natively, each site's root pointer goes to the host's image of
 /// its structure at the second address the registry gives (`victory_rt_redirect`, as verify
 /// mode's copy does), so the title's loop walks the image while the DLL's BVH stays at Dest for

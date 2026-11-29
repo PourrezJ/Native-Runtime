@@ -1,5 +1,5 @@
 //! An always-on-top panel (60 by 9 letter heights) with the meter's per-second line, for the owner watching a run.
-//! On with `VICTORY_RUN` unless `VICTORY_OVERLAY=0`. It never takes focus or clicks (they pass
+//! On with `ONYX_RUN` unless `ONYX_OVERLAY=0`. It never takes focus or clicks (they pass
 //! through to the game), repaints once a second, and stills leave it out.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,7 +57,7 @@ unsafe extern "win64" fn proc_(w: usize, m: u32, a: usize, b: isize) -> isize {
     let mut r = [0i32; 4];
     GetClientRect(w, &mut r);
     FillRect(dc, &r, GetStockObject(4)); // BLACK_BRUSH
-    // A 30-pixel face the owner can read from the chair (VICTORY_OVERLAY_FONT: another height).
+    // A 30-pixel face the owner can read from the chair (ONYX_OVERLAY_FONT: another height).
     static FONT: AtomicUsize = AtomicUsize::new(0);
     if FONT.load(Ordering::Relaxed) == 0 {
         let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
@@ -77,19 +77,19 @@ unsafe extern "win64" fn proc_(w: usize, m: u32, a: usize, b: isize) -> isize {
 }
 
 fn font_px() -> i32 {
-    std::env::var("VICTORY_OVERLAY_FONT").ok().and_then(|v| v.parse().ok()).unwrap_or(30)
+    std::env::var("ONYX_OVERLAY_FONT").ok().and_then(|v| v.parse().ok()).unwrap_or(30)
 }
 
 /// Start the overlay (once), if this run has one.
 pub(crate) fn start() {
-    if std::env::var_os("VICTORY_RUN").is_none() || std::env::var_os("VICTORY_OVERLAY").is_some_and(|v| v == "0") {
+    if std::env::var_os("ONYX_RUN").is_none() || std::env::var_os("ONYX_OVERLAY").is_some_and(|v| v == "0") {
         return;
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        *TEXT.lock().unwrap_or_else(|e| e.into_inner()) = "victory: waiting for the first present".into();
+        *TEXT.lock().unwrap_or_else(|e| e.into_inner()) = "onyx: waiting for the first present".into();
         std::thread::spawn(|| unsafe {
-            let name: Vec<u16> = "victory-overlay\0".encode_utf16().collect();
+            let name: Vec<u16> = "onyx-overlay\0".encode_utf16().collect();
             let c = WndClass { style: 0, proc_, extra: [0; 2], inst: 0, icon: 0, cursor: 0, brush: 0, menu: std::ptr::null(), name: name.as_ptr() };
             RegisterClassW(&c);
             // WS_EX_TOPMOST | TOOLWINDOW | LAYERED | TRANSPARENT | NOACTIVATE; WS_POPUP | WS_VISIBLE.
@@ -100,7 +100,7 @@ pub(crate) fn start() {
             }
             SetLayeredWindowAttributes(w, 0, 200, 2); // LWA_ALPHA
             WINDOW.store(w, Ordering::Release);
-            crate::log!("host: overlay on (VICTORY_OVERLAY=0 turns it off)");
+            crate::log!("host: overlay on (ONYX_OVERLAY=0 turns it off)");
             let mut m = [0usize; 6];
             while GetMessageW(&mut m, 0, 0, 0) > 0 {
                 DispatchMessageW(&m);
@@ -120,10 +120,10 @@ pub(crate) fn show(line: &str) {
 }
 
 /// The game's window on the right half of the desktop's work area, where the owner watches runs
-/// (`VICTORY_WINDOW=asis` leaves it where the game put it). Asynchronous: the window's own thread
+/// (`ONYX_WINDOW=asis` leaves it where the game put it). Asynchronous: the window's own thread
 /// moves it when it next reads its messages, so the caller never waits on the game.
 pub fn place_game_window(w: usize) {
-    if w == 0 || std::env::var_os("VICTORY_WINDOW").is_some_and(|v| v == "asis") {
+    if w == 0 || std::env::var_os("ONYX_WINDOW").is_some_and(|v| v == "asis") {
         return;
     }
     let mut r = [0i32; 4];

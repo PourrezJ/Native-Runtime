@@ -19,7 +19,7 @@ fn list_sites() {
     println!("vgprs {} wave64 {}", native.vgprs, native.wave64);
 }
 
-/// Lane F: XLATE_QUERY=<container path> with VICTORY_RT_QUERY_PLANS naming its walks: the
+/// Lane F: XLATE_QUERY=<container path> with ONYX_RT_QUERY_PLANS naming its walks: the
 /// program translates with each planned walk replaced by one ray query, and validates.
 #[test]
 fn planned_walks_translate_and_validate() {
@@ -154,7 +154,7 @@ fn plan_fixed_rule_sites() {
         println!("  refused {n:4}: {w}");
     }
     // SAFETY: set before the engine's first translation reads it, on this test's thread only.
-    unsafe { std::env::set_var("VICTORY_RT_QUERY_PLANS", &out) };
+    unsafe { std::env::set_var("ONYX_RT_QUERY_PLANS", &out) };
     let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref()).unwrap();
     let mut bad = Vec::new();
     for b in &programs {
@@ -194,13 +194,13 @@ fn print_binding() {
     println!("user data {:?}\nroot srvs {:?} uavs {:?} cbvs {:?}\nindexed {:?}", h.user_data, h.root_srvs, h.root_uavs, h.root_cbvs, h.root_indexed_views);
 }
 
-/// Lane F: XLATE_NRT_DIR=<folder of containers>, with VICTORY_NATIVE_RT=1 in the environment:
+/// Lane F: XLATE_NRT_DIR=<folder of containers>, with ONYX_NATIVE_RT=1 in the environment:
 /// every program with traversal sites translates and validates, and every node test in it is
 /// one over title memory (so its marker nodes are answered by the ray query); counts at the end.
 #[test]
 fn native_rt_programs_translate_and_validate() {
     let Ok(dir) = std::env::var("XLATE_NRT_DIR") else { return };
-    assert_eq!(std::env::var("VICTORY_NATIVE_RT").as_deref(), Ok("1"), "VICTORY_NATIVE_RT=1 in the environment");
+    assert_eq!(std::env::var("ONYX_NATIVE_RT").as_deref(), Ok("1"), "ONYX_NATIVE_RT=1 in the environment");
     let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref()).unwrap();
     let (mut programs, mut sites_all, mut ok_programs, mut ok_sites, mut tests_memory, mut tests_other) = (0, 0, 0, 0, 0, 0);
     let mut bad = Vec::new();
@@ -429,7 +429,7 @@ fn program_hashes() {
 }
 
 /// Lane F: XLATE_PLAIN_LIST_DIR=<folder of containers>, XLATE_PLAIN_LIST_OUT=<file>: every per-lane
-/// walk whose plain form plans (`xlate::rtplain::plan`), as `VICTORY_RT_PLAIN` lines with its own
+/// walk whose plain form plans (`xlate::rtplain::plan`), as `ONYX_RT_PLAIN` lines with its own
 /// hit form and the class it falls in (wave, mask form, status gate) after `#` (game facts: the
 /// file goes outside the tree). Prints the count by class.
 #[test]

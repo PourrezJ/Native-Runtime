@@ -7,7 +7,7 @@
 //! card's memory must sit at the address the game was given. On Windows the runtime gets there
 //! by fencing the address space around the driver's own mapping; here the driver is told.
 //!
-//! `VICTORY_VK_CARD=<part of a name>` picks the card; unset, the discrete card with the most
+//! `ONYX_VK_CARD=<part of a name>` picks the card; unset, the discrete card with the most
 //! memory of its own, else whatever there is (a software renderer included).
 //!
 //! Beside that: what the card is and can do, read once (`Facts`); its memory by kind (`Place`),
@@ -206,12 +206,12 @@ fn choose(cards: &[(String, bool, u64)], want: Option<&str>) -> Option<usize> {
 
 impl Card {
     pub fn open() -> Res<Card> {
-        Self::open_named(std::env::var("VICTORY_VK_CARD").ok().as_deref())
+        Self::open_named(std::env::var("ONYX_VK_CARD").ok().as_deref())
     }
 
     pub fn open_named(want: Option<&str>) -> Res<Card> {
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("vk: no Vulkan loader on this system: {e}"))?;
-        let app = vk::ApplicationInfo::default().application_name(c"victory-native").api_version(vk::API_VERSION_1_3);
+        let app = vk::ApplicationInfo::default().application_name(c"onyx-win").api_version(vk::API_VERSION_1_3);
         // A window's surface needs two instance extensions; asked for where the system has both.
         let instance_has = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
         let surface_named = cfg!(target_os = "linux") && [ash::khr::surface::NAME, ash::khr::xlib_surface::NAME].iter().all(|n| instance_has.iter().any(|e| e.extension_name_as_c_str() == Ok(*n)));

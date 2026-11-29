@@ -26,7 +26,7 @@ static STARTED: Once = Once::new();
 static LOWERED: host::Counter = host::Counter::new("mem: loader budget word lowered below the game's value");
 static RESTORED: host::Counter = host::Counter::new("mem: loader budget word restored to the game's value");
 static CHANGED_BY_GAME: host::Counter = host::Counter::new("mem: loader budget word changed by the game after start (mem stops writing it)");
-static FLOORED: host::Counter = host::Counter::new("mem: loader budget word held at the loader's running total (no further load fits: VICTORY_LOADER_WORD=follow only)");
+static FLOORED: host::Counter = host::Counter::new("mem: loader budget word held at the loader's running total (no further load fits: ONYX_LOADER_WORD=follow only)");
 static BUDGET_EVENTS: host::Counter = host::Counter::new("mem: card budget changes from Windows");
 
 /// `stream` reports the streaming pool's system pages held and the bytes of its graphics pages
@@ -53,11 +53,11 @@ pub(crate) fn word_for(start: u64, held: u64, system: u64, budget: u64, usage: u
 }
 
 /// The console keeps the game's word (6,236 MiB): over the card's budget, Windows pages. Following
-/// the budget (`VICTORY_LOADER_WORD=follow`) starved the loader when card memory outside mem's
+/// the budget (`ONYX_LOADER_WORD=follow`) starved the loader when card memory outside mem's
 /// homes filled the budget (gate4s/t: the word at the loader's total, the load watchdog, X-695).
 fn follow() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_LOADER_WORD").as_deref() == Ok("follow"))
+    *ON.get_or_init(|| std::env::var("ONYX_LOADER_WORD").as_deref() == Ok("follow"))
 }
 
 fn committed(va: usize) -> bool {

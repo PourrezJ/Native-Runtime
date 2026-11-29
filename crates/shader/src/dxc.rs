@@ -1,5 +1,5 @@
 //! Microsoft's DXC, loaded in-process from a chosen folder (dxcompiler.dll and dxil.dll, so
-//! the validator signs the output). `VICTORY_DXC` names the folder; the default is the newest
+//! the validator signs the output). `ONYX_DXC` names the folder; the default is the newest
 //! stable DXC on this PC (PIX 2611.19's Agility SDK copy, 1.9.2602.17).
 
 use windows::core::{Interface, GUID, HSTRING, PCWSTR};
@@ -11,7 +11,7 @@ const DEFAULT: &str = r"C:\Program Files\Microsoft PIX\2611.19\AgilitySDK";
 type CreateInstance = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut core::ffi::c_void) -> windows::core::HRESULT;
 
 fn create() -> Result<CreateInstance, String> {
-    let dir = std::env::var("VICTORY_DXC").unwrap_or_else(|_| DEFAULT.into());
+    let dir = std::env::var("ONYX_DXC").unwrap_or_else(|_| DEFAULT.into());
     unsafe {
         // dxil.dll first, so dxcompiler's own load of "dxil.dll" finds this one.
         LoadLibraryW(&HSTRING::from(format!(r"{dir}\dxil.dll"))).map_err(|e| format!("dxc: dxil.dll in {dir}: {e}"))?;

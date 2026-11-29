@@ -1,4 +1,4 @@
-//! The residue census of gate 5, a diagnostic switch (`VICTORY_MEM_RESIDUE=1`): once a graphics
+//! The residue census of gate 5, a diagnostic switch (`ONYX_MEM_RESIDUE=1`): once a graphics
 //! page of the streaming pool has arrived and been sent to the card (`stream` says so with
 //! `graphics_page_sent`), a processor write to it is residue: the card reads its copy, never
 //! those bytes again. Each processor view of the page is made read-only; the first write to a
@@ -36,7 +36,7 @@ pub(crate) fn our_image() -> (usize, usize) {
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_MEM_RESIDUE").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("ONYX_MEM_RESIDUE").as_deref() == Ok("1"))
 }
 
 /// `stream`: the streaming pool's page `index` (`mem::pool_page`) has arrived and its bytes are

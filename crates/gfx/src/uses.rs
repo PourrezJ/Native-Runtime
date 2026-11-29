@@ -100,7 +100,7 @@ fn text() -> String {
 }
 
 fn write() {
-    let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
+    let Some(run) = std::env::var_os("ONYX_RUN") else { return };
     let mut p = host::paths::logs_dir().join(run);
     p.as_mut_os_string().push(".pipeline-uses.tsv");
     let _ = std::fs::write(p, text());

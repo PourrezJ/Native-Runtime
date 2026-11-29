@@ -65,9 +65,9 @@ struct ThreadEntry {
 /// stall that ends and comes back reports again. A run that waits names what it waits on.
 unsafe extern "win64" fn stall_watch(_: *mut c_void) -> u32 {
     let (mut last, mut still, mut secs) = (0u64, 0u32, 0u32);
-    // VICTORY_STACKS_AT=<s>,<s>: the same report at those seconds of the run, stalled or not (where
+    // ONYX_STACKS_AT=<s>,<s>: the same report at those seconds of the run, stalled or not (where
     // every thread of a game that presents but does not go on is waiting).
-    let at: Vec<u32> = std::env::var("VICTORY_STACKS_AT").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+    let at: Vec<u32> = std::env::var("ONYX_STACKS_AT").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
     loop {
         Sleep(1000);
         secs += 1;
@@ -86,7 +86,7 @@ unsafe extern "win64" fn stall_watch(_: *mut c_void) -> u32 {
         if stalled {
             log!("STALL no present for {still} s after present {p}: every thread's stack follows");
         } else if at.contains(&secs) {
-            log!("STACKS at second {secs} (VICTORY_STACKS_AT), present {p}: every thread's stack follows");
+            log!("STACKS at second {secs} (ONYX_STACKS_AT), present {p}: every thread's stack follows");
         } else {
             continue;
         }

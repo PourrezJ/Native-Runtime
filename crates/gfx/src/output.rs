@@ -1,9 +1,9 @@
-//! `VICTORY_OUTPUT=<lines>` (lane I1 r3l; 1440 gives 2560x1440): the game's output at most that
+//! `ONYX_OUTPUT=<lines>` (lane I1 r3l; 1440 gives 2560x1440): the game's output at most that
 //! many lines, through the game's own display option, as if its player had chosen that row of the
 //! game's display table; the render kept at the size it has at the game's own output (on this
 //! profile 2560x1440: the scale word 1.0 at a 1440 output), so only the output-sized targets shrink.
-//! `VICTORY_OUTPUT_RENDER=game`: the scale left as the game sets it (the render follows the output
-//! at 2/3), for comparison. Unset `VICTORY_OUTPUT`: everything as the game picks.
+//! `ONYX_OUTPUT_RENDER=game`: the scale left as the game sets it (the render follows the output
+//! at 2/3), for comparison. Unset `ONYX_OUTPUT`: everything as the game picks.
 //!
 //! exe: X-726 (the output's mode list is read for its refresh only: no row of it sizes anything);
 //! X-727 (the output size: the option block's display size, read and snapped to the game's own
@@ -19,9 +19,9 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-static FITTED: host::Counter = host::Counter::new("gfx: output sizes the game chose fitted to VICTORY_OUTPUT's lines (its display option at start, its output size at an apply)");
-static SECOND: host::Counter = host::Counter::new("gfx: the settings' second size fitted with the display option (VICTORY_OUTPUT: the front end drawn at the output's size)");
-static SCALED: host::Counter = host::Counter::new("gfx: render scale words set to keep the render at the game's own output's size (VICTORY_OUTPUT)");
+static FITTED: host::Counter = host::Counter::new("gfx: output sizes the game chose fitted to ONYX_OUTPUT's lines (its display option at start, its output size at an apply)");
+static SECOND: host::Counter = host::Counter::new("gfx: the settings' second size fitted with the display option (ONYX_OUTPUT: the front end drawn at the output's size)");
+static SCALED: host::Counter = host::Counter::new("gfx: render scale words set to keep the render at the game's own output's size (ONYX_OUTPUT)");
 
 /// The game's own scale word (2/3), as the site's instruction writes it.
 const GAME_SCALE: f32 = f32::from_bits(0x3f2a_aaab);
@@ -43,8 +43,8 @@ fn switch() -> (u32, bool) {
     {
         static S: std::sync::OnceLock<(u32, bool)> = std::sync::OnceLock::new();
         *S.get_or_init(|| {
-            let n = std::env::var("VICTORY_OUTPUT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-            let game = std::env::var("VICTORY_OUTPUT_RENDER").as_deref() == Ok("game");
+            let n = std::env::var("ONYX_OUTPUT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let game = std::env::var("ONYX_OUTPUT_RENDER").as_deref() == Ok("game");
             if n != 0 {
                 host::log!("gfx: output: at most {n} lines; render {}", if game { "as the game scales it" } else { "kept at the game's own output's size" });
             }
@@ -67,7 +67,7 @@ fn fitted(w: u32, h: u32, what: &str) -> (u32, u32) {
     CHOSEN.fetch_max(h, Relaxed);
     let f = fit(w, h, switch().0);
     if f != (w, h) && FITTED.hit() <= 4 {
-        host::log!("gfx: output: {what} {w}x{h} fitted to {}x{} (VICTORY_OUTPUT)", f.0, f.1);
+        host::log!("gfx: output: {what} {w}x{h} fitted to {}x{} (ONYX_OUTPUT)", f.0, f.1);
     }
     f
 }
@@ -93,12 +93,12 @@ pub(crate) unsafe extern "win64" fn option(block: usize, settings: usize, _: usi
     unsafe {
         *((settings + 0x13c) as *mut u8) = *((block + 0x1e8) as *const u8);
         let (pw, ph) = ((block + 0x204) as *mut u32, (block + 0x208) as *mut u32);
-        // `VICTORY_RATE=<frames a second>` (off unless set): the block's rate word, 30 at start.
+        // `ONYX_RATE=<frames a second>` (off unless set): the block's rate word, 30 at start.
         // Seen in runs only, not read in the exe: at 60 the game sets a frame interval of
         // 16,667 us (slot 78) where it sets 33,333 at 30.
-        if let Some(n) = std::env::var("VICTORY_RATE").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| (1..=240).contains(n)) {
+        if let Some(n) = std::env::var("ONYX_RATE").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| (1..=240).contains(n)) {
             let p = (block + 0x210) as *mut u32;
-            host::log!("gfx: output: the display option's rate word {} set to {n} (VICTORY_RATE)", *p);
+            host::log!("gfx: output: the display option's rate word {} set to {n} (ONYX_RATE)", *p);
             *p = n;
         }
         let was = (*pw, *ph);

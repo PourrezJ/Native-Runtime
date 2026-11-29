@@ -1,4 +1,4 @@
-//! A proving switch (`VICTORY_VIEW_WRITE_WATCH=1`): which instructions write the game's view
+//! A proving switch (`ONYX_VIEW_WRITE_WATCH=1`): which instructions write the game's view
 //! table. Lane I1's round-3 list of descriptor writers (the six patched copies, the gated
 //! writers that call slots 17 and 24 since gfx sets the device byte) was found by search
 //! (references to the descriptor size and the default records), which cannot see a raw store that
@@ -16,7 +16,7 @@
 //! which proves the watch fires, and none from the game's image or anything else. A game
 //! address is a writer gfx does not see: disassemble it.
 //!
-//! (lane I2) `VICTORY_WRITE_WATCH_AT=<hex address>,<bytes>`: a third range, any game address (a
+//! (lane I2) `ONYX_WRITE_WATCH_AT=<hex address>,<bytes>`: a third range, any game address (a
 //! record or count buffer an indirect call reads), armed at the first table bound. The same
 //! writer lines, and the first `SAMPLES` writes each with its address and the present it came in:
 //! whether the processor writes memory the card reads, and when. The card's writes do not fault,
@@ -46,7 +46,7 @@ static NEXT_SAMPLE: AtomicUsize = AtomicUsize::new(0);
 const SLOTS: usize = 512;
 static WRITERS: [(AtomicUsize, AtomicUsize, AtomicU64); SLOTS] = [const { (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)) }; SLOTS];
 static LOST: AtomicU64 = AtomicU64::new(0);
-pub(crate) static WRITES: host::Counter = host::Counter::new("gfx: write watch: writes into the watched view-table ranges (VICTORY_VIEW_WRITE_WATCH)");
+pub(crate) static WRITES: host::Counter = host::Counter::new("gfx: write watch: writes into the watched view-table ranges (ONYX_VIEW_WRITE_WATCH)");
 
 thread_local! {
     /// The page this thread opened for its single step (0: none).
@@ -57,13 +57,13 @@ thread_local! {
 
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VIEW_WRITE_WATCH").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("ONYX_VIEW_WRITE_WATCH").as_deref() == Ok("1"))
 }
 
-/// `VICTORY_WRITE_WATCH_AT`: the address range to watch (page-aligned outward).
+/// `ONYX_WRITE_WATCH_AT`: the address range to watch (page-aligned outward).
 pub(crate) fn at_range() -> Option<(usize, usize)> {
     static AT: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
-    *AT.get_or_init(|| parse_at(&std::env::var("VICTORY_WRITE_WATCH_AT").ok()?))
+    *AT.get_or_init(|| parse_at(&std::env::var("ONYX_WRITE_WATCH_AT").ok()?))
 }
 
 fn parse_at(v: &str) -> Option<(usize, usize)> {
@@ -75,7 +75,7 @@ fn parse_at(v: &str) -> Option<(usize, usize)> {
 }
 
 /// A table bound at game handle `h`: arms the ring chunk or shared-block page it lies in, once
-/// (and the address range, `VICTORY_WRITE_WATCH_AT`).
+/// (and the address range, `ONYX_WRITE_WATCH_AT`).
 pub(crate) fn table_bound(h: u64) {
     if let Some((start, len)) = at_range() {
         arm(2, start, len);

@@ -3,7 +3,7 @@
 //!
 //! Written over Vulkan: the factory and its one adapter, which is the process's card
 //! (`crate::card::shared`: this port opens one card for the process, the one
-//! `VICTORY_VK_CARD` names or `vk` chooses, so that card is the list of adapters); the
+//! `ONYX_VK_CARD` names or `vk` chooses, so that card is the list of adapters); the
 //! adapter's description and its memory figures; and a swap chain on a window
 //! (`crate::swap`: DXGI's buffers are textures of this crate's own, and a present copies the
 //! current one to the window's Vulkan swap chain). Outputs, full-screen modes and frame
@@ -112,13 +112,13 @@ impl IDXGIFactory4 {
     }
     /// Windows' software adapter (WARP) is a software Direct3D, and there is none here. Its
     /// Vulkan counterpart is a software renderer such as Mesa's llvmpipe: when that is the
-    /// card the process opened (`VICTORY_VK_CARD=llvmpipe`, or a machine with no other), it is
+    /// card the process opened (`ONYX_VK_CARD=llvmpipe`, or a machine with no other), it is
     /// the answer. With a real card opened the answer is DXGI_ERROR_NOT_FOUND, saying so: the
     /// process has one card, and a second one is not opened beside it.
     pub unsafe fn EnumWarpAdapter<T: Interface>(&self) -> Result<T> {
         let card = crate::card::shared().map_err(|e| Error::new(DXGI_ERROR_NOT_FOUND, e))?;
         if !card.facts().software {
-            return Err(Error::new(DXGI_ERROR_NOT_FOUND, format!("no software adapter: the process's card is {}, and there is no software Direct3D here (VICTORY_VK_CARD=llvmpipe opens Mesa's software renderer as the card)", card.name())));
+            return Err(Error::new(DXGI_ERROR_NOT_FOUND, format!("no software adapter: the process's card is {}, and there is no software Direct3D here (ONYX_VK_CARD=llvmpipe opens Mesa's software renderer as the card)", card.name())));
         }
         the_adapter()
     }

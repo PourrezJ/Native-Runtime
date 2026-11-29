@@ -103,7 +103,7 @@ const ROWS: &[Row] = &[
     ("gfx: milliseconds draws and dispatches waited for their pipeline, in all", DRAWS),
     ("gfx: the longest one draw or dispatch waited for its pipeline (ms)", DRAWS),
     ("gfx: mesh dispatches over the PC's group limits (65,535 a side, 2^22 in all: left out)", MESHES),
-    ("gfx: DIAGNOSTIC mesh dispatches left out by VICTORY_LEAVE_OUT (a dropped pass: never a default)", MESHES),
+    ("gfx: DIAGNOSTIC mesh dispatches left out by ONYX_LEAVE_OUT (a dropped pass: never a default)", MESHES),
     ("gfx: dispatches past the PC's 65,535 groups in a dimension it cannot run in parts (cut there)", DISPATCHES),
     ("gfx: DispatchX calls in threads with a partial last group run whole (no bounded form, or not made yet)", "gfx: DispatchX calls in threads (flag 0x20), made groups of the program's size (the last group runs whole)"),
     ("gfx: engine draws with a screen-door mask drawn solid (their pixel program has no fade form, or the pipeline none)", DRAWS),

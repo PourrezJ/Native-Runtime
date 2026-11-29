@@ -1,7 +1,7 @@
 //! Proof that sound reaches the speakers, independent of our own counters: Windows' peak meter
 //! for this process's audio sessions on the default render device (the game's own WASAPI
 //! Spatial Audio output, X-538), read every 50 ms, summed up once a second. With
-//! `VICTORY_SOUND=1` only.
+//! `ONYX_SOUND=1` only.
 
 use windows::core::Interface;
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;

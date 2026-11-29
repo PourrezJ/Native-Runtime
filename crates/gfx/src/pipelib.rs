@@ -29,7 +29,7 @@
 //! - **The warm-up**, at device creation: workers (cores − 2, idle priority) rebuild every row of
 //!   the last run's `warm-bound.tsv`. Each is loaded from the library, or made and stored there, then put
 //!   in the map. A row whose root or program file is gone is dropped as stale.
-//! - **The switch**: `VICTORY_PIPELINE_CACHE=off`: pipelib does nothing (no files, no warm-up,
+//! - **The switch**: `ONYX_PIPELINE_CACHE=off`: pipelib does nothing (no files, no warm-up,
 //!   no keys or counts); every pipeline is made directly.
 
 use std::collections::{HashMap, HashSet};
@@ -75,7 +75,7 @@ fn files_on() -> bool {
     #[cfg(not(test))]
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(not(test))]
-    *ON.get_or_init(|| std::env::var("VICTORY_PIPELINE_CACHE").as_deref() != Ok("off"))
+    *ON.get_or_init(|| std::env::var("ONYX_PIPELINE_CACHE").as_deref() != Ok("off"))
 }
 
 fn dir() -> PathBuf {
@@ -701,7 +701,7 @@ pub(crate) fn start(dev: &ID3D12Device) {
         return;
     }
     if !files_on() {
-        host::log!("gfx: pipeline library off (VICTORY_PIPELINE_CACHE=off): no files, no warm-up");
+        host::log!("gfx: pipeline library off (ONYX_PIPELINE_CACHE=off): no files, no warm-up");
         return;
     }
     let rows = read_warm(&dir().join(WARM_FILE));
@@ -712,12 +712,12 @@ pub(crate) fn start(dev: &ID3D12Device) {
         std::thread::sleep(std::time::Duration::from_secs(30));
         flush();
     });
-    // VICTORY_PIPELINE_WARMUP=0: no warm-up. With a prebuilt library its list is every pipeline
+    // ONYX_PIPELINE_WARMUP=0: no warm-up. With a prebuilt library its list is every pipeline
     // of the game (154,414 rows in gate4s), all made and held on the card until the game asks:
     // about 5 GB of card budget at the idle start screen, and the world load then went over the
     // budget. The library still answers each pipeline the game asks for, on the workers.
-    if std::env::var("VICTORY_PIPELINE_WARMUP").as_deref() == Ok("0") {
-        host::log!("gfx: pipeline warm-up off (VICTORY_PIPELINE_WARMUP=0): {} rows left to the library", rows.len());
+    if std::env::var("ONYX_PIPELINE_WARMUP").as_deref() == Ok("0") {
+        host::log!("gfx: pipeline warm-up off (ONYX_PIPELINE_WARMUP=0): {} rows left to the library", rows.len());
         return;
     }
     let n = rows.len();
@@ -1015,20 +1015,20 @@ fn stage_place(name: &str) -> Option<usize> {
     })
 }
 
-/// The prebuild, before the game ever starts (`victory-prebuild`): every description the lists
+/// The prebuild, before the game ever starts (`onyx-prebuild`): every description the lists
 /// hold, replayed through gfx's own pipeline path (`programs::make` / `make_compute`, the game's
 /// calls' code) on all cores, so each pipeline is built under the very key a run asks for, then
 /// stored in this cache's library (`cache_dir/pipelines`). The containers come from the shader
 /// cache (`shader/containers/<hash>.dxbc`), checked against the recorded digest. Needs the
-/// engine path (`VICTORY_SHADERS=engine`: the lifter's pipelines take the game's root signature)
-/// and a diag build with `VICTORY_MISSING_PROGRAMS=skip` (a refused description is counted).
+/// engine path (`ONYX_SHADERS=engine`: the lifter's pipelines take the game's root signature)
+/// and a diag build with `ONYX_MISSING_PROGRAMS=skip` (a refused description is counted).
 pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
     if !crate::engine::on() {
-        return "prebuild: VICTORY_SHADERS=engine is required (the lifter's pipelines need the game's root signatures)".into();
+        return "prebuild: ONYX_SHADERS=engine is required (the lifter's pipelines need the game's root signatures)".into();
     }
-    if std::env::var_os("VICTORY_RUN").is_some() {
-        return "prebuild: VICTORY_RUN is set: the replay would write over that run's pipelines.tsv".into();
+    if std::env::var_os("ONYX_RUN").is_some() {
+        return "prebuild: ONYX_RUN is set: the replay would write over that run's pipelines.tsv".into();
     }
     PREBUILDING.store(true, Relaxed);
     let t0 = std::time::Instant::now();
@@ -1073,9 +1073,9 @@ pub(crate) fn prebuild(dev: &ID3D12Device, lists: &[PathBuf]) -> String {
     let next = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
     let mut marks = Mutex::new(Vec::new());
-    // VICTORY_PREBUILD_HOLD=1: every pipeline built is held to the end and the card memory in use
+    // ONYX_PREBUILD_HOLD=1: every pipeline built is held to the end and the card memory in use
     // is read before and after (what the driver keeps on the card per pipeline the game holds).
-    let hold = std::env::var("VICTORY_PREBUILD_HOLD").as_deref() == Ok("1");
+    let hold = std::env::var("ONYX_PREBUILD_HOLD").as_deref() == Ok("1");
     let held_now: Mutex<Vec<ID3D12PipelineState>> = Mutex::new(Vec::new());
     let card_before = card_in_use(dev);
     let t1 = std::time::Instant::now();

@@ -7,7 +7,7 @@ publish.workspace = true
 # The native Linux program: the crates that build for Linux so far, handed to `host`.
 # (`app` is the Windows program; it takes every crate.)
 [[bin]]
-name = "victory-linux"
+name = "onyx"
 path = "src/main.rs"
 
 [dependencies]

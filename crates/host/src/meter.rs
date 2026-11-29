@@ -356,7 +356,7 @@ pub(crate) fn start() {
 /// Write the scorecard: `<run>.score.json` and `.md` in the logs folder. Once.
 pub(crate) fn scorecard() {
     static WRITTEN: AtomicBool = AtomicBool::new(false);
-    let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
+    let Some(run) = std::env::var_os("ONYX_RUN") else { return };
     crate::stills::finish();
     let (fs, card_reports, secs, cpu) = match meter().as_ref() {
         Some(m) => (m.frames.clone(), m.card_reports, m.start.elapsed().as_secs_f64(), process_ms() - m.cpu0),

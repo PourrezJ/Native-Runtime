@@ -1,4 +1,4 @@
-//! The card contract (diag and test builds; `VICTORY_CONTRACTS=0` off): at device creation, what
+//! The card contract (diag and test builds; `ONYX_CONTRACTS=0` off): at device creation, what
 //! the card grants against what gfx and the translated programs assume. One line per assumption
 //! the card does not meet ("gfx: card contract: <what> needs <x>, the card gives <y>"), counted;
 //! one line with everything it was asked. Never a stop (gfx's own stops at their uses remain).

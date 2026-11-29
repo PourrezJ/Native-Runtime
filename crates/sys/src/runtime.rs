@@ -329,13 +329,13 @@ pub(crate) fn written(_provider: &str, iface: &str) -> Vec<(usize, usize)> {
     v
 }
 
-/// Not packaged (the fallback, VICTORY_PACKAGED=0): the game's content is its folder (G:), with
+/// Not packaged (the fallback, ONYX_PACKAGED=0): the game's content is its folder (G:), with
 /// no package store to ask for chunks or languages. The game takes false at two places and goes on (ANSWERS.tsv,
 /// XPackage slot 4). At one, it skips the package id and an install-progress monitor: nothing
 /// installs here. At the other, it skips the chunk-selector walk that picks its region and
 /// language flags, and keeps the build's defaults.
 ///
-/// `VICTORY_PACKAGED` (on unless `0`): packaged, as the old layer answered on its road into the
+/// `ONYX_PACKAGED` (on unless `0`): packaged, as the old layer answered on its road into the
 /// world (run oldcalls1, COUNTERPARTS.md): the game then asks for its package identifier, an
 /// installation monitor and its progress, and walks its chunk selectors, each answered as a
 /// complete install (crate::package). `0` is the fallback: not packaged, as above.
@@ -345,9 +345,9 @@ pub(crate) fn packaged_from(switch: Option<&str>) -> bool {
 }
 unsafe extern "win64" fn is_packaged(_this: usize) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| packaged_from(std::env::var("VICTORY_PACKAGED").ok().as_deref()));
+    let on = *ON.get_or_init(|| packaged_from(std::env::var("ONYX_PACKAGED").ok().as_deref()));
     if PACKAGED.hit() == 1 {
-        host::log!("sys: XPackageIsPackagedProcess: {}", if on { "yes, a complete install (VICTORY_PACKAGED; 0: not packaged)" } else { "no, the game's content is its folder (VICTORY_PACKAGED=0)" });
+        host::log!("sys: XPackageIsPackagedProcess: {}", if on { "yes, a complete install (ONYX_PACKAGED; 0: not packaged)" } else { "no, the game's content is its folder (ONYX_PACKAGED=0)" });
     }
     on
 }

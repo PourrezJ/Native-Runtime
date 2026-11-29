@@ -1,7 +1,7 @@
 //! (lane G) Two places where the engine's mesh form may differ from the console, run on WARP.
 //! - A console wave64 mesh program hands LDS from wave 0 to wave 1 across an `s_barrier` in each
 //!   arm of a branch on the wave index (s3[27:24]). The engine makes that branch a per-lane one
-//!   and each arm's barrier a full group barrier (`VICTORY_GROUP_SYNC` 2, the default): a
+//!   and each arm's barrier a full group barrier (`ONYX_GROUP_SYNC` 2, the default): a
 //!   barrier in divergent flow, which DXIL leaves undefined.
 //! - `v_readfirstlane` in a mesh program: a console wave may be two host waves of 32, so the
 //!   engine reads the lane's own value where that is the console wave's first lane's, and
@@ -73,7 +73,7 @@ fn lit_on_warp(ms: &HostShader) -> Result<usize, String> {
 }
 
 /// As [`lit_on_warp`], on WARP (`warp`) or the card (`Host::card`: "skipped: …" without
-/// `VICTORY_CARD=1`).
+/// `ONYX_CARD=1`).
 fn lit_on(ms: &HostShader, warp: bool) -> Result<usize, String> {
     if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
         v.validate(&mut ms.dxil.clone()).map_err(|e| format!("validator: {e}"))?;
@@ -149,7 +149,7 @@ fn tail(first: u32) -> Vec<u32> {
 /// Wave 0 computes the corners and writes them to LDS, then meets the barrier; wave 1 meets the
 /// barrier in the other arm, reads them and draws the triangle (vertices 64..66). As the console
 /// runs it, the triangle is the plain one. This checks the hand-off's data path only: WARP draws
-/// the same with `VICTORY_GROUP_SYNC` 0 and 1 (no group wait at all), so it cannot tell whether
+/// the same with `ONYX_GROUP_SYNC` 0 and 1 (no group wait at all), so it cannot tell whether
 /// barriers in divergent arms hold. That needs the card (lane G, 2026-11-28).
 /// What wave 0 writes to LDS for wave 1.
 #[derive(Clone, Copy, PartialEq)]
@@ -232,7 +232,7 @@ fn lds_handed_across_barriers_in_wave_index_arms() {
     assert_eq!(lit_on_warp(&handoff(Handoff::Zeros)), Ok(0));
     assert_eq!(lit_on_warp(&handoff(Handoff::Nothing)), Ok(0));
     let got = lit_on_warp(&handoff(Handoff::Corners));
-    eprintln!("LDS hand-off across wave-index barriers (VICTORY_GROUP_SYNC {}): {got:?} texels, the console's {want}", super::group_sync());
+    eprintln!("LDS hand-off across wave-index barriers (ONYX_GROUP_SYNC {}): {got:?} texels, the console's {want}", super::group_sync());
     assert_eq!(got, Ok(want));
 }
 
@@ -312,11 +312,11 @@ fn waterfall_programs() -> (HostShader, HostShader) {
     (ms, off)
 }
 
-/// CARD (`VICTORY_CARD=1`, for the orchestrator to schedule): the two mesh risks on the card's
+/// CARD (`ONYX_CARD=1`, for the orchestrator to schedule): the two mesh risks on the card's
 /// 32-lane waves, where a console wave64 is two host waves. (1) The LDS hand-off across
 /// `s_barrier`s in the arms of a branch on the wave index: WARP cannot tell whether such
 /// barriers hold (it draws the same with no group wait at all); the card hangs (no result in
-/// 60 s), draws wrong, or draws the console's triangle. Run it with `VICTORY_GROUP_SYNC` 2 (the
+/// 60 s), draws wrong, or draws the console's triangle. Run it with `ONYX_GROUP_SYNC` 2 (the
 /// default), then 1 and 0 to see which the card needs.
 #[test]
 fn card_lds_handed_across_barriers_in_wave_index_arms() {
@@ -331,11 +331,11 @@ fn card_lds_handed_across_barriers_in_wave_index_arms() {
     let got = lit_on(&handoff(Handoff::Corners), false);
     eprintln!("CARD: nothing handed over: {left:?} texels; zeros handed over: {zeros:?}");
     assert_eq!(zeros, Ok(0));
-    eprintln!("CARD: LDS hand-off across wave-index barriers (VICTORY_GROUP_SYNC {}): {got:?} texels, the console's {want}", super::group_sync());
+    eprintln!("CARD: LDS hand-off across wave-index barriers (ONYX_GROUP_SYNC {}): {got:?} texels, the console's {want}", super::group_sync());
     assert_eq!(got, Ok(want));
 }
 
-/// CARD (`VICTORY_CARD=1`): (2) a mesh program's waterfall over the lane number on the card's
+/// CARD (`ONYX_CARD=1`): (2) a mesh program's waterfall over the lane number on the card's
 /// 32-lane waves: each lane must end with its own number (the plain triangle), and the
 /// off-by-one control must miss it.
 #[test]
@@ -403,14 +403,14 @@ fn packed_halves_are_one_uint_row_of_the_console_dwords() {
     }
 }
 
-/// `VICTORY_MESHPAIRS=<xlate build's out folder>`: every made pair of its `meshpairs.tsv`,
-/// made again from the native cache's containers (`VICTORY_CACHE`), links: on WARP the mesh
+/// `ONYX_MESHPAIRS=<xlate build's out folder>`: every made pair of its `meshpairs.tsv`,
+/// made again from the native cache's containers (`ONYX_CACHE`), links: on WARP the mesh
 /// pipeline is created (D3D12 checks the mesh outputs against the pixel inputs); every input
 /// the pixel program declares is a mesh output of that name and register; a cut pixel program
 /// reads what the plain one reads, with the same user data and samplers.
 #[test]
 fn every_made_mesh_pair_links_on_warp() {
-    let Some(dir) = std::env::var_os("VICTORY_MESHPAIRS") else { return };
+    let Some(dir) = std::env::var_os("ONYX_MESHPAIRS") else { return };
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::path::PathBuf::from(dir);
     let cache = ::host::paths::cache_dir().join("shader").join("containers");
@@ -480,11 +480,11 @@ fn every_made_mesh_pair_links_on_warp() {
     assert!(bad.is_empty() && ok > 0);
 }
 
-/// `VICTORY_MESH_CENSUS=1`: per mesh program of the native cache, its `v_readfirstlane_b32`s and
+/// `ONYX_MESH_CENSUS=1`: per mesh program of the native cache, its `v_readfirstlane_b32`s and
 /// what wrote each one's source (the census behind the readfirstlane defect's reach).
 #[test]
 fn mesh_readfirstlane_census() {
-    if std::env::var_os("VICTORY_MESH_CENSUS").is_none() {
+    if std::env::var_os("ONYX_MESH_CENSUS").is_none() {
         return;
     }
     let dir = ::host::paths::cache_dir().join("shader");
@@ -573,11 +573,11 @@ fn a_primitive_naming_a_vertex_past_the_outputs_is_culled() {
     }
 }
 
-/// `VICTORY_MESH_CENSUS=1`: every mesh program of the native cache makes a compute twin that
+/// `ONYX_MESH_CENSUS=1`: every mesh program of the native cache makes a compute twin that
 /// dxil.dll takes.
 #[test]
 fn every_mesh_program_makes_a_valid_compute_twin() {
-    if std::env::var_os("VICTORY_MESH_CENSUS").is_none() {
+    if std::env::var_os("ONYX_MESH_CENSUS").is_none() {
         return;
     }
     let dir = ::host::paths::cache_dir().join("shader");
@@ -734,14 +734,14 @@ pub(super) fn group_once_blocks(p: &ir::Program) -> Vec<bool> {
     (0..n).map(|b| !reaches_end(Some(b)) && !in_cycle(b)).collect()
 }
 
-/// `VICTORY_MESH_CENSUS=1`: every `v_readfirstlane_b32` of every mesh program (by digest), by the
+/// `ONYX_MESH_CENSUS=1`: every `v_readfirstlane_b32` of every mesh program (by digest), by the
 /// engine's own analysis: a waterfall loop's read (the lane's own, exact); a value every lane of
 /// the console wave holds alike (`lane_uniform` in its mesh form); or one that differs between
 /// lanes, at a block the whole group passes once (`group_once_blocks`: a group exchange can go
 /// there) or elsewhere. Scene programs (`scratch\port\scene-programs.tsv`) counted apart.
 #[test]
 fn mesh_readfirstlane_by_uniformity() {
-    if std::env::var_os("VICTORY_MESH_CENSUS").is_none() {
+    if std::env::var_os("ONYX_MESH_CENSUS").is_none() {
         return;
     }
     let dir = ::host::paths::cache_dir().join("shader");
@@ -853,11 +853,11 @@ fn mesh_readfirstlane_by_uniformity() {
     }
 }
 
-/// `VICTORY_MESH_RFL=<layout hash>`: that mesh program's lane-varying first-lane reads, each with
+/// `ONYX_MESH_RFL=<layout hash>`: that mesh program's lane-varying first-lane reads, each with
 /// the chain of instructions that wrote its source (three deep).
 #[test]
 fn mesh_readfirstlane_sources() {
-    let Some(h) = std::env::var_os("VICTORY_MESH_RFL") else { return };
+    let Some(h) = std::env::var_os("ONYX_MESH_RFL") else { return };
     let dir = ::host::paths::cache_dir().join("shader");
     let c = std::fs::read(dir.join("containers").join(format!("{}.dxbc", h.to_string_lossy()))).unwrap();
     let c = Container::parse(&c).unwrap();
@@ -866,7 +866,7 @@ fn mesh_readfirstlane_sources() {
     let st = structure::structure(&p).unwrap();
     let lanes = super::lower::all_lane_blocks(&st).unwrap_or_else(|| vec![false; p.blocks.len()]);
     let alike = super::lower::lane_uniform(&p, &st, &lanes, None, true);
-    if std::env::var_os("VICTORY_MESH_FIRST_DEBUG").is_some() {
+    if std::env::var_os("ONYX_MESH_FIRST_DEBUG").is_some() {
         let bytes = std::fs::read(dir.join("containers").join(format!("{}.dxbc", h.to_string_lossy()))).unwrap();
         eprintln!("translate: {:?}; own set {:?}", crate::emit::translate(&bytes).err().map(|e| e.to_string()), super::lower::mesh_first_lane_own(&p, &st));
     }
@@ -875,8 +875,8 @@ fn mesh_readfirstlane_sources() {
     fn show(i: &ir::Inst) -> String {
         format!("{:#x} {} {:?}", i.machine.offset, i.name(), i.reads.iter().filter(|r| !matches!(r.0, ir::Reg::S(126 | 127))).map(|r| format!("{:?}={}", r.0, r.1.0)).collect::<Vec<_>>())
     }
-    // VICTORY_MESH_RFL_VAL=<id,id,..>: where each value comes from, four deep
-    for id in std::env::var("VICTORY_MESH_RFL_VAL").unwrap_or_default().split(',').filter_map(|x| x.parse::<u32>().ok()) {
+    // ONYX_MESH_RFL_VAL=<id,id,..>: where each value comes from, four deep
+    for id in std::env::var("ONYX_MESH_RFL_VAL").unwrap_or_default().split(',').filter_map(|x| x.parse::<u32>().ok()) {
         let mut frontier = vec![(ir::Value(id), 0usize)];
         while let Some((v, d)) = frontier.pop() {
             if d > 4 {
@@ -895,7 +895,7 @@ fn mesh_readfirstlane_sources() {
             }
         }
     }
-    if let Some(r) = std::env::var("VICTORY_MESH_RFL_AT").ok().and_then(|r| { let (a, b) = r.split_once('-')?; Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?)) }) {
+    if let Some(r) = std::env::var("ONYX_MESH_RFL_AT").ok().and_then(|r| { let (a, b) = r.split_once('-')?; Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?)) }) {
         for (bn, blk) in p.blocks.iter().enumerate() {
             for i in blk.insts.iter().filter(|i| (r.0..=r.1).contains(&i.machine.offset)) {
                 eprintln!("b{bn} all-lanes {} {} -> {:?} guard {:?}", lanes[bn], show(i), i.writes.iter().map(|w| w.0).collect::<Vec<_>>(), st.guards[bn][blk.insts.iter().position(|j| std::ptr::eq(j, i)).unwrap()].is_some());
@@ -910,7 +910,7 @@ fn mesh_readfirstlane_sources() {
         let once = group_once_blocks(&p);
         let bn = p.blocks.iter().position(|bb| bb.insts.iter().any(|j| std::ptr::eq(j, *i))).unwrap();
         let ii = p.blocks[bn].insts.iter().position(|j| std::ptr::eq(j, *i)).unwrap();
-        if super::lower::first_lane_own(&p, &st, bn, ii) || std::env::var_os("VICTORY_MESH_RFL_ALL").is_none() && super::lower::first_lane_descriptor(&p, bn, ii) {
+        if super::lower::first_lane_own(&p, &st, bn, ii) || std::env::var_os("ONYX_MESH_RFL_ALL").is_none() && super::lower::first_lane_descriptor(&p, bn, ii) {
             continue;
         }
         eprintln!(
@@ -956,15 +956,15 @@ fn mesh_readfirstlane_sources() {
     }
 }
 
-/// `VICTORY_MESH_COST_BY=1`: DXIL instructions the engine makes (before dead ones are dropped)
+/// `ONYX_MESH_COST_BY=1`: DXIL instructions the engine makes (before dead ones are dropped)
 /// per console instruction name, over every distinct mesh program of the native cache (by
-/// digest), on 8 threads; `VICTORY_MESH_SET=<file of 32-hex digests>` limits it to those.
+/// digest), on 8 threads; `ONYX_MESH_SET=<file of 32-hex digests>` limits it to those.
 #[test]
 fn mesh_dxil_by_console_instruction() {
-    if std::env::var_os("VICTORY_MESH_COST_BY").is_none() {
+    if std::env::var_os("ONYX_MESH_COST_BY").is_none() {
         return;
     }
-    let set: Option<std::collections::HashSet<String>> = std::env::var("VICTORY_MESH_SET")
+    let set: Option<std::collections::HashSet<String>> = std::env::var("ONYX_MESH_SET")
         .ok()
         .and_then(|f| std::fs::read_to_string(f).ok())
         .map(|s| s.split_whitespace().filter(|w| w.len() == 32).map(String::from).collect());
@@ -1026,12 +1026,12 @@ fn a_delayed_lds_hand_off_draws_the_plain_triangle_on_warp() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let want = expected();
     let got = lit_on_warp(&handoff(Handoff::Delayed));
-    eprintln!("delayed LDS hand-off (VICTORY_GROUP_SYNC {}): {got:?} texels, the console's {want}", super::group_sync());
+    eprintln!("delayed LDS hand-off (ONYX_GROUP_SYNC {}): {got:?} texels, the console's {want}", super::group_sync());
     assert_eq!(got, Ok(want));
 }
 
-/// CARD (`VICTORY_CARD=1`, for the orchestrator to schedule): the delayed hand-off on the card.
-/// With `VICTORY_GROUP_SYNC` 2 (the default) wave 1 waits at the barrier and draws the plain
+/// CARD (`ONYX_CARD=1`, for the orchestrator to schedule): the delayed hand-off on the card.
+/// With `ONYX_GROUP_SYNC` 2 (the default) wave 1 waits at the barrier and draws the plain
 /// triangle; with 0 (no group wait) it reads before wave 0's write lands and must not. Run it at
 /// 2, 1 and 0: 2 passing and 0 failing shows the barriers in the wave-index arms hold.
 #[test]
@@ -1042,15 +1042,15 @@ fn card_a_delayed_lds_hand_off_waits_at_the_barrier() {
         r => r.expect("the plain triangle draws on the card"),
     };
     let got = lit_on(&handoff(Handoff::Delayed), false);
-    eprintln!("CARD: delayed LDS hand-off (VICTORY_GROUP_SYNC {}): {got:?} texels, the console's {want}", super::group_sync());
+    eprintln!("CARD: delayed LDS hand-off (ONYX_GROUP_SYNC {}): {got:?} texels, the console's {want}", super::group_sync());
     assert_eq!(got, Ok(want));
 }
 
-/// `VICTORY_MESH_BARRIERS=1`: the barriers (dx.op.barrier and their modes) in the delayed
-/// hand-off's DXIL at this run's `VICTORY_GROUP_SYNC`, with the instruction before each.
+/// `ONYX_MESH_BARRIERS=1`: the barriers (dx.op.barrier and their modes) in the delayed
+/// hand-off's DXIL at this run's `ONYX_GROUP_SYNC`, with the instruction before each.
 #[test]
 fn delayed_hand_off_barriers() {
-    if std::env::var_os("VICTORY_MESH_BARRIERS").is_none() {
+    if std::env::var_os("ONYX_MESH_BARRIERS").is_none() {
         return;
     }
     let ms = handoff(Handoff::Delayed);

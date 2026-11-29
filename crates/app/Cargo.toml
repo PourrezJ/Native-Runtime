@@ -5,11 +5,11 @@ edition.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "victory-native"
+name = "onyx-win"
 path = "src/main.rs"
 
 [[bin]]
-name = "victory-prebuild"
+name = "onyx-prebuild"
 path = "src/prebuild.rs"
 
 [dependencies]

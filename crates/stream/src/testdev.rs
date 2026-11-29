@@ -7,11 +7,11 @@ use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 
-/// A WARP device, the debug layer on (`VICTORY_DEBUG_LAYER=0` leaves it off, as gfx's tests do).
+/// A WARP device, the debug layer on (`ONYX_DEBUG_LAYER=0` leaves it off, as gfx's tests do).
 pub(crate) fn warp() -> ID3D12Device {
     static LAYER: std::sync::Once = std::sync::Once::new();
     LAYER.call_once(|| unsafe {
-        if std::env::var("VICTORY_DEBUG_LAYER").as_deref() != Ok("0") {
+        if std::env::var("ONYX_DEBUG_LAYER").as_deref() != Ok("0") {
             let mut d: Option<ID3D12Debug> = None;
             D3D12GetDebugInterface(&mut d).expect("the debug layer (the Graphics Tools feature)");
             d.unwrap().EnableDebugLayer();

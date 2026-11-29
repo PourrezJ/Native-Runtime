@@ -1,4 +1,4 @@
-//! Off by default (`VICTORY_MEM_RING=1`) and to be deleted: with the graphics heap on the card
+//! Off by default (`ONYX_MEM_RING=1`) and to be deleted: with the graphics heap on the card
 //! (`resources::graphics_heap_mapped`) nothing is copied per submission. It goes once a card
 //! run passes without it (audit C-2, with lane C).
 //!
@@ -134,10 +134,10 @@ pub fn chunk_handed(va: usize, len: usize) {
 /// exe: X-248): the pop returned a chunk record or 0; the chunk is at record + 0x10 and is
 /// [the chunk size word] bytes long (exe: X-249, X-250).
 pub(crate) unsafe extern "win64" fn chunk_popped(record: usize, _rcx: usize, _rdx: usize, _r8: usize, _r9: usize) {
-    // Off unless asked (VICTORY_MEM_RING=1): the graphics heap is one in-place home at the game's
+    // Off unless asked (ONYX_MEM_RING=1): the graphics heap is one in-place home at the game's
     // offsets (exe: X-416), which the card reads directly; the ring's places would be other addresses.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if record == 0 || !*ON.get_or_init(|| std::env::var("VICTORY_MEM_RING").as_deref() == Ok("1")) {
+    if record == 0 || !*ON.get_or_init(|| std::env::var("ONYX_MEM_RING").as_deref() == Ok("1")) {
         return;
     }
     static SIZE_AT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();

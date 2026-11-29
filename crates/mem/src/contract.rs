@@ -2,7 +2,7 @@
 //! at each memory call the live arguments and our answer are compared with what the game expects,
 //! the first few times each (row, call site) is seen; a mismatch is one log line naming the row,
 //! the site, what was expected and what was found, and a counter per row; never a stop. Diag and
-//! test builds only (`debug_assertions`), or `VICTORY_CONTRACTS=1`: no cost in release.
+//! test builds only (`debug_assertions`), or `ONYX_CONTRACTS=1`: no cost in release.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -12,7 +12,7 @@ const FIRST: u32 = 4;
 
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| cfg!(debug_assertions) || std::env::var("VICTORY_CONTRACTS").as_deref() == Ok("1"))
+    *ON.get_or_init(|| cfg!(debug_assertions) || std::env::var("ONYX_CONTRACTS").as_deref() == Ok("1"))
 }
 
 /// Whether row `row` at call site `site` is still within its first checks.

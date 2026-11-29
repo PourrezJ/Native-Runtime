@@ -4,7 +4,7 @@
 //! drop that request when the window is hidden (power throttling's timer-resolution flag).
 //! The log says what was granted.
 //!
-//! Diag builds (or `VICTORY_SLEEPS=1`) also count the game's `Sleep` calls, asked against
+//! Diag builds (or `ONYX_SLEEPS=1`) also count the game's `Sleep` calls, asked against
 //! actual time, for the per-second line: a game sleep is then told apart from a wait of ours.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,7 +45,7 @@ pub(crate) fn start() {
             fine as f64 / 1e4
         );
     }
-    let on = cfg!(debug_assertions) || std::env::var_os("VICTORY_SLEEPS").is_some_and(|v| v == "1");
+    let on = cfg!(debug_assertions) || std::env::var_os("ONYX_SLEEPS").is_some_and(|v| v == "1");
     CENSUS.store(on, Ordering::Relaxed);
 }
 

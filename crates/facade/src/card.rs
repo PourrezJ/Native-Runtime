@@ -40,7 +40,7 @@ pub(crate) const DXGI_ERROR_UNSUPPORTED: crate::core::HRESULT = crate::core::HRE
 /// Direct3D's line for heaps and buffers: 64 KiB.
 pub(crate) const LINE: u64 = 0x1_0000;
 
-/// The process's card, opened at the first ask (`VICTORY_VK_CARD` picks it, see `vk`); the
+/// The process's card, opened at the first ask (`ONYX_VK_CARD` picks it, see `vk`); the
 /// reason when there is none to open, the same at every ask.
 pub(crate) fn shared() -> std::result::Result<Arc<vk::Card>, String> {
     static CARD: OnceLock<std::result::Result<Arc<vk::Card>, String>> = OnceLock::new();

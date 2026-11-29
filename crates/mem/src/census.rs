@@ -1,10 +1,10 @@
 //! Gathering-run censuses (diag builds only; nothing is concluded from such a run's timing):
-//! - writers (`VICTORY_CENSUS_WRITERS=1`): every instruction that writes a range the card reads or
+//! - writers (`ONYX_CENSUS_WRITERS=1`): every instruction that writes a range the card reads or
 //!   we translate. The ranges are the game's GPU-visible regions by class (graphics heap parts,
 //!   the write-only pool and placeholder area with its upload pieces, the streaming window and
 //!   views, the card-read commits), and any range a higher crate names with `range` (gfx's view
 //!   table and its ring). Their pages are kept read-only; a write faults once.
-//! - objects (`VICTORY_CENSUS_OBJECTS=1`): every read and write inside the objects we hand the
+//! - objects (`ONYX_CENSUS_OBJECTS=1`): every read and write inside the objects we hand the
 //!   game. A crate makes an object's memory with `object` in this mode: its own state in
 //!   ordinary memory in front, the part the game reads in pages kept inaccessible. Offsets are
 //!   the game's, from the pointer it holds; one past the length still counts against the object,
@@ -55,7 +55,7 @@ fn switch(name: &str) -> bool {
 /// The writers census is on for the game's regions (diag builds).
 fn regions_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch("VICTORY_CENSUS_WRITERS"))
+    *ON.get_or_init(|| switch("ONYX_CENSUS_WRITERS"))
 }
 
 #[cfg(test)]
@@ -75,7 +75,7 @@ pub fn writers_on() -> bool {
 /// The object census is on (diag builds): make the objects handed to the game with `object`.
 pub fn objects_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch("VICTORY_CENSUS_OBJECTS")) || test_on()
+    *ON.get_or_init(|| switch("ONYX_CENSUS_OBJECTS")) || test_on()
 }
 
 /// What a closed page is: in a writer range (read-only) or object memory (no access).
@@ -98,7 +98,7 @@ static SPENT: Mutex<Option<HashMap<(&'static str, usize), u64>>> = Mutex::new(No
 static EXHAUSTED: RwLock<Vec<(&'static str, usize)>> = RwLock::new(Vec::new());
 
 /// Faults per (object kind, page) before that page of every object of the kind is let go
-/// (`VICTORY_CENSUS_OBJECT_BUDGET`, default 300): a hot field (a list's cursor, read on every
+/// (`ONYX_CENSUS_OBJECT_BUDGET`, default 300): a hot field (a list's cursor, read on every
 /// call) is measured and then costs nothing. Counts on such a page stop there: the report says so.
 fn budget() -> u64 {
     #[cfg(test)]
@@ -106,7 +106,7 @@ fn budget() -> u64 {
         return n;
     }
     static B: OnceLock<u64> = OnceLock::new();
-    *B.get_or_init(|| std::env::var("VICTORY_CENSUS_OBJECT_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(300))
+    *B.get_or_init(|| std::env::var("ONYX_CENSUS_OBJECT_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(300))
 }
 #[cfg(test)]
 static TEST_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -141,7 +141,7 @@ struct Writes {
     more_pages: bool,
 }
 
-/// Write faults per watched page before the page is let go (`VICTORY_CENSUS_WRITER_BUDGET`,
+/// Write faults per watched page before the page is let go (`ONYX_CENSUS_WRITER_BUDGET`,
 /// default 300). Protection is per page, so a page let go is no longer watched for any writer;
 /// rows that wrote one are marked. Faulting is the only way to learn the writing instruction: a
 /// write watch (`GetWriteWatch`) names dirty pages, not who wrote them, and hardware store
@@ -152,7 +152,7 @@ fn writer_budget() -> u64 {
         return n;
     }
     static B: OnceLock<u64> = OnceLock::new();
-    *B.get_or_init(|| std::env::var("VICTORY_CENSUS_WRITER_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(300))
+    *B.get_or_init(|| std::env::var("ONYX_CENSUS_WRITER_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(300))
 }
 #[cfg(test)]
 static TEST_WRITER_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -520,8 +520,8 @@ mod tests {
     fn writers_and_object_fields_are_written_out() {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         TEST_ON.store(true, std::sync::atomic::Ordering::Relaxed);
-        std::env::set_var("VICTORY_RUN", format!("census-test-{}", std::process::id()));
-        std::env::set_var("VICTORY_LOGS", std::env::temp_dir());
+        std::env::set_var("ONYX_RUN", format!("census-test-{}", std::process::id()));
+        std::env::set_var("ONYX_LOGS", std::env::temp_dir());
         let buf = unsafe { VirtualAlloc(None, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         range("test range", buf, 0x10000);
         site_a(buf + 0x10);
@@ -559,8 +559,8 @@ mod tests {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         TEST_ON.store(true, std::sync::atomic::Ordering::Relaxed);
         TEST_BUDGET.store(3, std::sync::atomic::Ordering::Relaxed);
-        std::env::set_var("VICTORY_RUN", format!("census-budget-{}", std::process::id()));
-        std::env::set_var("VICTORY_LOGS", std::env::temp_dir());
+        std::env::set_var("ONYX_RUN", format!("census-budget-{}", std::process::id()));
+        std::env::set_var("ONYX_LOGS", std::env::temp_dir());
         let o = object("budget test", 0, 0, 0x40).unwrap() as usize;
         for _ in 0..3 {
             field(o + 0x8); // the third spends the budget
@@ -586,8 +586,8 @@ mod tests {
         let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         TEST_ON.store(true, std::sync::atomic::Ordering::Relaxed);
         TEST_WRITER_BUDGET.store(3, std::sync::atomic::Ordering::Relaxed);
-        std::env::set_var("VICTORY_RUN", format!("census-wbudget-{}", std::process::id()));
-        std::env::set_var("VICTORY_LOGS", std::env::temp_dir());
+        std::env::set_var("ONYX_RUN", format!("census-wbudget-{}", std::process::id()));
+        std::env::set_var("ONYX_LOGS", std::env::temp_dir());
         let buf = unsafe { VirtualAlloc(None, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         range("budget range", buf, 0x10000);
         for _ in 0..5 {

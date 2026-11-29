@@ -1,4 +1,4 @@
-//! A measuring switch (`VICTORY_MEM_WATCH=1`): how much the processor reads and writes the
+//! A measuring switch (`ONYX_MEM_WATCH=1`): how much the processor reads and writes the
 //! graphics heap's three parts the card reads as one buffer (tables and constants,
 //! write-combined, cached; exe: X-416), per frame, split by who: the game's own code, ours, or
 //! anything else (drivers, the system). An instrument, deleted once a run has named each reader:
@@ -15,7 +15,7 @@
 //! the carry's own reads are not counted and the range stays watched on the card: re-armed each
 //! second as a whole. If Windows will not change the protection of the card heap's mapping the
 //! watch cannot see it, and says so (a counter and one log line) instead of reading 0; then the
-//! fallback run (`VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0`) measures the same processor accesses in
+//! fallback run (`ONYX_MEM_GRAPHICS_HEAP_ON_CARD=0`) measures the same processor accesses in
 //! PC memory, since where the bytes live does not change what the game reads.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -44,7 +44,7 @@ static CARD_BLIND: host::Counter = host::Counter::new("mem: watch: card-memory r
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_MEM_WATCH").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("ONYX_MEM_WATCH").as_deref() == Ok("1"))
 }
 
 /// After each map: watch what landed in the three parts.
@@ -98,7 +98,7 @@ pub(crate) fn moved(va: usize, len: usize) {
 
 fn arm_card(va: usize, len: usize) {
     if !protect(va, len, PAGE_NOACCESS) && CARD_BLIND.hit() == 1 {
-        host::log!("mem: watch: Windows would not protect the card heap at {va:#x} ({} MiB): {:?}; this range is not watched (read its accesses with VICTORY_MEM_GRAPHICS_HEAP_ON_CARD=0)", len >> 20, unsafe { windows::Win32::Foundation::GetLastError() });
+        host::log!("mem: watch: Windows would not protect the card heap at {va:#x} ({} MiB): {:?}; this range is not watched (read its accesses with ONYX_MEM_GRAPHICS_HEAP_ON_CARD=0)", len >> 20, unsafe { windows::Win32::Foundation::GetLastError() });
     }
 }
 

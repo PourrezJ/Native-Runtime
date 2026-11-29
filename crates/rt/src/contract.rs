@@ -1,6 +1,6 @@
 //! The contract checks of the builder's calls (lane F, `scratch\port\contracts\f.md` part A): what
 //! the game passes, against what the console's builder takes and what our answer handles. On in
-//! diag and test builds (`VICTORY_CONTRACT=0` turns them off), off in release. Each kind is
+//! diag and test builds (`ONYX_CONTRACT=0` turns them off), off in release. Each kind is
 //! reported the first time each shape is seen: counted ("rt: contract: ..."), logged once with
 //! what was expected and what was found. Never a stop.
 
@@ -50,7 +50,7 @@ fn counter(k: Kind) -> &'static host::Counter {
 /// The checks run.
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| (cfg!(debug_assertions) || cfg!(test)) && std::env::var("VICTORY_CONTRACT").as_deref() != Ok("0"))
+    *ON.get_or_init(|| (cfg!(debug_assertions) || cfg!(test)) && std::env::var("ONYX_CONTRACT").as_deref() != Ok("0"))
 }
 
 /// (kind, shape) pairs already reported; cleared at 2^16.

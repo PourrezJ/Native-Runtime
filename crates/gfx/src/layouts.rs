@@ -36,9 +36,9 @@
 //! their before-layouts per subresource from the submitted layouts and return each one; one out of
 //! the undefined layout comes back in the common layout, recorded.
 //!
-//! The whole model is behind one switch, `VICTORY_LAYOUTS` (`on`), **on by default** since lane
+//! The whole model is behind one switch, `ONYX_LAYOUTS` (`on`), **on by default** since lane
 //! S's round 3h (runs 25, 26, 29, 30 with it on: no Direct3D error; run 24 off: 1334 x20, the
-//! game's own depth class). `VICTORY_LAYOUTS=0` is the fallback: gfx and stream send what they
+//! game's own depth class). `ONYX_LAYOUTS=0` is the fallback: gfx and stream send what they
 //! sent before it (run 1): no fix-ups or moves, the game's legacy texture
 //! transitions legacy, textures made by slot 27 in their legacy state, the whole-texture layout
 //! of the game's last barrier recorded at record time, the old present and read-back barriers,
@@ -54,10 +54,10 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 const UNDEF: u32 = u32::MAX;
 
-/// Whether the model is on: unless `VICTORY_LAYOUTS=0` (read once).
+/// Whether the model is on: unless `ONYX_LAYOUTS=0` (read once).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_LAYOUTS").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("ONYX_LAYOUTS").as_deref() != Ok("0"))
 }
 /// Subresources whose layout in the layer the model cannot tell (touched by two queues in an order
 /// the layer may take otherwise): no fix-up for them.
@@ -373,10 +373,10 @@ pub(crate) fn fixup(queue: &ID3D12CommandQueue, ty: D3D12_COMMAND_LIST_TYPE, pc:
     this_device();
     let rec = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(pc as usize)).cloned())?;
     let qk = queue.as_raw() as usize;
-    // `VICTORY_LAYOUT_FIXUPS=0`: the model still follows the layouts, but sends no fix-up and no
+    // `ONYX_LAYOUT_FIXUPS=0`: the model still follows the layouts, but sends no fix-up and no
     // move (the game's own barriers alone, as before the model), for a card run to compare.
     static FIXUPS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let off = !*FIXUPS_ON.get_or_init(|| std::env::var("VICTORY_LAYOUT_FIXUPS").as_deref() != Ok("0"));
+    let off = !*FIXUPS_ON.get_or_init(|| std::env::var("ONYX_LAYOUT_FIXUPS").as_deref() != Ok("0"));
     let held = held(qk) || off;
     if held {
         HELD.hit();

@@ -5,7 +5,7 @@
 //!
 //! The card is opened here with `ash` (re-exported by `crates/vk`) and not through `vk::Card`,
 //! whose device turns on no descriptor indexing: these programs read the view heap as arrays of
-//! descriptors (set 2). `VICTORY_VK_CARD=<part of a name>` picks the card as `vk` does; unset,
+//! descriptors (set 2). `ONYX_VK_CARD=<part of a name>` picks the card as `vk` does; unset,
 //! the software renderer (llvmpipe) where there is one. With no Vulkan, or a card without the
 //! features, each test says so and checks nothing on the card.
 //!
@@ -52,7 +52,7 @@ fn gpu() -> Result<Gpu, String> {
         let instance = entry.create_instance(&v::InstanceCreateInfo::default().application_info(&app), None).map_err(|e| format!("instance: {e:?}"))?;
         let cards = instance.enumerate_physical_devices().map_err(|e| format!("cards: {e:?}"))?;
         let name_of = |p: v::PhysicalDevice| instance.get_physical_device_properties(p).device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
-        let want = std::env::var("VICTORY_VK_CARD").ok().unwrap_or_else(|| "llvmpipe".into()).to_lowercase();
+        let want = std::env::var("ONYX_VK_CARD").ok().unwrap_or_else(|| "llvmpipe".into()).to_lowercase();
         let Some(&physical) = cards.iter().find(|&&p| name_of(p).to_lowercase().contains(&want)).or(cards.first()) else {
             instance.destroy_instance(None);
             return Err("no Vulkan card".into());

@@ -1,4 +1,4 @@
-//! (lane I2, diag) `VICTORY_WATCH_RANGE=<hex address>,<bytes>[;<hex address>,<bytes>...]`: the
+//! (lane I2, diag) `ONYX_WATCH_RANGE=<hex address>,<bytes>[;<hex address>,<bytes>...]`: the
 //! card bisect of a game record block.
 //!
 //! On every direct and compute list, before every draw, dispatch, mesh dispatch, indirect call
@@ -11,7 +11,7 @@
 //! Each list's submission is kept (queue, the fence value signalled after it, its place there).
 //! The stall report (once a present) walks the lists in submission order and prints every change:
 //! the list (its name, as the stall lines print it), its type, queue and value, the call index,
-//! the call's kind, pipeline and programs (as the pass records name them, `VICTORY_PASS_TIMES`),
+//! the call's kind, pipeline and programs (as the pass records name them, `ONYX_PASS_TIMES`),
 //! the present, and the words that changed (old -> new). A list's first words are compared with
 //! the last words of the list before it on the same queue: a change there is another queue's
 //! list, the processor, or ours. Then where the card stopped copying (the first slot still
@@ -19,7 +19,7 @@
 //! at a list's close have a slot of their own; our other deliveries (copy outs, stream
 //! write-backs) are not in a game list, so they show as a change between lists.
 //!
-//! `VICTORY_WATCH_RANGE_LIGHT=1`: the light form, which adds no sync inside any game list. After
+//! `ONYX_WATCH_RANGE_LIGHT=1`: the light form, which adds no sync inside any game list. After
 //! each ExecuteCommandLists of a game submission (sched.rs `execute`), a list of ours on the same
 //! queue, in an ExecuteCommandLists of its own, copies each range once: the words as that queue
 //! left them after its submission's lists (an ExecuteCommandLists' end orders what follows on its
@@ -28,7 +28,7 @@
 //! between. A cell signal after that submission waits for the copy too (a short delay, no order
 //! changed). The per-call copies are then off.
 //!
-//! `VICTORY_WATCH_RECORDS=dispatch` (or `=all`): the light form over every indirect call's
+//! `ONYX_WATCH_RECORDS=dispatch` (or `=all`): the light form over every indirect call's
 //! argument record instead of one block. Each dispatch's (or, with `all`, every indirect call's)
 //! record names its `BLOCK`-byte block of its argument buffer at recording (indirect.rs); after
 //! each submission, every block used in the last `LIVE_PRESENTS` presents is copied once, as
@@ -38,7 +38,7 @@
 //!
 //! The home is the game's own memory under the address, opened for the card if it is not yet
 //! (`mem::home_covering`, for a read), so a range in the write-only pool kept in PC memory
-//! (`VICTORY_MEM_POOL_IN_PC=1`) is copied too. One line at the first resolution says where.
+//! (`ONYX_MEM_POOL_IN_PC=1`) is copied too. One line at the first resolution says where.
 //!
 //! What it changes: the per-call barriers order every call of every list it watches, and the
 //! copies read the home as a copy source (states.rs), so a list that only reads the home may end
@@ -72,7 +72,7 @@ const LINES: usize = 160;
 const SHOWN: usize = 12;
 /// The light form's lists in flight a queue (more: that copy is left out, counted).
 const LIGHT_LISTS: usize = 256;
-/// `VICTORY_WATCH_RECORDS`: a record's block (bytes), how long a block is copied after its last
+/// `ONYX_WATCH_RECORDS`: a record's block (bytes), how long a block is copied after its last
 /// use (presents), and at most this many blocks a run (ids are not reused).
 const BLOCK: u64 = 256;
 const LIVE_PRESENTS: u64 = 8;
@@ -80,7 +80,7 @@ const MAX_BLOCKS: usize = 4096;
 /// At most this many lines a record in one stall report (the last ones).
 const RECORD_LINES: usize = 48;
 
-static SNAPS: host::Counter = host::Counter::new("gfx: watched ranges copied by the card (VICTORY_WATCH_RANGE)");
+static SNAPS: host::Counter = host::Counter::new("gfx: watched ranges copied by the card (ONYX_WATCH_RANGE)");
 static LIGHT_SKIPPED: host::Counter = host::Counter::new("gfx: watch range light copies left out (256 of ours in flight on the queue)");
 static BLOCKS_LEFT: host::Counter = host::Counter::new("gfx: watch records: record blocks not watched (4,096 a run already)");
 
@@ -91,7 +91,7 @@ fn ranges() -> &'static [(u64, u64)] {
     if let Some(r) = TEST.lock().unwrap().as_ref() {
         return Box::leak(r.clone().into_boxed_slice());
     }
-    R.get_or_init(|| std::env::var("VICTORY_WATCH_RANGE").map(|v| parse(&v)).unwrap_or_default())
+    R.get_or_init(|| std::env::var("ONYX_WATCH_RANGE").map(|v| parse(&v)).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -102,14 +102,14 @@ static TEST_LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 #[cfg(test)]
 static TEST_RECORDS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// `VICTORY_WATCH_RECORDS`: 0 off, 1 every indirect call's record, 2 dispatches' only.
+/// `ONYX_WATCH_RECORDS`: 0 off, 1 every indirect call's record, 2 dispatches' only.
 fn records_mode() -> u8 {
     #[cfg(test)]
     return TEST_RECORDS.load(Relaxed);
     #[cfg(not(test))]
     {
         static M: OnceLock<u8> = OnceLock::new();
-        *M.get_or_init(|| match std::env::var("VICTORY_WATCH_RECORDS").as_deref() {
+        *M.get_or_init(|| match std::env::var("ONYX_WATCH_RECORDS").as_deref() {
             Ok("all") | Ok("1") => 1,
             Ok("dispatch") => 2,
             _ => 0,
@@ -117,14 +117,14 @@ fn records_mode() -> u8 {
     }
 }
 
-/// `VICTORY_WATCH_RANGE_LIGHT=1`: one copy after each submission, none inside game lists.
+/// `ONYX_WATCH_RANGE_LIGHT=1`: one copy after each submission, none inside game lists.
 fn light() -> bool {
     #[cfg(test)]
     return TEST_LIGHT.load(Relaxed);
     #[cfg(not(test))]
     {
         static L: OnceLock<bool> = OnceLock::new();
-        *L.get_or_init(|| std::env::var("VICTORY_WATCH_RANGE_LIGHT").as_deref() == Ok("1"))
+        *L.get_or_init(|| std::env::var("ONYX_WATCH_RANGE_LIGHT").as_deref() == Ok("1"))
     }
 }
 
@@ -610,7 +610,7 @@ pub(crate) fn lines() -> Vec<String> {
     out
 }
 
-/// `VICTORY_WATCH_RECORDS`: the record at byte `off` of its argument buffer (the stall's last
+/// `ONYX_WATCH_RECORDS`: the record at byte `off` of its argument buffer (the stall's last
 /// begun call): its 8 words as each copy after a submission saw them, where they changed.
 pub(crate) fn record_lines(off: u64) -> Vec<String> {
     let mut out = Vec::new();
@@ -684,7 +684,7 @@ pub(crate) mod tests {
     use crate::passes::tests::compute;
     use crate::{wrap, Kind, List};
 
-    /// (for argcensus's test, which drives the game's slot 61 and submit) `VICTORY_WATCH_RECORDS`
+    /// (for argcensus's test, which drives the game's slot 61 and submit) `ONYX_WATCH_RECORDS`
     /// as `m` (0 off, 2 dispatch), from a fresh state.
     pub(crate) fn records_on(m: u8) {
         *STATE.lock().unwrap() = None;
@@ -807,7 +807,7 @@ pub(crate) mod tests {
         drop(heap);
     }
 
-    /// `VICTORY_WATCH_RECORDS=dispatch`: a dispatch's record block copied after each submission;
+    /// `ONYX_WATCH_RECORDS=dispatch`: a dispatch's record block copied after each submission;
     /// the record's words as each copy saw them, where they changed, with queue and value; a draw's
     /// record (not a dispatch) not watched.
     #[test]

@@ -1,7 +1,7 @@
 //! Views made once, as a PC renderer makes them: each distinct (kind, resource, description) is
 //! created once into a processor-only heap of ours and copied to wherever the game writes it
 //! after that. A copy costs a small fraction of a create (the load probe: 0.04 us against
-//! 1.8 us on the software renderer). `VICTORY_VIEW_CACHE=0` makes every view directly instead.
+//! 1.8 us on the software renderer). `ONYX_VIEW_CACHE=0` makes every view directly instead.
 //!
 //! An entry holds a reference on its resources, so their addresses cannot be reused under it.
 //! Every 64 presents the entries whose resources only the cache still holds, and those not used
@@ -46,7 +46,7 @@ static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VIEW_CACHE").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("ONYX_VIEW_CACHE").as_deref() != Ok("0"))
 }
 
 fn words<T>(d: Option<&T>) -> [u64; 5] {

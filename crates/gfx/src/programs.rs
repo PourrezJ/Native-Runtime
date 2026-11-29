@@ -5,7 +5,7 @@
 //! signature and each stage's converted program, and makes the pipeline.
 //!
 //! A stage whose program is not converted yet is a named stop. Diag builds have one other path
-//! (the orchestrator's decision, 2026-11-27): with `VICTORY_MISSING_PROGRAMS=skip` the pipeline is
+//! (the orchestrator's decision, 2026-11-27): with `ONYX_MISSING_PROGRAMS=skip` the pipeline is
 //! a game object with no real pipeline behind it, valid for every other call, and the draws and
 //! dispatches made with it are skipped, counted per frame and in total. Each missing program is
 //! written once, in order of first use with its use counts, to `<run>.missing-programs.tsv`:
@@ -93,13 +93,13 @@ pub(crate) static SKIPPED_DISPATCHES: host::Counter = host::Counter::new("gfx: d
 
 /// A pipeline lacking a program or refused is made with no real pipeline and its draws skipped
 /// (counted): always in a run (the owner's bar: nothing of ours ends a run); a stop with
-/// `VICTORY_STRICT=1` and in the unit tests, unless `VICTORY_MISSING_PROGRAMS=skip`.
+/// `ONYX_STRICT=1` and in the unit tests, unless `ONYX_MISSING_PROGRAMS=skip`.
 pub(crate) fn skip_missing() -> bool {
     if cfg!(test) {
-        return std::env::var("VICTORY_MISSING_PROGRAMS").is_ok_and(|v| v == "skip");
+        return std::env::var("ONYX_MISSING_PROGRAMS").is_ok_and(|v| v == "skip");
     }
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("VICTORY_MISSING_PROGRAMS").is_ok_and(|v| v == "skip") || !host::strict())
+    *S.get_or_init(|| std::env::var("ONYX_MISSING_PROGRAMS").is_ok_and(|v| v == "skip") || !host::strict())
 }
 
 /// The converted program for a stage's container (lane D's cache, keyed by the container's HASH).
@@ -110,7 +110,7 @@ fn converted(container: &[u8]) -> Option<std::sync::Arc<[u8]>> {
 
 /// The converted programs and gfx's binds must agree on constants (lane D): the cache's index
 /// says `constants=real` in its first line when its programs read `cbuffer`s, and gfx binds real
-/// constant buffers only under `VICTORY_REAL_CONSTANTS=1`. A mismatch is a named stop, once.
+/// constant buffers only under `ONYX_REAL_CONSTANTS=1`. A mismatch is a named stop, once.
 fn cache_matches_constants() {
     static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     DONE.get_or_init(|| {
@@ -132,8 +132,8 @@ fn cache_matches_constants() {
             host::stop!("gfx: the shader cache reads static samplers by register, gfx gives them from the sampler heap (convert again)", ());
         }
         if cache_real != crate::real_constants() {
-            host::log!("gfx: the shader cache's programs read constants as {} ({}), gfx binds them as {} (VICTORY_REAL_CONSTANTS)", if cache_real { "real constant buffers" } else { "raw views" }, index.display(), if crate::real_constants() { "real constant buffers" } else { "raw views" });
-            host::stop!("gfx: the shader cache and gfx's constant-buffer form disagree (convert again, or set VICTORY_REAL_CONSTANTS to match)", ());
+            host::log!("gfx: the shader cache's programs read constants as {} ({}), gfx binds them as {} (ONYX_REAL_CONSTANTS)", if cache_real { "real constant buffers" } else { "raw views" }, index.display(), if crate::real_constants() { "real constant buffers" } else { "raw views" });
+            host::stop!("gfx: the shader cache and gfx's constant-buffer form disagree (convert again, or set ONYX_REAL_CONSTANTS to match)", ());
         }
     });
 }
@@ -173,7 +173,7 @@ fn hex(d: &[u8]) -> String {
 
 /// Write the work list: `<run>.missing-programs.tsv`, in order of first use.
 fn write_list(m: &[Missing]) {
-    let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
+    let Some(run) = std::env::var_os("ONYX_RUN") else { return };
     let mut text = String::from("order\tstage\tcontainer_digest\tcontainer_bytes\tfirst_pipeline\tpipelines\tdraws_skipped\tcache_key\tcontainer_hash\trefused\trefusal\n");
     for (i, x) in m.iter().enumerate() {
         text += &format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", i + 1, x.stage, hex(&x.digest), x.bytes, x.first_pipeline, x.pipelines, x.draws, x.key, x.hash, x.refused, x.reason.replace(['\t', '\n'], " "));
@@ -257,7 +257,7 @@ pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut 
         let (p, len) = (word(&s, off + 8) as usize, word(&s, off + 16) as usize);
         (p != 0 && len != 0).then(|| (off, stage, unsafe { std::slice::from_raw_parts(p as *const u8, len) }))
     }).collect();
-    // VICTORY_SHADERS=engine: every stage's engine program and the engine root signature
+    // ONYX_SHADERS=engine: every stage's engine program and the engine root signature
     // (engine.rs); the lifter's cache is not read.
     let mut fade = None;
     let engine = if crate::engine::on() {
@@ -273,7 +273,7 @@ pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut 
                     host::log!("gfx: pipeline {n}: {why}");
                 }
                 if !skip_missing() {
-                    host::stop!("gfx: a pipeline whose programs the engine does not have (diag: VICTORY_MISSING_PROGRAMS=skip)", ());
+                    host::stop!("gfx: a pipeline whose programs the engine does not have (diag: ONYX_MISSING_PROGRAMS=skip)", ());
                 }
                 return Err(record(n, &every, Some(why)));
             }
@@ -304,7 +304,7 @@ pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut 
             for (stage, d, len, _) in &lacks {
                 host::log!("gfx: pipeline {n}: {stage} program not converted (container {}, {len} bytes)", hex(d));
             }
-            host::stop!("gfx: a pipeline whose program is not converted yet (diag: VICTORY_MISSING_PROGRAMS=skip)", ());
+            host::stop!("gfx: a pipeline whose program is not converted yet (diag: ONYX_MISSING_PROGRAMS=skip)", ());
         }
         MISSING_PIPELINES.hit();
         host::meter::count("gfx: pipelines with a program missing", 1, false);
@@ -449,7 +449,7 @@ fn write_description(text: String) {
     let key = h.finish();
     let mut g = DESCRIBED.lock().unwrap();
     let (seen, file) = g.get_or_insert_with(|| {
-        let f = std::env::var_os("VICTORY_RUN").and_then(|run| {
+        let f = std::env::var_os("ONYX_RUN").and_then(|run| {
             let mut p = host::paths::logs_dir().join(run);
             p.as_mut_os_string().push(".pipelines.tsv");
             let mut f = std::fs::File::create(&p).ok()?;
@@ -548,7 +548,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
     LAST.set(n);
     describe_compute(n, cs, root_key);
     let entry = [("CS", digest(cs), cs.len(), cs)];
-    // VICTORY_SHADERS=engine: the engine program and its root signature (engine.rs).
+    // ONYX_SHADERS=engine: the engine program and its root signature (engine.rs).
     if crate::engine::on() {
         let made = crate::engine::compute(dev, cs).and_then(|(root, layout, dxil)| {
             let d = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -580,7 +580,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
                     host::log!("gfx: compute pipeline {n}: {why}");
                 }
                 if !skip_missing() {
-                    host::stop!("gfx: a compute pipeline whose engine program is missing or refused (diag: VICTORY_MISSING_PROGRAMS=skip)", ());
+                    host::stop!("gfx: a compute pipeline whose engine program is missing or refused (diag: ONYX_MISSING_PROGRAMS=skip)", ());
                 }
                 Err(record(n, &entry, Some(why)))
             }
@@ -589,7 +589,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
     let Some(dxil) = converted(cs) else {
         if !skip_missing() {
             host::log!("gfx: compute pipeline {n}: CS program not converted (container {}, {} bytes)", hex(&digest(cs)), cs.len());
-            host::stop!("gfx: a pipeline whose program is not converted yet (diag: VICTORY_MISSING_PROGRAMS=skip)", ());
+            host::stop!("gfx: a pipeline whose program is not converted yet (diag: ONYX_MISSING_PROGRAMS=skip)", ());
         }
         MISSING_PIPELINES.hit();
         host::meter::count("gfx: pipelines with a program missing", 1, false);

@@ -1,4 +1,4 @@
-//! (lane I2) Diag `VICTORY_WATCH_PROGRAM=<key>[,<key>...]` (diag and test builds only): at each
+//! (lane I2) Diag `ONYX_WATCH_PROGRAM=<key>[,<key>...]` (diag and test builds only): at each
 //! engine draw or dispatch of a watched program (its cache key, as pipeline-uses.tsv names it), the
 //! title address and byte count of every table entry its bind file says it reads, and its root
 //! constants, are kept (the last use per program and set of addresses: an instance). The stall
@@ -71,7 +71,7 @@ pub(crate) fn keys() -> &'static [String] {
         if !cfg!(debug_assertions) {
             return Vec::new();
         }
-        std::env::var("VICTORY_WATCH_PROGRAM").map(|v| v.split(',').map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty()).collect()).unwrap_or_default()
+        std::env::var("ONYX_WATCH_PROGRAM").map(|v| v.split(',').map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty()).collect()).unwrap_or_default()
     })
 }
 
@@ -88,7 +88,7 @@ struct Backs {
 }
 unsafe impl Send for Backs {}
 static BACKS: Mutex<Option<Backs>> = Mutex::new(None);
-static CARD_COPIES: host::Counter = host::Counter::new("gfx: watched entries in card memory the card copied for the watch (VICTORY_WATCH_PROGRAM)");
+static CARD_COPIES: host::Counter = host::Counter::new("gfx: watched entries in card memory the card copied for the watch (ONYX_WATCH_PROGRAM)");
 
 /// The read-back for `key` of at least `bytes`.
 fn back(key: &str, dev: &ID3D12Device, bytes: u64) -> Option<ID3D12Resource> {

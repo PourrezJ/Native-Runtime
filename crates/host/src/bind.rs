@@ -116,10 +116,10 @@ static CENSUS: AtomicBool = AtomicBool::new(false);
 // Every thunk is `mov r11, <its Thunk>; jmp [rip]; <thunk_common>`. thunk_common keeps the
 // argument registers, asks first_touch where to go, and jumps there with them intact.
 std::arch::global_asm!(
-    ".globl victory_thunk_common",
+    ".globl onyx_thunk_common",
     ".p2align 4",
-    ".if {W}", ".seh_proc victory_thunk_common", ".endif",
-    "victory_thunk_common:",
+    ".if {W}", ".seh_proc onyx_thunk_common", ".endif",
+    "onyx_thunk_common:",
     "push rcx", ".if {W}", ".seh_pushreg rcx", ".endif", "push rdx", ".if {W}", ".seh_pushreg rdx", ".endif",
     "push r8", ".if {W}", ".seh_pushreg r8", ".endif", "push r9", ".if {W}", ".seh_pushreg r9", ".endif",
     "sub rsp, 0x68", ".if {W}", ".seh_stackalloc 0x68", ".endif",
@@ -139,7 +139,7 @@ std::arch::global_asm!(
     W = const (cfg!(windows) as u32),
 );
 extern "win64" {
-    fn victory_thunk_common();
+    fn onyx_thunk_common();
 }
 
 extern "win64" fn first_touch(t: &Thunk, ret: usize, regs: &[u64; 4]) -> usize {
@@ -181,7 +181,7 @@ pub(crate) fn make_thunk_as(dll: &str, name: &str, target: usize, slot: usize, m
     // ponytail: thunks live in read-write-execute pages so one can be added while others
     // run; a few hundred exist in a run (thousands with the listener).
     let info = Box::leak(Box::new(Thunk { dll: dll.into(), name: name.into(), target, slot, touched: AtomicBool::new(false), method }));
-    emit_thunk(info as *const Thunk as usize, victory_thunk_common as *const () as usize)
+    emit_thunk(info as *const Thunk as usize, onyx_thunk_common as *const () as usize)
 }
 
 /// A 24-byte thunk: `mov r11, info; jmp [rip]; common` (the listener's thunks too, and gfx's
@@ -698,7 +698,7 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
             let mut code = vec![0x49, 0xbb];
             code.extend(info.to_le_bytes());
             code.extend([0xff, 0x25, 0, 0, 0, 0]);
-            code.extend((victory_hook_common as *const () as u64).to_le_bytes());
+            code.extend((onyx_hook_common as *const () as u64).to_le_bytes());
             call_to(near_stub(img, &code))?
         } else if with == "inline-call" {
             // inline-call export reg...: code with no call in it is replaced by a call to the
@@ -726,7 +726,7 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
             let mut code = vec![0x41, 0x53, 0x49, 0xbb]; // push r11; mov r11, info
             code.extend(info.to_le_bytes());
             code.extend([0xff, 0x25, 0, 0, 0, 0]);
-            code.extend((victory_inline_common as *const () as u64).to_le_bytes());
+            code.extend((onyx_inline_common as *const () as u64).to_le_bytes());
             call_to(near_stub(img, &code))?
         } else if with == "jmp" {
             let to = site_export(&s.name)?;
@@ -760,15 +760,15 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
     n
 }
 
-// A call hook: `call victory_hook_common` with r11 = [original, dispatcher, n, hooks...].
+// A call hook: `call onyx_hook_common` with r11 = [original, dispatcher, n, hooks...].
 // It keeps the four argument registers, calls the original, then the dispatcher
 // (returned, rcx, rdx, r8, r9, info), and returns what the original returned. It has unwind
 // information, so exceptions pass it.
 std::arch::global_asm!(
-    ".globl victory_hook_common",
+    ".globl onyx_hook_common",
     ".p2align 4",
-    ".if {W}", ".seh_proc victory_hook_common", ".endif",
-    "victory_hook_common:",
+    ".if {W}", ".seh_proc onyx_hook_common", ".endif",
+    "onyx_hook_common:",
     "push rcx", ".if {W}", ".seh_pushreg rcx", ".endif", "push rdx", ".if {W}", ".seh_pushreg rdx", ".endif",
     "push r8", ".if {W}", ".seh_pushreg r8", ".endif", "push r9", ".if {W}", ".seh_pushreg r9", ".endif",
     "push r11", ".if {W}", ".seh_pushreg r11", ".endif",
@@ -793,7 +793,7 @@ std::arch::global_asm!(
     W = const (cfg!(windows) as u32),
 );
 
-/// The registers an inline call can pass, in the order victory_inline_common saves them
+/// The registers an inline call can pass, in the order onyx_inline_common saves them
 /// (lowest address first); rsp is the site's own.
 const SAVED: [&str; 17] = ["r15", "r14", "r13", "r12", "r10", "r9", "r8", "rdi", "rsi", "rbp", "rbx", "rdx", "rcx", "rax", "flags", "r11", "rsp"];
 
@@ -802,9 +802,9 @@ const SAVED: [&str; 17] = ["r15", "r14", "r13", "r12", "r10", "r9", "r8", "rdi",
 // extended state (x87, SSE, AVX) is saved with xsave, the export is called through
 // inline_dispatch, and everything is put back.
 std::arch::global_asm!(
-    ".globl victory_inline_common",
+    ".globl onyx_inline_common",
     ".p2align 4",
-    "victory_inline_common:",
+    "onyx_inline_common:",
     "pushfq",
     "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
     "push r8", "push r9", "push r10", "push r12", "push r13", "push r14", "push r15",
@@ -834,8 +834,8 @@ std::arch::global_asm!(
     d = sym inline_dispatch,
 );
 extern "win64" {
-    fn victory_hook_common();
-    fn victory_inline_common();
+    fn onyx_hook_common();
+    fn onyx_inline_common();
 }
 
 /// After a hooked call: each hook in order, as fn(returned, rcx, rdx, r8, r9).
@@ -849,7 +849,7 @@ extern "win64" fn hooks_after(ret: usize, a: usize, b: usize, c: usize, d: usize
     }
 }
 
-/// An inline call: the site's registers by index from where victory_inline_common saved them.
+/// An inline call: the site's registers by index from where onyx_inline_common saved them.
 extern "win64" fn inline_dispatch(info: *const usize, saved: *const usize) {
     type Call = unsafe extern "win64" fn(usize, usize, usize, usize);
     unsafe {
@@ -905,10 +905,10 @@ pub(crate) fn exe_export(name: &str) -> Option<usize> {
 
 pub(crate) fn run(tables: &[Exports]) -> ! {
     unsafe { std::ptr::read_volatile(&THREAD_NOTICE) };
-    let census = std::env::var("VICTORY_CENSUS").as_deref() == Ok("1");
-    let dry = std::env::var("VICTORY_DRY").as_deref() == Ok("1");
+    let census = std::env::var("ONYX_CENSUS").as_deref() == Ok("1");
+    let dry = std::env::var("ONYX_DRY").as_deref() == Ok("1");
     CENSUS.store(census, Ordering::Relaxed);
-    FILES.store(std::env::var("VICTORY_FILES").as_deref() == Ok("1"), Ordering::Relaxed);
+    FILES.store(std::env::var("ONYX_FILES").as_deref() == Ok("1"), Ordering::Relaxed);
     let exe = paths::exe();
     // The exe's range is reserved before anything else of size is allocated.
     let mut img = map_file(&exe).unwrap_or_else(|e| crate::stop_now(&format!("host: map: {e}")));
@@ -1303,7 +1303,7 @@ unsafe extern "win64" fn get_proc_address(m: usize, name: *const u8) -> usize {
 // Files. The console mounts the game's package read-only at G:; here that is the game's
 // folder. Every path the game hands the Win32 file functions is translated at the call, and
 // a write to G: is refused as the console refuses it (the owner's dump is never changed).
-// VICTORY_FILES=1 also logs every path with what Windows answered.
+// ONYX_FILES=1 also logs every path with what Windows answered.
 static FILES: AtomicBool = AtomicBool::new(false);
 static G_PATHS: crate::Counter = crate::Counter::new("host: G: paths translated to the game folder");
 static G_WRITES: crate::Counter = crate::Counter::new("host: writes to G: refused (read-only, as on the console)");
@@ -1364,7 +1364,7 @@ extern "win64" {
 fn ours(s: &str) -> bool {
     static ROOTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let roots = ROOTS.get_or_init(|| {
-        [paths::game_dir(), paths::storage_dir(), paths::cache_dir(), paths::logs_dir(), std::env::temp_dir().join("victory-t")]
+        [paths::game_dir(), paths::storage_dir(), paths::cache_dir(), paths::logs_dir(), std::env::temp_dir().join("onyx-t")]
             .iter()
             .map(|p| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase())
             .collect()
@@ -1392,7 +1392,7 @@ fn pc_path(p: *const u16) -> (Vec<u16>, bool) {
     }
     if drive && b[0].eq_ignore_ascii_case(&b'T') {
         // The console's temporary drive: a folder of ours.
-        let t = std::env::temp_dir().join("victory-t");
+        let t = std::env::temp_dir().join("onyx-t");
         if T_PATHS.hit() == 1 {
             let _ = std::fs::create_dir_all(&t);
             log!("host: T: (the console's temporary drive) is {}", t.display());
@@ -1411,7 +1411,7 @@ fn pc_path(p: *const u16) -> (Vec<u16>, bool) {
             if UNMAPPED.hit() == 1 {
                 log!("host: a path on an unmapped drive (first; the gathering run goes on, counted): {s}, from {}", crate::crash::callers(6));
             }
-            let mut pc = std::env::temp_dir().join("victory-t").join("unmapped-drive").into_os_string().to_string_lossy().into_owned();
+            let mut pc = std::env::temp_dir().join("onyx-t").join("unmapped-drive").into_os_string().to_string_lossy().into_owned();
             pc.push('\\');
             pc.push(b[0] as char);
             pc.push_str(&s[2..]);
@@ -1459,7 +1459,7 @@ unsafe extern "win64" fn create_file_w(p: *const u16, access: u32, share: u32, s
     h
 }
 
-// The game's Windows file reads (VICTORY_ARCHIVE_LOG: archives' reads logged; otherwise passed
+// The game's Windows file reads (ONYX_ARCHIVE_LOG: archives' reads logged; otherwise passed
 // straight on). An overlapped read names its offset in the OVERLAPPED; a plain one reads at the
 // file's position.
 unsafe extern "win64" fn read_file(h: isize, buf: *mut u8, n: u32, read: *mut u32, ov: *mut [u32; 8]) -> i32 {
@@ -1609,11 +1609,11 @@ const OEM_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\OEM";
 static PROFILE_KEY: u8 = 0;
 static PROFILE_ASKED: crate::Counter = crate::Counter::new("host: console profile asked (answered Series X)");
 
-/// 0x64, the Series X (the only profile runs are judged on). DIAGNOSTIC `VICTORY_SERIES_S=1`: 0x60,
+/// 0x64, the Series X (the only profile runs are judged on). DIAGNOSTIC `ONYX_SERIES_S=1`: 0x60,
 /// the smaller console (the exe's kind 6), to see what the game asks for there.
 fn console_mode() -> u32 {
     static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *M.get_or_init(|| if std::env::var("VICTORY_SERIES_S").as_deref() == Ok("1") { 0x60 } else { 0x64 })
+    *M.get_or_init(|| if std::env::var("ONYX_SERIES_S").as_deref() == Ok("1") { 0x60 } else { 0x64 })
 }
 
 fn profile_key() -> usize {
@@ -1641,7 +1641,7 @@ unsafe extern "win64" fn reg_query_value_ex_w(key: usize, name: *const u16, r: *
         return 2;
     }
     if PROFILE_ASKED.hit() == 1 {
-        log!("host: console profile asked: answered ConsoleMode {:#x} (0x64 Series X; 0x60 the smaller console, DIAGNOSTIC VICTORY_SERIES_S=1)", console_mode());
+        log!("host: console profile asked: answered ConsoleMode {:#x} (0x64 Series X; 0x60 the smaller console, DIAGNOSTIC ONYX_SERIES_S=1)", console_mode());
     }
     if !kind.is_null() {
         *kind = 4;
@@ -1673,7 +1673,7 @@ mod tests {
         let (g, on_g) = super::pc_path(w(r"G:\data\a.pak").as_ptr());
         assert!(on_g && text(g).ends_with(r"\data\a.pak"));
         let (t, on_g) = super::pc_path(w(r"T:\x.tmp").as_ptr());
-        assert!(!on_g && text(t) == std::env::temp_dir().join("victory-t").to_string_lossy() + r"\x.tmp");
+        assert!(!on_g && text(t) == std::env::temp_dir().join("onyx-t").to_string_lossy() + r"\x.tmp");
         let ours = super::paths::storage_dir().join("local").join("f.bin");
         assert!(super::ours(&ours.to_string_lossy().to_uppercase().replace('\\', "/")));
         assert!(!super::ours(r"E:\owners\files"));
@@ -1688,17 +1688,17 @@ mod tests {
         let _l = crate::listen::serial();
         let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let text = |v: Vec<u16>| String::from_utf16_lossy(&v[..v.len() - 1]);
-        std::env::set_var("VICTORY_UNWRITTEN", "continue");
+        std::env::set_var("ONYX_UNWRITTEN", "continue");
         let before = super::UNMAPPED.get();
         let (p, on_g) = super::pc_path(w(r"Q:\somewhere\x.exe").as_ptr());
-        std::env::remove_var("VICTORY_UNWRITTEN");
+        std::env::remove_var("ONYX_UNWRITTEN");
         let p = text(p);
         assert!(!on_g && p.ends_with(r"\unmapped-drive\Q\somewhere\x.exe") && super::ours(&p), "{p}");
         assert_eq!(super::UNMAPPED.get(), before + 1);
         assert!(!std::path::Path::new(&p).parent().unwrap().exists());
     }
 
-    /// VICTORY_ARCHIVE_LOG: an archive opened and read through the game's file calls is
+    /// ONYX_ARCHIVE_LOG: an archive opened and read through the game's file calls is
     /// tracked by its handle (offset, bytes, first bytes), and forgotten at its close; the
     /// calls answer as Windows does.
     #[test]
@@ -1718,8 +1718,8 @@ mod tests {
 
     #[test]
     fn archive_reads_are_logged_and_answered_as_windows_answers() {
-        std::env::set_var("VICTORY_ARCHIVE_LOG", "1");
-        let dir = std::env::temp_dir().join("victory-t").join("archlog-test");
+        std::env::set_var("ONYX_ARCHIVE_LOG", "1");
+        let dir = std::env::temp_dir().join("onyx-t").join("archlog-test");
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("t.rpf");
         std::fs::write(&f, b"RPF9 and the rest").unwrap();
@@ -1800,7 +1800,7 @@ mod tests {
     #[test]
     fn the_tls_stand_in_is_a_valid_dll_with_its_template() {
         let f = tls_dll(&[1, 2, 3], 16, 0x0050_0000);
-        let dir = std::env::temp_dir().join(format!("victory-tls-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("onyx-tls-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.dll");
         std::fs::write(&p, &f).unwrap();

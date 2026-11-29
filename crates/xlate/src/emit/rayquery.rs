@@ -1,6 +1,6 @@
 //! Ported from our own night base (batch-night 35337113 and later, its final state).
 //!
-//! Native ray tracing in the node test (`VICTORY_NATIVE_RT=1`, [`super::super::native_rt`]):
+//! Native ray tracing in the node test (`ONYX_NATIVE_RT=1`, [`super::super::native_rt`]):
 //! the marker nodes of the images the host writes at a structure's Dest ([`crate::nativert`])
 //! answered from the lane's inline `RayQuery` over the host's acceleration structure.
 //!
@@ -39,7 +39,7 @@ impl Lower<'_> {
             return q;
         }
         let entry = self.s.entry;
-        // (translator lane) VICTORY_RT_COMMIT: no forced flags; opaque geometry is the hardware's.
+        // (translator lane) ONYX_RT_COMMIT: no forced flags; opaque geometry is the hardware's.
         // (lane F) A program whose walks are queries, or with walks in plain form: no forced flags
         // either.
         let flags = if super::super::rt_commit_here() || super::super::rt_query_here() || super::super::rt_plain_here() { 0 } else { FORCE_NON_OPAQUE };
@@ -214,7 +214,7 @@ impl Lower<'_> {
             }
             return Ok(());
         }
-        // (translator lane) VICTORY_RT_COMMIT: the walk's trace at its entry
+        // (translator lane) ONYX_RT_COMMIT: the walk's trace at its entry
         // (`crate::rtverify::trace_stubs`): [node, node', descriptor 0-1, origin, direction, tmin,
         // extent, mask << 24]. Traced whenever its image is found; a ray the host cannot trace
         // gets one that meets nothing, so the walk's R start only ever Proceeds a traced query.
@@ -791,7 +791,7 @@ impl Lower<'_> {
         let trace = self.s.m.new_block();
         let commit_mode = super::super::rt_commit_here();
         let mask = if commit_mode {
-            // (translator lane) VICTORY_RT_COMMIT: the walk's entry traced this query whenever
+            // (translator lane) ONYX_RT_COMMIT: the walk's entry traced this query whenever
             // the image is found (`victory_rt_trace`); R start only Proceeds it.
             self.s.m.terminate(c, Term::CondBr(found, trace, go));
             self.cur = trace;
@@ -846,7 +846,7 @@ impl Lower<'_> {
         self.rt_children(at, going)
     }
 
-    /// (translator lane) VICTORY_RT_COMMIT: when the query is done (`going` false on a lane that
+    /// (translator lane) ONYX_RT_COMMIT: when the query is done (`going` false on a lane that
     /// `traced`) and holds a hit the title never saw (committed by the hardware, opaque: the
     /// title's extent still above it), the same query traced again over that hit's distance
     /// alone, every hit non-opaque, so the hit comes back as a candidate through the title's own

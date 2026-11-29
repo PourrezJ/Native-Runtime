@@ -138,7 +138,7 @@ static BATCHED: host::Counter = host::Counter::new("stream: copy jobs submitted 
 
 fn batching() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_COPY_BATCH").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("ONYX_COPY_BATCH").map_or(true, |v| v != "0"))
 }
 
 static HEAPS_INLINE: host::Counter = host::Counter::new("stream: tile heaps made inline, under the wire lock (none was made ahead)");
@@ -183,7 +183,7 @@ static SMALL_MADE: host::Counter = host::Counter::new("stream: small streamed te
 
 fn small_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_SMALL_TEXTURES").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("ONYX_SMALL_TEXTURES").map_or(true, |v| v != "0"))
 }
 
 static STALE_JOBS: host::Counter = host::Counter::new("stream: sends dropped at their finish (the range was freed or sent again meanwhile)");
@@ -279,7 +279,7 @@ pub struct D3dCard {
     /// Small textures' heaps, in 4 KiB units, and runs going back after the card's last use.
     small_tiles: Runs,
     small_heaps: Vec<Option<ID3D12Heap>>,
-    /// Small textures placed (`VICTORY_SMALL_TEXTURES`; a test of reserved levels turns it off).
+    /// Small textures placed (`ONYX_SMALL_TEXTURES`; a test of reserved levels turns it off).
     small_ok: bool,
     /// This card's own share of MAPPED_FRAMES, NOT_BINK and MAPPED_WRITES (the counters are the
     /// process's; tests read these beside other tests' cards).
@@ -473,11 +473,11 @@ pub fn window_filled(va: u64) -> bool {
     f.bits[t as usize / 64].load(std::sync::atomic::Ordering::Acquire) >> (t % 64) & 1 != 0
 }
 
-/// The window buffer is the default; `VICTORY_WINDOW_BUFFER=0` keeps a card copy per bound
+/// The window buffer is the default; `ONYX_WINDOW_BUFFER=0` keeps a card copy per bound
 /// buffer range (the earlier form, until a card run passes).
 pub fn window_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_WINDOW_BUFFER").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("ONYX_WINDOW_BUFFER").map_or(true, |v| v != "0"))
 }
 
 /// Tiles in a new heap of card memory (64 MiB), bytes in a new upload buffer (64 MiB); a larger
@@ -1054,7 +1054,7 @@ impl D3dCard {
     /// streamer submits its uploads): submitted at BATCH copies, before a tile is mapped away,
     /// before a gate ticket passes, and by wire's flusher within about a millisecond. The game's
     /// queues wait for the batch's value from now on (a wait for a value not signalled yet holds
-    /// their next lists on the card until the flush). `VICTORY_COPY_BATCH=0`: one each.
+    /// their next lists on the card until the flush). `ONYX_COPY_BATCH=0`: one each.
     fn submit_now(&mut self, mut s: Slot, upload: ID3D12Resource, wait: bool) -> windows::core::Result<()> {
         if wait {
             (self.wait)(&self.fence, s.value);

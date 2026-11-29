@@ -1,4 +1,4 @@
-// Native ray tracing's images (VICTORY_NATIVE_RT=1): the console-form structures the host writes
+// Native ray tracing's images (ONYX_NATIVE_RT=1): the console-form structures the host writes
 // at each destination in the game's memory, so the game's own walks read them (layouts:
 // xlate::nativert). One root signature with the patch pass: b0 constants, t0-t2, u0-u3.
 cbuffer C : register(b0) { uint k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11; };

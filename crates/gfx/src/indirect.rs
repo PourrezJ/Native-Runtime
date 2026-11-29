@@ -228,7 +228,7 @@ mod tests {
         let l: ID3D12GraphicsCommandList = unsafe { dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &al, None) }.unwrap();
 
         // Points, one per vertex, each writing (vertex index, start vertex) into a UAV at its index.
-        let dxc = shader::dxc::Dxc::new().expect("DXC (VICTORY_DXC)");
+        let dxc = shader::dxc::Dxc::new().expect("DXC (ONYX_DXC)");
         let vs = dxc
             .compile(
                 "struct O { float4 p : SV_Position; nointerpolation uint v : V; };\n\

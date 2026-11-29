@@ -1512,7 +1512,7 @@ mod tests {
         b += "    }\n";
         let hlsl = format!("{}{}[numthreads(128, 1, 1)]\nvoid main(uint gi : SV_GroupIndex, {}) {{\n{}{}{}}}\n", decls(&segs, 128), header(&st), params(&st), prologue(&st, "gi"), b, epilogue(&st, "gi").unwrap());
         assert!(hlsl.contains("[loop] for (;;)") && hlsl.contains("InterlockedOr(ngg_l"), "{hlsl}");
-        let dxc = crate::dxc::Dxc::new().expect("DXC (VICTORY_DXC)");
+        let dxc = crate::dxc::Dxc::new().expect("DXC (ONYX_DXC)");
         if let Err(e) = dxc.compile(&hlsl, "ms_6_6", &[]) {
             panic!("{e}\n{hlsl}");
         }

@@ -1,4 +1,4 @@
-//! (lane I1, r3k) Diag `VICTORY_SLOT_TRUTH=<key>[,<key>...]` or `=all` (diag and test builds):
+//! (lane I1, r3k) Diag `ONYX_SLOT_TRUTH=<key>[,<key>...]` or `=all` (diag and test builds):
 //! does the host slot a program reads hold the view the game's own slot names at the call?
 //!
 //! gfx writes nothing into the game's 32-byte records (its views live on the host side), so a
@@ -73,7 +73,7 @@ static LAST: Mutex<Option<HashMap<usize, Vec<(u32, u32, String)>>>> = Mutex::new
 /// One call's entries, as an indirect call's pass record keeps them.
 pub(crate) type Entries = Vec<(u32, u32, String)>;
 
-pub(crate) static CHECKED: host::Counter = host::Counter::new("gfx: slot truth: watched table entries checked (VICTORY_SLOT_TRUTH)");
+pub(crate) static CHECKED: host::Counter = host::Counter::new("gfx: slot truth: watched table entries checked (ONYX_SLOT_TRUTH)");
 pub(crate) static SERIAL_OFF: host::Counter = host::Counter::new("gfx: slot truth: entries whose game record does not hold the view their host slot was published with (an unseen copy or write, a retaken ring chunk, a view not yet remade, gfx's null fill)");
 pub(crate) static HOME_OFF: host::Counter = host::Counter::new("gfx: slot truth: entries whose host view is not over the memory the game's record names now (another resource or range, or null)");
 pub(crate) static TABLE_OFF: host::Counter = host::Counter::new("gfx: slot truth: entries the engine slot table sends to another host slot than the game slot's, or whose host slot another game slot owns");
@@ -88,7 +88,7 @@ fn keys() -> &'static [String] {
         if !cfg!(debug_assertions) {
             return Vec::new();
         }
-        let k: Vec<String> = std::env::var("VICTORY_SLOT_TRUTH").map(|v| v.split(',').map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty()).collect()).unwrap_or_default();
+        let k: Vec<String> = std::env::var("ONYX_SLOT_TRUTH").map(|v| v.split(',').map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty()).collect()).unwrap_or_default();
         if !k.is_empty() {
             host::log!("gfx: slot truth: armed for {} program keys ({}); tags written at views made through the API", k.len(), k.join(","));
         }

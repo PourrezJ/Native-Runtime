@@ -10,7 +10,7 @@
 //! - the write-only pool sits in the window [4 GiB, 2^37) and moves onto two processor-writable
 //!   card heaps at the same address once `gfx` hands down the device (`card`).
 //! Anything outside the table is answered so the game goes on (`gap!`: host's stop that goes on);
-//! strict runs (`VICTORY_STRICT=1`) and tests stop there instead.
+//! strict runs (`ONYX_STRICT=1`) and tests stop there instead.
 //!
 //! **Lock order (mem and its callers).** mem's locks are leaves: mem never calls out while
 //! holding one, so any caller (stream with its wire lock, gfx with its own) may call any mem
@@ -27,7 +27,7 @@
 extern crate facade as windows;
 
 /// Something mem has no full answer for: host's stop that goes on (`WENT ON <name>`, counted;
-/// `VICTORY_STRICT=1` and mem's own tests stop), then the caller gives the answer.
+/// `ONYX_STRICT=1` and mem's own tests stop), then the caller gives the answer.
 macro_rules! gap {
     ($name:literal) => {
         host::stop!($name, ())
@@ -367,7 +367,7 @@ pub(crate) extern "win64" fn virtual_alloc(addr: usize, size: usize, ty: u32, fl
     // The streaming GPU window shares the processor window's view (`streaming::one_window`).
     if c.what == "streaming GPU window" {
         if let Some(b) = streaming::twin(size) {
-            host::log!("mem: {} {} MiB answered with the processor window at {b:#x}: one view of the pool (VICTORY_MEM_ONE_POOL_WINDOW=0 keeps two), from {from:#x}", c.what, size >> 20);
+            host::log!("mem: {} {} MiB answered with the processor window at {b:#x}: one view of the pool (ONYX_MEM_ONE_POOL_WINDOW=0 keeps two), from {from:#x}", c.what, size >> 20);
             streaming::region_made(c.what, b, size);
             census::region(c.what, b, size);
             return b;

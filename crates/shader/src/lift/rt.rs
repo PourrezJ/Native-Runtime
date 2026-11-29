@@ -1,4 +1,4 @@
-//! Lane F: a walk region as one hardware ray query (to run behind `VICTORY_RAY_QUERY=1` once
+//! Lane F: a walk region as one hardware ray query (to run behind `ONYX_RAY_QUERY=1` once
 //! the hook lines in the tree walk land; 0 keeps the plain lift). The ray, its mask and the hit form come from `walks::sites`; what the code after the
 //! walk reads (the hit flag, the far distance) comes from the site's plan in the sites folder,
 //! `shader.walk-plans.txt`, one line per site (game facts stay out of the tree):

@@ -1,7 +1,7 @@
 //! Pipelines made on workers: the game's pipeline calls are answered at once with their object
 //! (as the console's are, from its cached descriptions), and the host pipeline is made behind
 //! them, from the library when it holds it. A draw or dispatch whose pipeline is still being
-//! made waits for it, and makes it itself when no worker has started it. `VICTORY_PIPELINES_SYNC=1`: made inside the game's call, as before (for proofs).
+//! made waits for it, and makes it itself when no worker has started it. `ONYX_PIPELINES_SYNC=1`: made inside the game's call, as before (for proofs).
 //!
 //! As the console makes them (the reference: 58 graphics, 122 compute and 83 mesh pipelines by
 //! the first world frame, each at its first bind): a description is recorded (`park`) and made
@@ -13,7 +13,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PIPELINES_SYNC").as_deref() != Ok("1"))
+    *ON.get_or_init(|| std::env::var("ONYX_PIPELINES_SYNC").as_deref() != Ok("1"))
 }
 
 type Work = Box<dyn FnOnce() + Send>;

@@ -5,7 +5,7 @@
 extern crate facade as windows;
 
 /// A first-use contract check (host::contract!, CONTRACTS.md; diagnostic builds or
-/// `VICTORY_CONTRACTS=1`, the first calls at each site): `$why` is the mismatch named, None when
+/// `ONYX_CONTRACTS=1`, the first calls at each site): `$why` is the mismatch named, None when
 /// the contract holds. Evaluated only while the site is checked; never stops the run.
 macro_rules! contract {
     ($name:literal, $why:expr) => {{
@@ -63,7 +63,7 @@ pub fn exports() -> host::Exports {
 }
 
 /// Real-data checks. The cases are made outside the repository from the game's own files
-/// (`scratch\port\cases\stream\cases.txt`, or `VICTORY_STREAM_CASES`): one line per chunk,
+/// (`scratch\port\cases\stream\cases.txt`, or `ONYX_STREAM_CASES`): one line per chunk,
 /// `<kind> <file under the game folder> <offset> <source bytes> <decoded bytes> [<expected file>]`.
 /// A test whose cases are absent says so by name and passes; one whose cases are present must
 /// check at least one.
@@ -92,7 +92,7 @@ pub(crate) mod cases {
     }
 
     pub fn dir() -> PathBuf {
-        std::env::var_os("VICTORY_STREAM_CASES")
+        std::env::var_os("ONYX_STREAM_CASES")
             .map(PathBuf::from)
             .unwrap_or_else(|| host::paths::sites_dir().join(r"..\cases\stream"))
     }

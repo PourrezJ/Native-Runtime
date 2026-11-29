@@ -1,5 +1,5 @@
-//! Diag: the card's time per pass (`VICTORY_PASS_TIMES=1`), and the list records the
-//! indirect-argument census (`VICTORY_INDIRECT_LOG=1`, argcensus.rs) rides on. Never on in release
+//! Diag: the card's time per pass (`ONYX_PASS_TIMES=1`), and the list records the
+//! indirect-argument census (`ONYX_INDIRECT_LOG=1`, argcensus.rs) rides on. Never on in release
 //! builds; off, no record is made and nothing is written to any list.
 //!
 //! A record is one recording of one game list (kept by the game list: its recording may span
@@ -33,9 +33,9 @@ const UNSET: u64 = u64::MAX;
 /// dispatch: the card's wait at a gate is in this interval, not in a pass's.
 pub(crate) const GATE: u64 = u64::MAX - 1;
 
-static PAGES: host::Counter = host::Counter::new("gfx: pass-time query pages made (512 timestamps each; VICTORY_PASS_TIMES)");
+static PAGES: host::Counter = host::Counter::new("gfx: pass-time query pages made (512 timestamps each; ONYX_PASS_TIMES)");
 static UNTIMED: host::Counter = host::Counter::new("gfx: pass-time recordings left untimed (a query page could not be made)");
-static SLOW: host::Counter = host::Counter::new("gfx: submissions over 100 ms on the card (their longest passes logged; VICTORY_PASS_TIMES)");
+static SLOW: host::Counter = host::Counter::new("gfx: submissions over 100 ms on the card (their longest passes logged; ONYX_PASS_TIMES)");
 
 #[cfg(test)]
 thread_local! {
@@ -54,7 +54,7 @@ pub(crate) fn times_on() -> bool {
         return t.0;
     }
     static S: OnceLock<bool> = OnceLock::new();
-    switch(&S, "VICTORY_PASS_TIMES")
+    switch(&S, "ONYX_PASS_TIMES")
 }
 
 pub(crate) fn census_on() -> bool {
@@ -63,7 +63,7 @@ pub(crate) fn census_on() -> bool {
         return t.1;
     }
     static S: OnceLock<bool> = OnceLock::new();
-    switch(&S, "VICTORY_INDIRECT_LOG")
+    switch(&S, "ONYX_INDIRECT_LOG")
 }
 
 /// A record was ever made: every hook but `opened` acts only on records (a submit may run on a
@@ -213,7 +213,7 @@ pub(crate) struct Rec {
     /// game's place it came from (the wrapper's caller: the object or arena form) and its
     /// arguments' offset in the buffer.
     calls: Vec<(usize, crate::indirect::Shape, usize, u64)>,
-    /// (lane I1, `VICTORY_SLOT_TRUTH`) Per indirect call by number: its watched entries' host slots
+    /// (lane I1, `ONYX_SLOT_TRUTH`) Per indirect call by number: its watched entries' host slots
     /// and generations at the call (only calls that read a watched entry).
     truth: Vec<(usize, crate::views::truth::Entries)>,
     pub(crate) census: crate::argcensus::Copies,
@@ -658,7 +658,7 @@ pub(crate) fn stall(prefix: &str, fence: Option<&ID3D12Fence>) -> Vec<Vec<u32>> 
             seen.extend(crate::argcensus::peek(prefix, &rec.census));
         }
     }
-    // (lane I2) The watched programs' last inputs (VICTORY_WATCH_PROGRAM), once a present.
+    // (lane I2) The watched programs' last inputs (ONYX_WATCH_PROGRAM), once a present.
     static PRINTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     if PRINTED.swap(host::meter::presents(), Relaxed) != host::meter::presents() {
         crate::watch::report(prefix);
@@ -671,7 +671,7 @@ pub(crate) fn stall(prefix: &str, fence: Option<&ID3D12Fence>) -> Vec<Vec<u32>> 
 fn write() {
     collect(true);
     crate::worldpasses::write();
-    let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
+    let Some(run) = std::env::var_os("ONYX_RUN") else { return };
     let (Ok(t), Ok(n)) = (TOTALS.try_lock(), NAMES.try_lock()) else { return };
     let mut rows: Vec<_> = t.as_ref().map(|t| t.iter().collect()).unwrap_or_default();
     rows.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));

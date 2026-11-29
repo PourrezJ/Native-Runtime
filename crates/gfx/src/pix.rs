@@ -1,4 +1,4 @@
-//! Diag: a PIX GPU capture of world frames (`VICTORY_PIX_CAPTURE=<present>,<frames>[,<file>]`),
+//! Diag: a PIX GPU capture of world frames (`ONYX_PIX_CAPTURE=<present>,<frames>[,<file>]`),
 //! so a fault is hunted on one recorded frame, replayed on the card and on the software renderer,
 //! instead of in live runs. Off by default, and in builds without debug assertions.
 //!
@@ -51,10 +51,10 @@ fn ask() -> Option<&'static Ask> {
         if !cfg!(debug_assertions) {
             return None;
         }
-        let v = std::env::var("VICTORY_PIX_CAPTURE").ok()?;
+        let v = std::env::var("ONYX_PIX_CAPTURE").ok()?;
         let a = parse(&v, &host::paths::cache_dir());
         if a.is_none() {
-            host::log!("gfx: VICTORY_PIX_CAPTURE={v:?} is not <present>,<frames>[,<file>]: no capture");
+            host::log!("gfx: ONYX_PIX_CAPTURE={v:?} is not <present>,<frames>[,<file>]: no capture");
         }
         a
     })
@@ -250,7 +250,7 @@ mod tests {
     fn the_hold_waits_for_the_writer_to_close_the_file() {
         use std::os::windows::fs::OpenOptionsExt;
         let ms = std::time::Duration::from_millis;
-        let f = std::env::temp_dir().join(format!("victory-pix-hold-{}.bin", std::process::id()));
+        let f = std::env::temp_dir().join(format!("onyx-pix-hold-{}.bin", std::process::id()));
         let _ = std::fs::remove_file(&f);
         assert!(!held_until_closed(&f, ms(0), ms(300)), "no file: not complete");
         let w = std::fs::OpenOptions::new().write(true).create(true).share_mode(1).open(&f).unwrap();
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn the_switch_off_loads_and_calls_nothing() {
-        if std::env::var_os("VICTORY_PIX_CAPTURE").is_some() {
+        if std::env::var_os("ONYX_PIX_CAPTURE").is_some() {
             return; // a run that set it on purpose
         }
         before_device();
@@ -276,14 +276,14 @@ mod tests {
     }
 
     /// Run alone, with PIX installed (`cargo test -p gfx pix_captures -- --ignored --test-threads=1`;
-    /// `VICTORY_PIX_TEST_DIR` names the folder, default `%TEMP%`): the capturer
+    /// `ONYX_PIX_TEST_DIR` names the folder, default `%TEMP%`): the capturer
     /// loaded before the process's first Direct3D 12 call, a WARP device, and a programmatic
     /// capture around a compute pass that writes a dispatch record and an indirect dispatch that
     /// reads it: the file the replay reader is tried on.
     #[test]
     #[ignore]
     fn pix_captures_an_indirect_dispatch_on_warp() {
-        capture_an_indirect_dispatch("victory-pix-test.wpix", false);
+        capture_an_indirect_dispatch("onyx-pix-test.wpix", false);
     }
 
     /// As above, with the dispatch record in a heap opened over PC memory
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     #[ignore]
     fn pix_captures_a_record_in_a_heap_opened_over_pc_memory_on_warp() {
-        capture_an_indirect_dispatch("victory-pix-test-opened.wpix", true);
+        capture_an_indirect_dispatch("onyx-pix-test-opened.wpix", true);
     }
 
     /// The live path's call, `CaptureNextFrame`, on WARP: a hidden window's swap chain presents
@@ -306,16 +306,16 @@ mod tests {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::{Common::*, *};
         use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DefWindowProcW, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW};
-        let file = std::env::var_os("VICTORY_PIX_TEST_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("victory-pix-test-frames.wpix");
+        let file = std::env::var_os("ONYX_PIX_TEST_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("onyx-pix-test-frames.wpix");
         let _ = std::fs::remove_file(&file);
         assert!(load_for_tests(), "PIX's capturer loaded");
         unsafe extern "system" fn proc(h: windows::Win32::Foundation::HWND, m: u32, w: windows::Win32::Foundation::WPARAM, l: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
             unsafe { DefWindowProcW(h, m, w, l) }
         }
         unsafe {
-            let class = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: w!("victory pix test"), ..Default::default() };
+            let class = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: w!("onyx pix test"), ..Default::default() };
             RegisterClassW(&class);
-            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("victory pix test"), w!("victory pix test"), WS_OVERLAPPEDWINDOW, 0, 0, 256, 256, None, None, None, None).unwrap();
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("onyx pix test"), w!("onyx pix test"), WS_OVERLAPPEDWINDOW, 0, 0, 256, 256, None, None, None, None).unwrap();
             let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
             let mut d: Option<ID3D12Device> = None;
             D3D12CreateDevice(&f.EnumWarpAdapter::<IDXGIAdapter>().unwrap(), D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
@@ -371,7 +371,7 @@ mod tests {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::{Common::DXGI_FORMAT_UNKNOWN, *};
         use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-        let file = std::env::var_os("VICTORY_PIX_TEST_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join(name);
+        let file = std::env::var_os("ONYX_PIX_TEST_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join(name);
         let _ = std::fs::remove_file(&file);
         assert!(load_for_tests(), "PIX's capturer loaded");
         let compile = |src: &str| -> Vec<u8> {
@@ -394,7 +394,7 @@ mod tests {
                 r.SetName(PCWSTR(wide(name).as_ptr())).unwrap();
                 r
             };
-            let (mut args, out) = (buffer("victory test: the dispatch record"), buffer("victory test: the indirect dispatch's output"));
+            let (mut args, out) = (buffer("onyx test: the dispatch record"), buffer("onyx test: the indirect dispatch's output"));
             if opened {
                 use windows::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
                 let pc = VirtualAlloc(None, 1 << 16, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -407,7 +407,7 @@ mod tests {
                 let mut r: Option<ID3D12Resource> = None;
                 dev.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut r).unwrap();
                 args = r.unwrap();
-                args.SetName(PCWSTR(wide("victory test: the dispatch record, in PC memory").as_ptr())).unwrap();
+                args.SetName(PCWSTR(wide("onyx test: the dispatch record, in PC memory").as_ptr())).unwrap();
             }
             let params = [0u32, 1].map(|i| D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV, Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: i, RegisterSpace: 0 } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL });
             let rd = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: params.as_ptr(), ..Default::default() };

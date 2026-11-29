@@ -1,6 +1,6 @@
 //! XPackage, written new from the GDK's public documentation, in its PC form: the game folder
 //! is the whole install, every chunk is there, and nothing ever downloads. XPackageIsPackaged
-//! answers yes, as the old layer did on its road into the world (runtime.rs, VICTORY_PACKAGED;
+//! answers yes, as the old layer did on its road into the world (runtime.rs, ONYX_PACKAGED;
 //! 0: no); the queries behind it answer as a complete install, so the answers agree whichever
 //! way that goes. Runtime
 //! interface af406016/0b9d556e (exe: read by lane B, to be validated (B-11):

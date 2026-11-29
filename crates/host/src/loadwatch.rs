@@ -1,4 +1,4 @@
-//! The load watch (`VICTORY_LOAD_WATCH`, on unless `0`): what the game requires before it draws
+//! The load watch (`ONYX_LOAD_WATCH`, on unless `0`): what the game requires before it draws
 //! the world, read from inside the process while its load loop runs.
 //! `sites_dir()\load.watch.expr.txt` (the loop's layout from `load.watch.txt`, written as
 //! expressions over the game's memory) says where everything is;
@@ -408,7 +408,7 @@ impl Watcher {
 
 /// Start the watch on the mapped exe (from the binder, before the game's entry).
 pub(crate) fn start(exe: usize) {
-    if std::env::var("VICTORY_LOAD_WATCH").as_deref() == Ok("0") || cfg!(test) {
+    if std::env::var("ONYX_LOAD_WATCH").as_deref() == Ok("0") || cfg!(test) {
         return;
     }
     let f = crate::paths::sites_dir().join("load.watch.expr.txt");

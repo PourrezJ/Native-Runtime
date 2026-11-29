@@ -1,4 +1,4 @@
-//! (lane I2) Diag: where a world frame's card time goes (`VICTORY_PASS_TIMES=1`, with the pass
+//! (lane I2) Diag: where a world frame's card time goes (`ONYX_PASS_TIMES=1`, with the pass
 //! records of passes.rs). `<run>.worldpasses.tsv` holds, for every present whose submissions ran
 //! over 100 draws and dispatches, each interval of each of its lists on one timeline (every queue's timestamps
 //! put on the processor's counter by the queue's own calibration at its submit), so a frame's
@@ -216,7 +216,7 @@ thread_local! {
     pub(crate) static TEST_PRESENT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// Fence (real) -> the queue (real) that last signalled it (`VICTORY_PASS_TIMES` only).
+/// Fence (real) -> the queue (real) that last signalled it (`ONYX_PASS_TIMES` only).
 static SIGNALLERS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 
 /// The game signals `fence` on `queue` (slot 16; both real).
@@ -237,7 +237,7 @@ fn append(text: &str) {
     if text.is_empty() {
         return;
     }
-    let Some(run) = std::env::var_os("VICTORY_RUN") else { return };
+    let Some(run) = std::env::var_os("ONYX_RUN") else { return };
     let mut path = host::paths::logs_dir().join(run);
     path.as_mut_os_string().push(".worldpasses.tsv");
     use std::io::Write;

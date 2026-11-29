@@ -331,7 +331,7 @@ extern "win64" fn open_file(_this: *mut c_void, path: *const u16, riid: *const G
     match File::open(&p) {
         Ok(file) => {
             unsafe { *out = make(file_vt(), DsFile { file, path: p.to_string_lossy().into_owned(), id: u64::from(NEXT_ID.fetch_add(1, Ordering::Relaxed)), bvh }) };
-            // Lane A's archive record (VICTORY_ARCHIVE_LOG=1; .rpf paths only): the file object
+            // Lane A's archive record (ONYX_ARCHIVE_LOG=1; .rpf paths only): the file object
             // the game passes as a request's source is the handle.
             host::archlog::first_open("DirectStorage OpenFile", &p.to_string_lossy(), true, 0);
             host::archlog::open("dstorage", &p.to_string_lossy(), unsafe { *out } as usize, true, 0);

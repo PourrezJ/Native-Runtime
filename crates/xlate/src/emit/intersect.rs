@@ -187,7 +187,7 @@ impl<'a> Lower<'a> {
         } else {
             self.bvh_console(at, pointer, &ray, sort)
         };
-        // `VICTORY_RAY_LOG=1`: what this test was given and returned, for a walk on the processor
+        // `ONYX_RAY_LOG=1`: what this test was given and returned, for a walk on the processor
         // ([`crate::emit::ray_log`]; merged from batch-all f406d1ec).
         if crate::emit::ray_log_here() && self.x.native.stage == crate::native::HwStage::Cs {
             let mut given = x.clone();
@@ -244,7 +244,7 @@ impl<'a> Lower<'a> {
             );
             phi
         });
-        // `VICTORY_BVH_CENSUS=1`: one add, by what the test found ([`crate::emit::CENSUS_WHAT`]).
+        // `ONYX_BVH_CENSUS=1`: one add, by what the test found ([`crate::emit::CENSUS_WHAT`]).
         if crate::emit::bvh_census() {
             let mapped = match at {
                 NodeAt::Memory { mapped, .. } => Some(mapped),
@@ -359,7 +359,7 @@ impl<'a> Lower<'a> {
         self.bvh_lookup(low, high, guard, handle)
     }
 
-    /// `VICTORY_BVH_PAGE_CACHE`: this host thread's four group-shared dwords, the page it last
+    /// `ONYX_BVH_PAGE_CACHE`: this host thread's four group-shared dwords, the page it last
     /// found a copy of (its number, `u32::MAX` for none yet), that copy's heap slot, the byte of
     /// the page's start in it and 1. Only the thread itself reads and writes them, so no thread
     /// waits for another. Set to none in the entry block, which every thread runs. None in a
@@ -519,7 +519,7 @@ impl<'a> Lower<'a> {
                         slot,
                     };
                 }
-                // `VICTORY_BVH_PAGE_REUSE` (on unless 0): a half in the first half's 64 KiB page
+                // `ONYX_BVH_PAGE_REUSE` (on unless 0): a half in the first half's 64 KiB page
                 // (every node but one ending its page) is in the first half's copy, 64 bytes on:
                 // no second look in the directory. Otherwise its own look, as before.
                 let c = self.cur;

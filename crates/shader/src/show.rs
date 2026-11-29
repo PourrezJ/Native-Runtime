@@ -2,9 +2,9 @@
 //! read and change.
 //!
 //! From the engine's cache (xlate, Decision 9: `run\native-cache-x\shader`, or
-//! `VICTORY_ENGINE_CACHE`; its index names each program and its container): the program's name,
+//! `ONYX_ENGINE_CACHE`; its index names each program and its container): the program's name,
 //! stage, engine key (the container digest, which is also the override key), source and the
-//! engine's result; its parameters from lane X's tables (all-params.tsv, `VICTORY_ANSWERS`); the
+//! engine's result; its parameters from lane X's tables (all-params.tsv, `ONYX_ANSWERS`); the
 //! engine's DXIL as DXC lists it and its binding record (.bind); and the lifter's HLSL where the
 //! program lifts (the readable starting point for `mods\shaders\<engine key>.hlsl`). A name
 //! matches exactly, else as a part of names (a list when more than one program matches).
@@ -13,12 +13,12 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 fn answers_dir() -> PathBuf {
-    std::env::var_os("VICTORY_ANSWERS").map(PathBuf::from).unwrap_or_else(|| host::paths::sites_dir().parent().map(|p| p.join(r"exe\answers")).unwrap_or_default())
+    std::env::var_os("ONYX_ANSWERS").map(PathBuf::from).unwrap_or_else(|| host::paths::sites_dir().parent().map(|p| p.join(r"exe\answers")).unwrap_or_default())
 }
 
 /// The engine's cache folder.
 pub fn engine_dir() -> PathBuf {
-    std::env::var_os("VICTORY_ENGINE_CACHE").map(PathBuf::from).unwrap_or_else(|| host::paths::cache_dir().with_file_name("native-cache-x").join("shader"))
+    std::env::var_os("ONYX_ENGINE_CACHE").map(PathBuf::from).unwrap_or_else(|| host::paths::cache_dir().with_file_name("native-cache-x").join("shader"))
 }
 
 /// One program in the engine's index.

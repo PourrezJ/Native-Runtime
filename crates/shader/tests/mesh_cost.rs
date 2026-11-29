@@ -1,8 +1,8 @@
 //! (lane G) What a converted mesh program costs: each mesh program of an `xlate build` output
 //! folder, its DXIL disassembled and every instruction put in one class of construct, against the
 //! console program's own instruction count (the GFX10 code the console compiler made for the same
-//! outputs). `VICTORY_MESH_COST=<xlate out folder>`; `VICTORY_MESH_SET=<file>`: a second tally
-//! over the keys (32-hex digests) the file names; `VICTORY_MESH_COST_TSV=<file>`: one row per
+//! outputs). `ONYX_MESH_COST=<xlate out folder>`; `ONYX_MESH_SET=<file>`: a second tally
+//! over the keys (32-hex digests) the file names; `ONYX_MESH_COST_TSV=<file>`: one row per
 //! program. Reads no game files beyond the build's own output.
 
 use std::collections::{BTreeMap, HashSet};
@@ -176,8 +176,8 @@ fn tally(dis: &str) -> Tally {
 
 #[test]
 fn mesh_cost_census() {
-    let Some(out) = std::env::var_os("VICTORY_MESH_COST").map(std::path::PathBuf::from) else { return };
-    let set: HashSet<String> = std::env::var("VICTORY_MESH_SET")
+    let Some(out) = std::env::var_os("ONYX_MESH_COST").map(std::path::PathBuf::from) else { return };
+    let set: HashSet<String> = std::env::var("ONYX_MESH_SET")
         .ok()
         .and_then(|f| std::fs::read_to_string(f).ok())
         .map(|s| s.split(|c: char| c.is_whitespace()).filter(|w| w.len() == 32).map(String::from).collect())
@@ -261,7 +261,7 @@ fn mesh_cost_census() {
     if !set.is_empty() {
         scene.print("the set's mesh programs");
     }
-    if let Ok(f) = std::env::var("VICTORY_MESH_COST_TSV") {
+    if let Ok(f) = std::env::var("ONYX_MESH_COST_TSV") {
         std::fs::write(f, tsv).unwrap();
     }
 }

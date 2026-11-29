@@ -417,12 +417,12 @@ mod tests {
         unsafe { std::mem::transmute_copy(&(*(*c.cast::<*const [*const c_void; 16]>()))[at / 8]) }
     }
 
-    /// Debugging aid (VICTORY_KIT_PROBE=dim,w,h,d,levels,format): the kit XG's level offsets,
+    /// Debugging aid (ONYX_KIT_PROBE=dim,w,h,d,levels,format): the kit XG's level offsets,
     /// size, and each level's element (x, y, z) offsets for its first block.
     #[test]
     fn kit_probe() {
         use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        let Ok(spec) = std::env::var("VICTORY_KIT_PROBE") else { return };
+        let Ok(spec) = std::env::var("ONYX_KIT_PROBE") else { return };
         let v: Vec<u32> = spec.split(',').map(|x| x.parse().unwrap()).collect();
         let path = r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\xg_xs.dll";
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
@@ -455,14 +455,14 @@ mod tests {
         }
     }
 
-    /// Debug: the kit's swizzle equation of a mode (VICTORY_KIT_LEARN=dim,mode): for each element
+    /// Debug: the kit's swizzle equation of a mode (ONYX_KIT_LEARN=dim,mode): for each element
     /// size, the block's size from its GetSwizzlePatternInfo (+0x68) and, for each byte bit of the
     /// block above the element's own, the coordinate bits XORed into it (from GetTexelElementOffset
     /// of each coordinate bit alone, on a texture of 32 blocks a side), printed as addrlib rows.
     #[test]
     fn kit_learn() {
         use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        let Ok(spec) = std::env::var("VICTORY_KIT_LEARN") else { return };
+        let Ok(spec) = std::env::var("ONYX_KIT_LEARN") else { return };
         let v: Vec<u32> = spec.split(',').map(|x| x.parse().unwrap()).collect();
         let (dim, mode) = (v[0], v[1]);
         let path = r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\xg_xs.dll";
@@ -547,13 +547,13 @@ mod tests {
         }
     }
 
-    /// Debug (VICTORY_KIT_VAR=mode): for each element size, which single coordinate bit the
+    /// Debug (ONYX_KIT_VAR=mode): for each element size, which single coordinate bit the
     /// kit's tail levels at slots 0x40000, 0x20000 and 0x10000 of a 512 KiB block start at (their
     /// (0, 0) offset matched against our equation for the mode's block).
     #[test]
     fn kit_var_tail() {
         use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        let Ok(spec) = std::env::var("VICTORY_KIT_VAR") else { return };
+        let Ok(spec) = std::env::var("ONYX_KIT_VAR") else { return };
         let mode: u32 = spec.parse().unwrap();
         let path = r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\xg_xs.dll";
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
@@ -598,7 +598,7 @@ mod tests {
     #[test]
     fn read_backs_agree_with_the_kits_copies() {
         use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        let path = std::env::var("VICTORY_KIT_XG").unwrap_or_else(|_| r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\xg_xs.dll".into());
+        let path = std::env::var("ONYX_KIT_XG").unwrap_or_else(|_| r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\xg_xs.dll".into());
         if !std::path::Path::new(&path).is_file() {
             eprintln!("SKIPPED: no kit xg_xs.dll at {path}");
             return;
@@ -675,13 +675,13 @@ mod tests {
         assert!(checked > 300 && bad.is_empty(), "{checked} compared; {bad:#?}");
     }
 
-    /// A debug probe of the kit (VICTORY_KIT_BITS=dim,w,h,d,fmt,mode): each coordinate bit's
+    /// A debug probe of the kit (ONYX_KIT_BITS=dim,w,h,d,fmt,mode): each coordinate bit's
     /// own offset at level 0 (x = 2^i, y = 2^j, z = 2^k), and whether offsets of two bits
     /// together are the XOR of their own (in the block) or their sum.
     #[test]
     fn kit_bits() {
         use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        let Ok(spec) = std::env::var("VICTORY_KIT_BITS") else { return };
+        let Ok(spec) = std::env::var("ONYX_KIT_BITS") else { return };
         let v: Vec<u32> = spec.split(',').map(|x| x.parse().unwrap()).collect();
         let path = r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\xg_xs.dll";
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
@@ -726,7 +726,7 @@ mod tests {
         eprintln!("pairs: xor {xor}, sum {sum}, neither {}: {:x?}", neither.len(), &neither[..neither.len().min(6)]);
     }
 
-    /// The owner's console kit's PC-side XG (`xg_xs.dll`, GXDK bin\Scarlett; VICTORY_KIT_XG
+    /// The owner's console kit's PC-side XG (`xg_xs.dll`, GXDK bin\Scarlett; ONYX_KIT_XG
     /// names another copy) as the oracle: for every swizzle mode, element size and dimension our
     /// layout reads, several shapes (odd sizes, mip chains, arrays), every texel element offset
     /// of our layout against the kit's (its GetTexelElementOffsetBytes, vtable slot 6 as ours)
@@ -735,7 +735,7 @@ mod tests {
     #[test]
     fn element_offsets_agree_with_the_kits_xg() {
         use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        let path = std::env::var("VICTORY_KIT_XG").unwrap_or_else(|_| r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\xg_xs.dll".into());
+        let path = std::env::var("ONYX_KIT_XG").unwrap_or_else(|_| r"C:\Claude\tools\gdkx\2026.10\gxdk\Microsoft GDK\261000\GXDK\bin\Scarlett\xg_xs.dll".into());
         if !std::path::Path::new(&path).is_file() {
             eprintln!("SKIPPED: no kit xg_xs.dll at {path}");
             return;
