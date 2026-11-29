@@ -28,6 +28,8 @@ for i in $(seq 60); do tail -n 1 "$L/autotrain.log" | grep -qE "train auto[0-9]+
 # GAME_ARGS=<words> among the VAR=value arguments: words handed to the game itself (its argv).
 for a in "$@"; do case "$a" in GAME_ARGS=*) GAME_ARGS="${a#GAME_ARGS=}";; esac; done
 echo "orchestrator $run $(date +%H:%M:%S)" > "$F"
+# The keys file starts empty: lines left by earlier runs were all pressed at boot (25 Enters at 0.9 s in run 43).
+: > "/c/Claude/Victory 30FPS Playable/run/input/keys.txt"
 cd "$N" || exit 1
 echo "main $(git log --oneline -1 main | cut -c1-70)"
 # (runs 37 and 38: orch did not compile, the build's failure was one unread line, and the run used the exe of an
