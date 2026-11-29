@@ -107,6 +107,8 @@ mod mesh_risk_tests;
 mod rect;
 mod sampler;
 mod shader;
+// SPIR-V for Vulkan from the finished module (the native Linux host's form).
+pub mod spirv;
 mod threading;
 // On Linux too (`cache` names it): there dxil.dll does not load, and `Validator::load` says so.
 pub mod validator;

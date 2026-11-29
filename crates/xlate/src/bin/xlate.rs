@@ -25,6 +25,12 @@
 //! - `threads <x> <y> <z>` (compute, mesh: the DXIL's thread group)
 //! - descriptors not listed are heap-indexed at the title's own index (both heaps directly
 //!   indexed), each view of the kind the program reads it as (module notes of `emit`)
+//!
+//! With `--spirv` (`one` and `build`), each program is also written as SPIR-V for Vulkan,
+//! `<key>.spv` beside its `.bind` (the bindings: `emit::spirv`'s module notes), checked by
+//! `spirv-val` when it is on the path. Where the DXIL validator (dxil.dll) does not load (on
+//! Linux), the `.dxil` is not written and `.bind` and `.spv` are; a program whose SPIR-V is
+//! not made is a miss, by the reason the converter gives. Without `--spirv` nothing changes.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -42,6 +48,33 @@ fn main() {
         if let Err(e) = list(&args[2]) {
             eprintln!("xlate: {e}");
             std::process::exit(1);
+        }
+        return;
+    }
+    // `xlate one <container.dxbc> <out stem> --spirv`: the same, and <stem>.spv (SPIR-V for
+    // Vulkan, `spirv-val` run on it when installed); <stem>.dxil only where dxil.dll validates it.
+    if args.get(1).map(String::as_str) == Some("one") && args.len() == 5 && args[4] == "--spirv" {
+        xlate::emit::set_host_max_wave(32);
+        // SAFETY: set before any thread starts; the translator reads it once.
+        unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
+        if xlate::emit::constants_raw() {
+            xlate::emit::set_raw_views(xlate::emit::SLOT_STRIDES_COUNT);
+        }
+        let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref());
+        match std::fs::read(&args[2]).map_err(|e| e.to_string()).and_then(|c| spirv_files(&c, &mut v)) {
+            Ok((files, note)) => {
+                for (ext, bytes) in &files {
+                    if let Err(e) = std::fs::write(format!("{}.{ext}", args[3]), bytes) {
+                        println!("not converted: {e}");
+                        std::process::exit(2);
+                    }
+                }
+                println!("ok{note}");
+            }
+            Err(e) => {
+                println!("not converted: {e}");
+                std::process::exit(2);
+            }
         }
         return;
     }
@@ -223,7 +256,7 @@ fn main() {
                 std::process::exit(1);
             }
             xlate::emit::set_raw_views(raw);
-            build(&args[2], &args[4], num("--threads", 16) as usize)
+            build(&args[2], &args[4], num("--threads", 16) as usize, args.iter().any(|a| a == "--spirv"))
         }
         // (lane H) `xlate contract <shaders.rpf> --out <tsv> [--threads N]`: the compute
         // programs' contract table (CONTRACTS.md), translated as `build` translates them.
@@ -244,7 +277,7 @@ fn main() {
             unsafe { std::env::set_var("VICTORY_SLOT_REMAP", "1") };
             meshfit_cmd(&args[2], &args[4]).map(|_| 0)
         }
-        _ => Err("usage: xlate build <shaders.rpf> --out <cache folder> [--threads N] [--max-wave N] [--view-limit N] [--raw-views N] [--no-slot-remap]".into()),
+        _ => Err("usage: xlate build <shaders.rpf> --out <cache folder> [--threads N] [--max-wave N] [--view-limit N] [--raw-views N] [--no-slot-remap] [--spirv]\n       xlate one <container.dxbc> <out stem> [--spirv]".into()),
     };
     match r {
         Err(e) => {
@@ -355,8 +388,34 @@ fn pack(dir: &std::path::Path) -> Result<String, String> {
     Ok(format!("{}: {} programs, {} MB of {} MB of files, every one read back as its file through {opens} open, in {:.0} s", path.display(), loose.len(), size >> 20, bytes >> 20, t0.elapsed().as_secs_f64()))
 }
 
+/// `--spirv`: a container's files as SPIR-V's form of `build` makes them, by extension: `bind`,
+/// `spv`, and `dxil` where the DXIL validator `v` loads and takes it (else a note says why it is
+/// left out); or why there is no SPIR-V (a miss).
+fn spirv_files(c: &[u8], v: &mut Result<xlate::emit::validator::Validator, String>) -> Result<(Vec<(&'static str, Vec<u8>)>, String), String> {
+    let (mut h, spirv) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xlate::emit::spirv::translate_spirv(c))) {
+        Err(_) => return Err("translator panic".into()),
+        Ok(r) => r.map_err(|e| e.to_string())?,
+    };
+    let words = spirv.map_err(|e| format!("SPIR-V: {e}"))?;
+    let checked = match xlate::emit::spirv::external_validate(&words) {
+        Some(Err(e)) => return Err(format!("spirv-val: {}", e.lines().next().unwrap_or(""))),
+        Some(Ok(())) => "",
+        None => " (spirv-val not installed: the SPIR-V is not checked)",
+    };
+    let mut files = vec![("bind", bind(&h, &h.dxil).into_bytes()), ("spv", xlate::emit::spirv::words::bytes(&words))];
+    let note = match v {
+        Ok(v) => {
+            v.validate(&mut h.dxil).map_err(|e| format!("validator: {}", e.lines().next().unwrap_or("")))?;
+            files.push(("dxil", h.dxil.clone()));
+            checked.to_string()
+        }
+        Err(e) => format!("{checked} (no .dxil: {})", e.trim_end_matches('\0')),
+    };
+    Ok((files, note))
+}
+
 /// Returns the number of programs not converted (misses.tsv).
-fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
+fn build(rpf: &str, out: &str, threads: usize, spirv: bool) -> Result<usize, String> {
     let t0 = std::time::Instant::now();
     let out = std::path::PathBuf::from(out);
     let dxil_dir = out.join("dxil");
@@ -384,6 +443,18 @@ fn build(rpf: &str, out: &str, threads: usize) -> Result<usize, String> {
                     // (what an earlier build left of this program goes first: a form it no longer has)
                     for ext in ["dxil", "bind", "qm.dxil", "qm.bind", "tc.dxil", "tc.bind"] {
                         let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
+                    }
+                    // `--spirv`: SPIR-V's form of the program (`spirv_files`), its files in dxil\
+                    // (the quad-mask, thread-count and rectangle forms are not made in it)
+                    if spirv {
+                        let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.spv")));
+                        let res = spirv_files(c, &mut v).map(|(files, _)| {
+                            for (ext, bytes) in &files {
+                                let _ = std::fs::write(dxil_dir.join(format!("{key}.{ext}")), bytes);
+                            }
+                        });
+                        rows.lock().unwrap().push((k, kind, key, res));
+                        continue;
                     }
                     let made = xlate::cache::make(c, &mut v);
                     let res = made.map(|m| {

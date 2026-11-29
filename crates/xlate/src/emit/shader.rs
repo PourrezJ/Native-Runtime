@@ -1806,6 +1806,9 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // The same module as SPIR-V, where a caller asked for it (`super::spirv`): it only reads
+        // the module, so the DXIL below is what it would be without.
+        let spirv = super::spirv::wanted().then(|| super::spirv::convert(&self));
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
@@ -1885,7 +1888,11 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        let out = container::build(&parts);
+        if let Some(r) = spirv {
+            super::spirv::record(&out, r);
+        }
+        out
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

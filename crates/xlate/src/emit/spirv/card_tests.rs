@@ -1,0 +1,811 @@
+//! Translated programs run on the card through Vulkan, their results compared with what the
+//! console program computes: upstream's compute fixtures against the values its own test
+//! expects, and a console pixel program against the reference executor of `shader`
+//! (`shader::reference`, which runs the console code lane by lane as the console GPU does).
+//!
+//! The card is opened here with `ash` (re-exported by `crates/vk`) and not through `vk::Card`,
+//! whose device turns on no descriptor indexing: these programs read the view heap as arrays of
+//! descriptors (set 2). `VICTORY_VK_CARD=<part of a name>` picks the card as `vk` does; unset,
+//! the software renderer (llvmpipe) where there is one. With no Vulkan, or a card without the
+//! features, each test says so and checks nothing on the card.
+//!
+//! Descriptor layouts are read from the SPIR-V itself (its `DescriptorSet`/`Binding`
+//! decorations and variable types, [`reflect`]): the module notes' table is what a host builds.
+
+use std::collections::BTreeMap;
+
+use vk::ash;
+use vk::ash::vk as v;
+
+use super::tests::{self as t, through_engine};
+
+/// How many descriptors each heap binding (a runtime array) has here.
+const HEAP: u32 = 8;
+
+struct Gpu {
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    device: ash::Device,
+    queue: v::Queue,
+    family: u32,
+    memory: v::PhysicalDeviceMemoryProperties,
+    name: String,
+    /// VK_EXT_mesh_shader, where the card has it.
+    mesh: Option<ash::ext::mesh_shader::Device>,
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+/// The card with what the translated programs ask for, or why not.
+fn gpu() -> Result<Gpu, String> {
+    unsafe {
+        let entry = ash::Entry::load().map_err(|e| format!("no Vulkan loader: {e}"))?;
+        let app = v::ApplicationInfo::default().api_version(v::API_VERSION_1_3);
+        let instance = entry.create_instance(&v::InstanceCreateInfo::default().application_info(&app), None).map_err(|e| format!("instance: {e:?}"))?;
+        let cards = instance.enumerate_physical_devices().map_err(|e| format!("cards: {e:?}"))?;
+        let name_of = |p: v::PhysicalDevice| instance.get_physical_device_properties(p).device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+        let want = std::env::var("VICTORY_VK_CARD").ok().unwrap_or_else(|| "llvmpipe".into()).to_lowercase();
+        let Some(&physical) = cards.iter().find(|&&p| name_of(p).to_lowercase().contains(&want)).or(cards.first()) else {
+            instance.destroy_instance(None);
+            return Err("no Vulkan card".into());
+        };
+        let name = name_of(physical);
+        if instance.get_physical_device_properties(physical).api_version < v::API_VERSION_1_3 {
+            instance.destroy_instance(None);
+            return Err(format!("{name}: not Vulkan 1.3"));
+        }
+        let mut f11 = v::PhysicalDeviceVulkan11Features::default();
+        let mut f12 = v::PhysicalDeviceVulkan12Features::default();
+        let mut f13 = v::PhysicalDeviceVulkan13Features::default();
+        let mut f2 = v::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
+        instance.get_physical_device_features2(physical, &mut f2);
+        let core = f2.features;
+        let needed = [
+            ("shaderDrawParameters", f11.shader_draw_parameters),
+            ("runtimeDescriptorArray", f12.runtime_descriptor_array),
+            ("descriptorBindingPartiallyBound", f12.descriptor_binding_partially_bound),
+            ("shaderStorageBufferArrayNonUniformIndexing", f12.shader_storage_buffer_array_non_uniform_indexing),
+            ("shaderDemoteToHelperInvocation", f13.shader_demote_to_helper_invocation),
+            ("fragmentStoresAndAtomics", core.fragment_stores_and_atomics),
+        ];
+        if let Some((what, _)) = needed.iter().find(|(_, on)| *on != v::TRUE) {
+            instance.destroy_instance(None);
+            return Err(format!("{name}: no {what}"));
+        }
+        let family = instance
+            .get_physical_device_queue_family_properties(physical)
+            .iter()
+            .position(|f| f.queue_flags.contains(v::QueueFlags::GRAPHICS | v::QueueFlags::COMPUTE))
+            .ok_or("no queue that draws and computes")? as u32;
+        let mut on11 = v::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
+        let mut on12 = v::PhysicalDeviceVulkan12Features::default()
+            .runtime_descriptor_array(true)
+            .descriptor_binding_partially_bound(true)
+            .shader_storage_buffer_array_non_uniform_indexing(true)
+            .shader_sampled_image_array_non_uniform_indexing(f12.shader_sampled_image_array_non_uniform_indexing == v::TRUE)
+            .shader_uniform_buffer_array_non_uniform_indexing(f12.shader_uniform_buffer_array_non_uniform_indexing == v::TRUE);
+        let mut on13 = v::PhysicalDeviceVulkan13Features::default().shader_demote_to_helper_invocation(true);
+        let features = v::PhysicalDeviceFeatures::default().fragment_stores_and_atomics(true).shader_int64(core.shader_int64 == v::TRUE);
+        let queues = [v::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0])];
+        // Mesh programs, where the card has them.
+        let has_mesh = instance.enumerate_device_extension_properties(physical).unwrap_or_default().iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::mesh_shader::NAME)) && {
+            let mut m = v::PhysicalDeviceMeshShaderFeaturesEXT::default();
+            let mut f = v::PhysicalDeviceFeatures2::default().push_next(&mut m);
+            instance.get_physical_device_features2(physical, &mut f);
+            m.mesh_shader == v::TRUE
+        };
+        let mut on_mesh = v::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true);
+        let names = [ash::ext::mesh_shader::NAME.as_ptr()];
+        let mut info = v::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&features).push_next(&mut on11).push_next(&mut on12).push_next(&mut on13);
+        if has_mesh {
+            info = info.enabled_extension_names(&names).push_next(&mut on_mesh);
+        }
+        let device = instance.create_device(physical, &info, None).map_err(|e| format!("{name}: device: {e:?}"))?;
+        let mesh = has_mesh.then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
+        let queue = device.get_device_queue(family, 0);
+        let memory = instance.get_physical_device_memory_properties(physical);
+        Ok(Gpu { _entry: entry, instance, device, queue, family, memory, name, mesh })
+    }
+}
+
+/// A buffer the processor writes and reads, mapped.
+struct Buf {
+    buffer: v::Buffer,
+    memory: v::DeviceMemory,
+    ptr: *mut u32,
+    dwords: usize,
+}
+
+impl Gpu {
+    fn memory_type(&self, bits: u32, flags: v::MemoryPropertyFlags) -> u32 {
+        (0..self.memory.memory_type_count).find(|&i| bits >> i & 1 != 0 && self.memory.memory_types[i as usize].property_flags.contains(flags)).expect("a memory type")
+    }
+
+    fn buffer(&self, data: &[u32]) -> Buf {
+        unsafe {
+            let size = (data.len().max(1) * 4) as u64;
+            let usage = v::BufferUsageFlags::STORAGE_BUFFER | v::BufferUsageFlags::UNIFORM_BUFFER | v::BufferUsageFlags::TRANSFER_DST | v::BufferUsageFlags::TRANSFER_SRC;
+            let buffer = self.device.create_buffer(&v::BufferCreateInfo::default().size(size).usage(usage), None).unwrap();
+            let req = self.device.get_buffer_memory_requirements(buffer);
+            let ty = self.memory_type(req.memory_type_bits, v::MemoryPropertyFlags::HOST_VISIBLE | v::MemoryPropertyFlags::HOST_COHERENT);
+            let memory = self.device.allocate_memory(&v::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None).unwrap();
+            self.device.bind_buffer_memory(buffer, memory, 0).unwrap();
+            let ptr = self.device.map_memory(memory, 0, v::WHOLE_SIZE, v::MemoryMapFlags::empty()).unwrap() as *mut u32;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            Buf { buffer, memory, ptr, dwords: data.len().max(1) }
+        }
+    }
+
+    fn read(&self, b: &Buf) -> Vec<u32> {
+        unsafe { std::slice::from_raw_parts(b.ptr, b.dwords).to_vec() }
+    }
+
+    fn free(&self, b: Buf) {
+        unsafe {
+            self.device.destroy_buffer(b.buffer, None);
+            self.device.free_memory(b.memory, None);
+        }
+    }
+
+    /// Records with `f`, submits, waits.
+    fn run(&self, f: impl FnOnce(v::CommandBuffer)) {
+        unsafe {
+            let d = &self.device;
+            let pool = d.create_command_pool(&v::CommandPoolCreateInfo::default().queue_family_index(self.family), None).unwrap();
+            let list = d.allocate_command_buffers(&v::CommandBufferAllocateInfo::default().command_pool(pool).level(v::CommandBufferLevel::PRIMARY).command_buffer_count(1)).unwrap()[0];
+            d.begin_command_buffer(list, &v::CommandBufferBeginInfo::default()).unwrap();
+            f(list);
+            d.end_command_buffer(list).unwrap();
+            let fence = d.create_fence(&v::FenceCreateInfo::default(), None).unwrap();
+            let lists = [list];
+            d.queue_submit(self.queue, &[v::SubmitInfo::default().command_buffers(&lists)], fence).unwrap();
+            d.wait_for_fences(&[fence], true, 20_000_000_000).unwrap();
+            d.destroy_fence(fence, None);
+            d.destroy_command_pool(pool, None);
+        }
+    }
+
+    fn module(&self, words: &[u32]) -> v::ShaderModule {
+        unsafe { self.device.create_shader_module(&v::ShaderModuleCreateInfo::default().code(words), None).unwrap() }
+    }
+}
+
+/// The descriptors a module declares: (set, binding) -> (type, count; a runtime array: [`HEAP`]).
+fn reflect(w: &[u32]) -> BTreeMap<(u32, u32), (v::DescriptorType, u32)> {
+    let mut sets = BTreeMap::new();
+    let mut bindings = BTreeMap::new();
+    let mut pointers = BTreeMap::new();
+    let mut runtime = BTreeMap::new();
+    let mut images = BTreeMap::new();
+    let mut samplers = Vec::new();
+    let mut vars = Vec::new();
+    let mut i = 5;
+    while i < w.len() {
+        let (n, op) = ((w[i] >> 16) as usize, w[i] & 0xFFFF);
+        let o = &w[i + 1..i + n];
+        match op {
+            71 if o[1] == 34 => {
+                sets.insert(o[0], o[2]);
+            }
+            71 if o[1] == 33 => {
+                bindings.insert(o[0], o[2]);
+            }
+            32 => {
+                pointers.insert(o[0], (o[1], o[2]));
+            }
+            29 => {
+                runtime.insert(o[0], o[1]);
+            }
+            25 => {
+                images.insert(o[0], (o[2], o[6]));
+            }
+            26 => samplers.push(o[0]),
+            59 => vars.push((o[1], o[0])),
+            _ => {}
+        }
+        i += n;
+    }
+    let mut out = BTreeMap::new();
+    for (var, ptr) in vars {
+        let (Some(&set), Some(&binding)) = (sets.get(&var), bindings.get(&var)) else { continue };
+        let (class, mut pointee) = pointers[&ptr];
+        let mut count = 1;
+        if let Some(&e) = runtime.get(&pointee) {
+            pointee = e;
+            count = HEAP;
+        }
+        let ty = match class {
+            2 => v::DescriptorType::UNIFORM_BUFFER,
+            12 => v::DescriptorType::STORAGE_BUFFER,
+            _ if samplers.contains(&pointee) => v::DescriptorType::SAMPLER,
+            _ => match images.get(&pointee) {
+                Some(&(5, 1)) => v::DescriptorType::UNIFORM_TEXEL_BUFFER,
+                Some(&(5, _)) => v::DescriptorType::STORAGE_TEXEL_BUFFER,
+                Some(&(_, 1)) => v::DescriptorType::SAMPLED_IMAGE,
+                _ => v::DescriptorType::STORAGE_IMAGE,
+            },
+        };
+        out.insert((set, binding), (ty, count));
+    }
+    out
+}
+
+/// Descriptor sets for the bindings of `modules`: the layouts (sets 0-3, empty where unused),
+/// the pool and the sets.
+struct Sets {
+    layouts: Vec<v::DescriptorSetLayout>,
+    pool: v::DescriptorPool,
+    sets: Vec<v::DescriptorSet>,
+    kinds: BTreeMap<(u32, u32), (v::DescriptorType, u32)>,
+}
+
+impl Sets {
+    fn new(g: &Gpu, modules: &[&[u32]]) -> Sets {
+        let mut kinds = BTreeMap::new();
+        for m in modules {
+            kinds.extend(reflect(m));
+        }
+        unsafe {
+            let mut layouts = Vec::new();
+            for set in 0..4 {
+                let list: Vec<v::DescriptorSetLayoutBinding> = kinds
+                    .iter()
+                    .filter(|((s, _), _)| *s == set)
+                    .map(|(&(_, b), &(ty, n))| v::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(n).stage_flags(v::ShaderStageFlags::ALL))
+                    .collect();
+                let flags: Vec<v::DescriptorBindingFlags> = list.iter().map(|_| v::DescriptorBindingFlags::PARTIALLY_BOUND).collect();
+                let mut bf = v::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
+                let info = v::DescriptorSetLayoutCreateInfo::default().bindings(&list).push_next(&mut bf);
+                layouts.push(g.device.create_descriptor_set_layout(&info, None).unwrap());
+            }
+            let sizes: Vec<v::DescriptorPoolSize> = [
+                v::DescriptorType::UNIFORM_BUFFER,
+                v::DescriptorType::STORAGE_BUFFER,
+                v::DescriptorType::SAMPLER,
+                v::DescriptorType::SAMPLED_IMAGE,
+                v::DescriptorType::STORAGE_IMAGE,
+                v::DescriptorType::UNIFORM_TEXEL_BUFFER,
+                v::DescriptorType::STORAGE_TEXEL_BUFFER,
+            ]
+            .into_iter()
+            .map(|ty| v::DescriptorPoolSize { ty, descriptor_count: 64 })
+            .collect();
+            let pool = g.device.create_descriptor_pool(&v::DescriptorPoolCreateInfo::default().max_sets(4).pool_sizes(&sizes), None).unwrap();
+            let sets = g.device.allocate_descriptor_sets(&v::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)).unwrap();
+            Sets { layouts, pool, sets, kinds }
+        }
+    }
+
+    /// Writes buffer `b` at (set, binding, element) as the binding's kind.
+    fn buffer(&self, g: &Gpu, set: u32, binding: u32, element: u32, b: &Buf) {
+        let (ty, _) = self.kinds[&(set, binding)];
+        let info = [v::DescriptorBufferInfo { buffer: b.buffer, offset: 0, range: v::WHOLE_SIZE }];
+        let w = v::WriteDescriptorSet::default().dst_set(self.sets[set as usize]).dst_binding(binding).dst_array_element(element).descriptor_type(ty).buffer_info(&info);
+        unsafe { g.device.update_descriptor_sets(&[w], &[]) };
+    }
+
+    fn free(self, g: &Gpu) {
+        unsafe {
+            g.device.destroy_descriptor_pool(self.pool, None);
+            for l in self.layouts {
+                g.device.destroy_descriptor_set_layout(l, None);
+            }
+        }
+    }
+}
+
+/// Runs compute module `w` in one group: the set-up `bind` writes the descriptors.
+fn dispatch(g: &Gpu, w: &[u32], bind: impl FnOnce(&Sets)) {
+    unsafe {
+        let d = &g.device;
+        let sets = Sets::new(g, &[w]);
+        bind(&sets);
+        let layout = d.create_pipeline_layout(&v::PipelineLayoutCreateInfo::default().set_layouts(&sets.layouts), None).unwrap();
+        let module = g.module(w);
+        let stage = v::PipelineShaderStageCreateInfo::default().stage(v::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let pipeline = d.create_compute_pipelines(v::PipelineCache::null(), &[v::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|e| e.1).unwrap()[0];
+        g.run(|list| {
+            d.cmd_bind_pipeline(list, v::PipelineBindPoint::COMPUTE, pipeline);
+            d.cmd_bind_descriptor_sets(list, v::PipelineBindPoint::COMPUTE, layout, 0, &sets.sets, &[]);
+            d.cmd_dispatch(list, 1, 1, 1);
+        });
+        d.destroy_pipeline(pipeline, None);
+        d.destroy_shader_module(module, None);
+        d.destroy_pipeline_layout(layout, None);
+        sets.free(g);
+    }
+}
+
+fn card() -> Option<Gpu> {
+    match gpu() {
+        Ok(g) => {
+            eprintln!("card: {}", g.name);
+            Some(g)
+        }
+        Err(e) => {
+            eprintln!("no card for the SPIR-V programs ({e}): nothing run on a card");
+            None
+        }
+    }
+}
+
+/// Upstream's scalar-load fixture on the card: three scalar loads of a table's raw SRV (eight
+/// dwords at the root constant's offset, four at byte 8, sixteen at the second root constant
+/// plus 4), each dword stored in turn to the table's raw UAV; the dwords upstream's own test
+/// expects (all within the buffer here).
+#[test]
+fn upstreams_scalar_loads_run_on_the_card() {
+    let Some(g) = card() else { return };
+    let (h, spirv) = through_engine(&t::upstream_scalar_loads(), &[], &[]);
+    let w = spirv.unwrap();
+    // The table at heap slot 2: the SRV there, the UAV (8 dwords on) at slot 3.
+    let (slot, s0, s1) = (2u32, 16u32, 12u32);
+    let mut user = vec![0u32; (h.user_data_dwords().max(4) as usize).next_multiple_of(4)];
+    for u in &h.user_data {
+        user[u.index as usize] = match (u.root, u.index) {
+            (crate::RootType::Table, _) => slot * 32,
+            (_, 0) => s0,
+            (_, 1) => s1,
+            _ => 0,
+        };
+    }
+    let data: Vec<u32> = (0..32u32).map(|i| 0x1111_1111u32.wrapping_mul(i + 1) ^ 0x8000_0000).collect();
+    let (ub, src, dst) = (g.buffer(&user), g.buffer(&data), g.buffer(&[0u32; 32]));
+    dispatch(&g, &w, |s| {
+        s.buffer(&g, super::set::FIXED, super::binding::USER_DATA, 0, &ub);
+        s.buffer(&g, super::set::VIEWS, super::binding::HEAP_BUFFER, slot, &src);
+        s.buffer(&g, super::set::VIEWS, super::binding::HEAP_RW_BUFFER, slot + 1, &dst);
+    });
+    let out = g.read(&dst);
+    let mut want = Vec::new();
+    for (start, n) in [(s0, 8u32), (8, 4), (s1 + 4, 16)] {
+        want.extend((0..n).map(|k| data[((start + 4 * k) / 4) as usize]));
+    }
+    assert_eq!(out[..28], want[..], "on {}", g.name);
+    for b in [ub, src, dst] {
+        g.free(b);
+    }
+}
+
+/// A console compute loop on the card: each of 64 threads adds its id once per iteration of a
+/// loop whose count is a root constant, and stores the sum.
+#[test]
+fn a_console_compute_loop_runs_on_the_card() {
+    let Some(g) = card() else { return };
+    let (h, spirv) = through_engine(&t::looping_compute(), &[], &[]);
+    let w = spirv.unwrap();
+    for n in [1u32, 5, 37] {
+        let slot = 5u32;
+        let mut user = vec![0u32; (h.user_data_dwords().max(4) as usize).next_multiple_of(4)];
+        for u in &h.user_data {
+            user[u.index as usize] = match u.root {
+                crate::RootType::Table => slot * 32,
+                _ if u.index == 0 => n,
+                _ => 0,
+            };
+        }
+        let (ub, dst) = (g.buffer(&user), g.buffer(&[0xDEAD_BEEFu32; 64]));
+        dispatch(&g, &w, |s| {
+            s.buffer(&g, super::set::FIXED, super::binding::USER_DATA, 0, &ub);
+            s.buffer(&g, super::set::VIEWS, super::binding::HEAP_RW_BUFFER, slot, &dst);
+        });
+        let out = g.read(&dst);
+        let want: Vec<u32> = (0..64u32).map(|t| t * n).collect();
+        assert_eq!(out, want, "{n} iterations on {}", g.name);
+        g.free(ub);
+        g.free(dst);
+    }
+}
+
+/// Draws a triangle over a `w` x `h` R32G32B32A32 picture with vertex program `vs` and pixel
+/// program `ps`; the pixels (four floats each, as bits), rows top first. Uncovered pixels keep
+/// the clear's -1234.
+fn draw(g: &Gpu, vs: &[u32], ps: &[u32], w: u32, h: u32) -> Vec<[u32; 4]> {
+    draw_with(g, vs, false, ps, w, h)
+}
+
+/// [`draw`] with the first stage a vertex program, or a mesh program (`mesh`: one group).
+fn draw_with(g: &Gpu, vs: &[u32], mesh: bool, ps: &[u32], w: u32, h: u32) -> Vec<[u32; 4]> {
+    unsafe {
+        let d = &g.device;
+        let format = v::Format::R32G32B32A32_SFLOAT;
+        let image = d
+            .create_image(
+                &v::ImageCreateInfo::default()
+                    .image_type(v::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(v::Extent3D { width: w, height: h, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(v::SampleCountFlags::TYPE_1)
+                    .usage(v::ImageUsageFlags::COLOR_ATTACHMENT | v::ImageUsageFlags::TRANSFER_SRC),
+                None,
+            )
+            .unwrap();
+        let req = d.get_image_memory_requirements(image);
+        let mem = d.allocate_memory(&v::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(g.memory_type(req.memory_type_bits, v::MemoryPropertyFlags::DEVICE_LOCAL)), None).unwrap();
+        d.bind_image_memory(image, mem, 0).unwrap();
+        let range = v::ImageSubresourceRange { aspect_mask: v::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let view = d.create_image_view(&v::ImageViewCreateInfo::default().image(image).view_type(v::ImageViewType::TYPE_2D).format(format).subresource_range(range), None).unwrap();
+        let attachment = [v::AttachmentDescription::default()
+            .format(format)
+            .samples(v::SampleCountFlags::TYPE_1)
+            .load_op(v::AttachmentLoadOp::CLEAR)
+            .store_op(v::AttachmentStoreOp::STORE)
+            .initial_layout(v::ImageLayout::UNDEFINED)
+            .final_layout(v::ImageLayout::TRANSFER_SRC_OPTIMAL)];
+        let color = [v::AttachmentReference { attachment: 0, layout: v::ImageLayout::COLOR_ATTACHMENT_OPTIMAL }];
+        let subpass = [v::SubpassDescription::default().pipeline_bind_point(v::PipelineBindPoint::GRAPHICS).color_attachments(&color)];
+        let after = [v::SubpassDependency {
+            src_subpass: 0,
+            dst_subpass: v::SUBPASS_EXTERNAL,
+            src_stage_mask: v::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            dst_stage_mask: v::PipelineStageFlags::TRANSFER,
+            src_access_mask: v::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            dst_access_mask: v::AccessFlags::TRANSFER_READ,
+            dependency_flags: v::DependencyFlags::empty(),
+        }];
+        let pass = d.create_render_pass(&v::RenderPassCreateInfo::default().attachments(&attachment).subpasses(&subpass).dependencies(&after), None).unwrap();
+        let views = [view];
+        let fb = d.create_framebuffer(&v::FramebufferCreateInfo::default().render_pass(pass).attachments(&views).width(w).height(h).layers(1), None).unwrap();
+        let sets = Sets::new(g, &[vs, ps]);
+        let layout = d.create_pipeline_layout(&v::PipelineLayoutCreateInfo::default().set_layouts(&sets.layouts), None).unwrap();
+        let (vm, pm) = (g.module(vs), g.module(ps));
+        let stages = [
+            v::PipelineShaderStageCreateInfo::default().stage(if mesh { v::ShaderStageFlags::MESH_EXT } else { v::ShaderStageFlags::VERTEX }).module(vm).name(c"main"),
+            v::PipelineShaderStageCreateInfo::default().stage(v::ShaderStageFlags::FRAGMENT).module(pm).name(c"main"),
+        ];
+        let vertex = v::PipelineVertexInputStateCreateInfo::default();
+        let assembly = v::PipelineInputAssemblyStateCreateInfo::default().topology(v::PrimitiveTopology::TRIANGLE_LIST);
+        let viewports = [v::Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 }];
+        let scissors = [v::Rect2D { offset: v::Offset2D { x: 0, y: 0 }, extent: v::Extent2D { width: w, height: h } }];
+        let viewport = v::PipelineViewportStateCreateInfo::default().viewports(&viewports).scissors(&scissors);
+        let raster = v::PipelineRasterizationStateCreateInfo::default().polygon_mode(v::PolygonMode::FILL).cull_mode(v::CullModeFlags::NONE).line_width(1.0);
+        let samples = v::PipelineMultisampleStateCreateInfo::default().rasterization_samples(v::SampleCountFlags::TYPE_1);
+        let blend_att = [v::PipelineColorBlendAttachmentState::default().color_write_mask(v::ColorComponentFlags::RGBA)];
+        let blend = v::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+        let info = v::GraphicsPipelineCreateInfo::default().stages(&stages);
+        let info = if mesh { info } else { info.vertex_input_state(&vertex).input_assembly_state(&assembly) };
+        let info = info
+            .viewport_state(&viewport)
+            .rasterization_state(&raster)
+            .multisample_state(&samples)
+            .color_blend_state(&blend)
+            .layout(layout)
+            .render_pass(pass)
+            .subpass(0);
+        let pipeline = d.create_graphics_pipelines(v::PipelineCache::null(), &[info], None).map_err(|e| e.1).unwrap()[0];
+        let out = g.buffer(&vec![0u32; (w * h * 4) as usize]);
+        g.run(|list| {
+            let clear = [v::ClearValue { color: v::ClearColorValue { float32: [-1234.0; 4] } }];
+            let begin = v::RenderPassBeginInfo::default().render_pass(pass).framebuffer(fb).render_area(scissors[0]).clear_values(&clear);
+            d.cmd_begin_render_pass(list, &begin, v::SubpassContents::INLINE);
+            d.cmd_bind_pipeline(list, v::PipelineBindPoint::GRAPHICS, pipeline);
+            d.cmd_bind_descriptor_sets(list, v::PipelineBindPoint::GRAPHICS, layout, 0, &sets.sets, &[]);
+            if mesh {
+                g.mesh.as_ref().expect("mesh programs").cmd_draw_mesh_tasks(list, 1, 1, 1);
+            } else {
+                d.cmd_draw(list, 3, 1, 0, 0);
+            }
+            d.cmd_end_render_pass(list);
+            let region = v::BufferImageCopy::default()
+                .image_subresource(v::ImageSubresourceLayers { aspect_mask: v::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .image_extent(v::Extent3D { width: w, height: h, depth: 1 });
+            d.cmd_copy_image_to_buffer(list, image, v::ImageLayout::TRANSFER_SRC_OPTIMAL, out.buffer, &[region]);
+        });
+        let px = g.read(&out).chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+        g.free(out);
+        d.destroy_pipeline(pipeline, None);
+        d.destroy_shader_module(vm, None);
+        d.destroy_shader_module(pm, None);
+        d.destroy_pipeline_layout(layout, None);
+        sets.free(g);
+        d.destroy_framebuffer(fb, None);
+        d.destroy_render_pass(pass, None);
+        d.destroy_image_view(view, None);
+        d.destroy_image(image, None);
+        d.free_memory(mem, None);
+        px
+    }
+}
+
+/// The console pixel program run by the reference executor for one row of 32 pixels (a wave
+/// of 32, lane = column) with `setup` giving each lane's registers: the exported colour per
+/// lane, as bits.
+fn reference_row(native: &crate::native::NativeProgram, setup: impl Fn(&mut shader::reference::Wave, usize), params: Vec<[[u32; 3]; 4]>) -> Vec<[u32; 4]> {
+    let mut code = native.code.clone();
+    code.extend(shader::isa::S_CODE_END.to_le_bytes());
+    let code = shader::isa::decode(&code).unwrap();
+    let mut wave = shader::reference::Wave::new(32);
+    for lane in 0..32 {
+        setup(&mut wave, lane);
+    }
+    let mut mem = shader::reference::Memory::default();
+    mem.params = params;
+    let done = shader::reference::run(&code, wave, &mem, 10_000).unwrap();
+    let e = done.exports.iter().find(|e| e.target == 0).expect("a colour export");
+    (0..32).map(|l| [0, 1, 2, 3].map(|k| e.component(l, k).unwrap())).collect()
+}
+
+/// The console vertex and pixel programs translated together, drawn on the card; every pixel
+/// is what the reference executor computes for the console pixel program at that pixel's
+/// centre (SV_Position), bit for bit.
+#[test]
+fn a_console_vertex_and_pixel_program_draw_what_the_reference_computes() {
+    let Some(g) = card() else { return };
+    let (vi, vo) = t::full_screen_vertex_signatures();
+    let (_, vs) = through_engine(&t::full_screen_vertex(), &vi, &vo);
+    let (pi, po) = t::position_pixel_signatures();
+    let ps_native = t::position_pixel();
+    let (_, ps) = through_engine(&ps_native, &pi, &po);
+    let (w, h) = (32u32, 8u32);
+    let px = draw(&g, &vs.unwrap(), &ps.unwrap(), w, h);
+    let mut checked = 0;
+    for y in 0..h {
+        let want = reference_row(
+            &ps_native,
+            |wave, lane| {
+                wave.v[0][lane] = (lane as f32 + 0.5).to_bits();
+                wave.v[1][lane] = (y as f32 + 0.5).to_bits();
+            },
+            Vec::new(),
+        );
+        for x in 0..w {
+            let got = px[(y * w + x) as usize];
+            assert_eq!(got, want[x as usize], "pixel ({x}, {y}) on {}: card {:?}, reference {:?}", g.name, got.map(f32::from_bits), want[x as usize].map(f32::from_bits));
+            checked += 1;
+        }
+    }
+    // (and both sides of the program's lane branch were taken: x * y doubled in even columns)
+    let at = |x: u32, y: u32| f32::from_bits(px[(y * w + x) as usize][0]);
+    assert_eq!((at(0, 1), at(1, 1)), (0.5 * 1.5 * 2.0, 1.5 * 1.5), "the even column doubled, the odd one not");
+    eprintln!("{checked} pixels as the reference computes them on {}", g.name);
+}
+
+/// The console vertex program's TEXCOORD0 (its clip position) interpolated by the translated
+/// pixel program (`v_interp_p1/p2`): at each pixel, what the reference executor computes from
+/// the triangle's parameters and that pixel's barycentrics, within rounding (the card's
+/// interpolation is its own), and the position the pixel stands at.
+#[test]
+fn a_console_interpolation_reads_what_the_vertex_program_wrote() {
+    let Some(g) = card() else { return };
+    let (vi, vo) = t::full_screen_vertex_signatures();
+    let (_, vs) = through_engine(&t::full_screen_vertex(), &vi, &vo);
+    let (pi, po) = t::interpolating_pixel_signatures();
+    let ps_native = t::interpolating_pixel();
+    let (_, ps) = through_engine(&ps_native, &pi, &po);
+    let (w, h) = (32u32, 8u32);
+    let px = draw(&g, &vs.unwrap(), &ps.unwrap(), w, h);
+    // The triangle's TEXCOORD0 at its vertices (-1, -1), (3, -1), (-1, 3): P0, P1 - P0, P2 - P0.
+    let params = vec![[[(-1f32).to_bits(), 4f32.to_bits(), 0f32.to_bits()], [(-1f32).to_bits(), 0f32.to_bits(), 4f32.to_bits()], [0; 3], [0; 3]]];
+    for y in 0..h {
+        let ndc = |p: u32, n: u32| (p as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+        let want = reference_row(
+            &ps_native,
+            |wave, lane| {
+                // i and j: the weights of vertices 1 and 2 at this pixel's centre
+                wave.v[0][lane] = ((ndc(lane as u32, w) + 1.0) / 4.0).to_bits();
+                wave.v[1][lane] = ((ndc(y, h) + 1.0) / 4.0).to_bits();
+            },
+            params.clone(),
+        );
+        for x in 0..w {
+            let got = px[(y * w + x) as usize].map(f32::from_bits);
+            let r = want[x as usize].map(f32::from_bits);
+            for k in 0..4 {
+                assert!((got[k] - r[k]).abs() <= 1e-5, "pixel ({x}, {y}) channel {k} on {}: card {got:?}, reference {r:?}", g.name);
+            }
+            assert!((got[0] - ndc(x, w)).abs() <= 1e-5 && (got[1] - ndc(y, h)).abs() <= 1e-5, "pixel ({x}, {y}): {got:?}");
+        }
+    }
+}
+
+/// What DXIL's definitions give for [`t::ops_program`]'s thread `t` (wave results from the
+/// lane index and count the card reported: lanes of a wave are taken as consecutive threads).
+fn ops_expected(t: u32, lane: u32, count: u32) -> Vec<u32> {
+    let a = t.wrapping_mul(0x9E37_79B9);
+    let ibfe = |w: u32, o: u32, v: u32, signed: bool| -> u32 {
+        let (w, o) = (w & 31, o & 31);
+        if w == 0 {
+            0
+        } else if w + o < 32 {
+            let up = v << (32 - w - o);
+            if signed { ((up as i32) >> (32 - w)) as u32 } else { up >> (32 - w) }
+        } else if signed {
+            ((v as i32) >> o) as u32
+        } else {
+            v >> o
+        }
+    };
+    let bfi = |w: u32, o: u32, x: u32, y: u32| {
+        let (w, o) = (w & 31, o & 31);
+        let mask = ((1u32 << w) - 1) << o;
+        (x << o & mask) | (y & !mask)
+    };
+    let shi = |x: i32| if x == 0 || x == -1 { u32::MAX } else { (if x < 0 { !x } else { x } as u32).leading_zeros() };
+    let f = (t as i32 - 30) as f32 * 0.0625;
+    let nmax = |x: f32, y: f32| if x.is_nan() { y } else if y.is_nan() { x } else { x.max(y) };
+    let nmin = |x: f32, y: f32| if x.is_nan() { y } else if y.is_nan() { x } else { x.min(y) };
+    let other = if t % 2 == 0 { f32::NAN } else { 0.25 };
+    let sat = if t == 63 { 0.0 } else { f.clamp(0.0, 1.0) };
+    // f's half: every f here is a multiple of 1/16 within [-1.875, 2.0625], exact in a half
+    let half = {
+        let b = f.to_bits();
+        let sign = (b >> 31) << 15;
+        if f == 0.0 {
+            sign
+        } else {
+            let e = ((b >> 23) & 0xFF) as i32 - 127;
+            sign | ((e + 15) as u32) << 10 | (b & 0x7F_FFFF) >> 13
+        }
+    };
+    let f8 = f * 8.0;
+    let first = t - lane;
+    let wave: Vec<u32> = (first..first + count).filter(|&x| x < 64).collect();
+    let before: Vec<u32> = (first..t).collect();
+    let ballot = wave.iter().filter(|&&x| x % 2 == 1 && x - first < 32).fold(0u32, |m, &x| m | 1 << (x - first));
+    vec![
+        a.count_ones(),
+        if a == 0 { u32::MAX } else { a.trailing_zeros() },
+        if a == 0 { u32::MAX } else { a.leading_zeros() },
+        shi(a as i32),
+        a.reverse_bits(),
+        ibfe(t, 7 * t, a, true),
+        ibfe(t, 7 * t, a, false),
+        bfi(t, 3 * t, a, !a),
+        sat.to_bits(),
+        nmax(f, other).to_bits(),
+        nmin(f, other).to_bits(),
+        f8.round_ties_even().to_bits(),
+        f8.floor().to_bits(),
+        f8.ceil().to_bits(),
+        f8.trunc().to_bits(),
+        (f8 - f8.floor()).to_bits(),
+        f.to_bits(),
+        half,
+        a.min(1000 * t),
+        (a as i32).max((1000 * t) as i32) as u32,
+        a / (t + 1),
+        a % (t + 1),
+        (f * 100.0) as i32 as u32,
+        ((t as i32 - 30) as f32).to_bits(),
+        lane,
+        count,
+        first,
+        wave.iter().sum(),
+        before.iter().sum(),
+        wave.iter().filter(|&&x| x % 2 == 1).count() as u32,
+        before.iter().filter(|&&x| x % 2 == 1).count() as u32,
+        ballot,
+        u32::from(wave.contains(&5)),
+        63 - t,
+        (0..64).sum(),
+    ]
+}
+
+/// The operations whose SPIR-V is more than one instruction, run on the card: every thread's
+/// results are DXIL's definitions (computed here), the compare-exchange has one winner whose
+/// value is its own, and the atomic adds' old values are 0 to 63 once each.
+#[test]
+fn the_operations_compute_dxils_definitions_on_the_card() {
+    let Some(g) = card() else { return };
+    let (_, w) = t::ops_program();
+    let w = w.unwrap();
+    let ops = t::OPS as usize;
+    let (out, counter) = (g.buffer(&vec![0xDEAD_BEEFu32; 64 * ops]), g.buffer(&[0u32]));
+    dispatch(&g, &w, |s| {
+        s.buffer(&g, super::set::ROOT, 0, 0, &out);
+        s.buffer(&g, super::set::ROOT, 1, 0, &counter);
+    });
+    let got = g.read(&out);
+    let names = [
+        "countbits", "firstbitLo", "firstbitHi", "firstbitSHi", "bfrev", "Ibfe", "Ubfe", "Bfi", "saturate", "FMax", "FMin", "round_ne", "round_ni", "round_pi", "round_z", "frc",
+        "half and back", "half", "UMin", "SMax", "udiv", "urem", "fptosi", "sitofp", "lane index", "lane count", "first lane", "wave sum", "wave prefix sum", "odd count",
+        "odd prefix count", "ballot", "any t = 5", "group-shared mirror", "group-shared atomic sum",
+    ];
+    let (mut winners, mut finals, mut olds) = (Vec::new(), Vec::new(), Vec::new());
+    for t in 0..64u32 {
+        let r = &got[t as usize * ops..(t as usize + 1) * ops];
+        let (lane, count) = (r[24], r[25]);
+        assert!(lane < count && count.is_power_of_two() && count <= 64, "thread {t}: lane {lane} of {count}");
+        let want = ops_expected(t, lane, count);
+        for (k, name) in names.iter().enumerate() {
+            assert_eq!(r[k], want[k], "thread {t}: {name} on {} (card {:#x}, DXIL {:#x})", g.name, r[k], want[k]);
+        }
+        // the compare-exchange's win flag and the final value; the atomic add's old value
+        if r[35] == 1 {
+            winners.push(t);
+        }
+        finals.push(r[36]);
+        olds.push(r[37]);
+    }
+    assert_eq!(winners.len(), 1, "one compare-exchange wins: {winners:?}");
+    assert!(finals.iter().all(|&x| x == winners[0] + 1), "the winner's value everywhere: {finals:?}");
+    olds.sort_unstable();
+    assert_eq!(olds, (0..64).collect::<Vec<u32>>(), "each old value once");
+    assert_eq!(g.read(&counter)[0], 64);
+    eprintln!("{} operations x 64 threads as DXIL defines them on {}", names.len(), g.name);
+    g.free(out);
+    g.free(counter);
+}
+
+/// Upstream's triangle mesh program (a console mesh program: 32 lanes, each vertex its lane's
+/// corner, primitive (0, 1, 2) over the whole target) drawn with the console pixel program of
+/// the vertex test: every pixel as the reference executor computes the pixel program there.
+#[test]
+fn a_console_mesh_program_draws_what_the_reference_computes() {
+    let Some(g) = card() else { return };
+    if g.mesh.is_none() {
+        eprintln!("{} has no mesh programs: nothing drawn", g.name);
+        return;
+    }
+    // llvmpipe (Mesa with LLVM 19) draws nothing from a mesh program that writes its position
+    // a channel at a time, as the translation does (one store per console export channel):
+    // checked with glslang's own SPIR-V of the same GLSL written both ways (whole vector:
+    // drawn; channel by channel: nothing). RADV draws both.
+    if g.name.contains("llvmpipe") {
+        eprintln!("{}: mesh programs writing the position by channel are not drawn by this renderer; nothing checked", g.name);
+        return;
+    }
+    let (pi, po) = t::position_pixel_signatures();
+    let ps_native = t::position_pixel();
+    let (_, ps) = through_engine(&ps_native, &pi, &po);
+    let ps = ps.unwrap();
+    let (w, h) = (32u32, 8u32);
+    // (the primitive plain, and with its edge flags: the same triangle)
+    for prim in [0x0020_0400u32, 0x2028_0600] {
+        let (native, outputs) = t::upstream_triangle_mesh(prim);
+        let (_, ms) = through_engine(&native, &[], &outputs);
+        let px = draw_with(&g, &ms.unwrap(), true, &ps, w, h);
+        for y in 0..h {
+            let want = reference_row(
+                &ps_native,
+                |wave, lane| {
+                    wave.v[0][lane] = (lane as f32 + 0.5).to_bits();
+                    wave.v[1][lane] = (y as f32 + 0.5).to_bits();
+                },
+                Vec::new(),
+            );
+            for x in 0..w {
+                assert_eq!(px[(y * w + x) as usize], want[x as usize], "primitive {prim:#x}, pixel ({x}, {y}) on {}", g.name);
+            }
+        }
+    }
+    eprintln!("a mesh program's triangle drawn as the reference computes on {}", g.name);
+}
+
+
+/// A whole container through the public entry (`translate_spirv`) run on the card: each of 64
+/// threads stores 3 x its id to the table's UAV, which the `.bind` contract places at heap slot
+/// (user-data dword 4) / 32.
+#[test]
+fn a_container_through_the_public_entry_runs_on_the_card() {
+    let Some(g) = card() else { return };
+    let (h, spirv) = super::translate_spirv(&t::fspx_container()).unwrap();
+    let w = spirv.unwrap();
+    let slot = 6u32;
+    let mut user = vec![0u32; (h.user_data_dwords().max(4) as usize).next_multiple_of(4)];
+    for u in &h.user_data {
+        if u.root == crate::RootType::Table {
+            user[u.index as usize] = slot * 32;
+        }
+    }
+    let (ub, dst) = (g.buffer(&user), g.buffer(&[0u32; 64]));
+    dispatch(&g, &w, |s| {
+        if s.kinds.contains_key(&(super::set::FIXED, super::binding::USER_DATA)) {
+            s.buffer(&g, super::set::FIXED, super::binding::USER_DATA, 0, &ub);
+        }
+        s.buffer(&g, super::set::VIEWS, super::binding::HEAP_RW_BUFFER, slot, &dst);
+    });
+    assert_eq!(g.read(&dst), (0..64u32).map(|t| 3 * t).collect::<Vec<_>>(), "on {}", g.name);
+    g.free(ub);
+    g.free(dst);
+}

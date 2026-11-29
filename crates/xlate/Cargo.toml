@@ -29,6 +29,11 @@ windows = { workspace = true, features = [
 [target.'cfg(not(windows))'.dependencies]
 facade = { path = "../facade" }
 
+# Tests only: translated SPIR-V programs run on the card through Vulkan (`emit::spirv`'s card
+# tests use `vk::ash` directly).
+[target.'cfg(not(windows))'.dev-dependencies]
+vk = { path = "../vk" }
+
 [features]
 # Host D3D12 pipeline checks (`emit::host`).
 host = []

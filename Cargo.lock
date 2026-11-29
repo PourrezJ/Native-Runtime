@@ -305,5 +305,6 @@ dependencies = [
  "facade",
  "host",
  "shader",
+ "vk",
  "windows",
 ]
