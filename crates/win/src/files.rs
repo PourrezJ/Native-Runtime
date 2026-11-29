@@ -21,7 +21,7 @@ pub(crate) enum Object {
     Find(Vec<(String, std::fs::Metadata)>, usize),
     /// A section (a file mapping object): memory of its own behind a descriptor, shown by views;
     /// its size in bytes and the protection it was made with.
-    Section { file: std::fs::File, size: u64, protect: u32 },
+    Section { file: std::sync::Arc<std::fs::File>, size: u64, protect: u32 },
     /// A snapshot of the process's threads (CreateToolhelp32Snapshot): their system ids, and
     /// the next to give.
     Threads(Vec<u32>, usize),
@@ -243,17 +243,14 @@ const SEC_COMMIT: u32 = 0x800_0000;
 
 /// A section of `size_high:size_low` bytes backed by the paging file (`file` is
 /// INVALID_HANDLE_VALUE): here, anonymous memory behind a descriptor (`memfd_create`), its size
-/// rounded up to the page, which views then show (`section_view`). Its pages come into being
+/// rounded up to the page, which views then show (`section_view`). The file is sealed against
+/// shrinking (`memory::memory_file`), as the card's import of its pages by file (udmabuf) asks;
+/// nothing here changes a section's size after it is made. Its pages come into being
 /// when first touched, under SEC_COMMIT and SEC_RESERVE alike. A section over a real file, a
 /// named section (two creations of one name must give one object) and the other SEC_ kinds
 /// (image, large pages) are not written: each is refused with its error, never answered wrong.
 #[no_mangle]
 pub unsafe extern "win64" fn CreateFileMappingW(file: isize, _attr: usize, protect: u32, size_high: u32, size_low: u32, name: *const u16) -> isize {
-    use std::os::fd::FromRawFd;
-    extern "C" {
-        fn memfd_create(name: *const u8, flags: u32) -> i32;
-    }
-    const MFD_CLOEXEC: u32 = 1;
     let size = (size_high as u64) << 32 | size_low as u64;
     if file != -1 || !unsafe { crate::wide(name) }.is_empty() {
         crate::fail(ERROR_NOT_SUPPORTED);
@@ -263,20 +260,14 @@ pub unsafe extern "win64" fn CreateFileMappingW(file: isize, _attr: usize, prote
         crate::fail(crate::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let fd = unsafe { memfd_create(c"win-section".as_ptr() as _, MFD_CLOEXEC) };
-    if fd < 0 {
+    let size = size.next_multiple_of(crate::memory::PAGE as u64);
+    // The descriptor closes with the object and its last view.
+    let Ok(file) = crate::memory::memory_file(c"win-section", size) else {
         crate::fail(8); // not enough memory
         return 0;
-    }
-    // The descriptor is the file's from here: it closes with the object.
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let size = size.next_multiple_of(crate::memory::PAGE as u64);
-    if file.set_len(size).is_err() {
-        crate::fail(8);
-        return 0;
-    }
+    };
     crate::fail(0);
-    open(Object::Section { file, size, protect: protect & 0xff })
+    open(Object::Section { file: std::sync::Arc::new(file), size, protect: protect & 0xff })
 }
 
 /// A view of the section behind `section`: `len` bytes from `offset` (0: to the section's end)
@@ -285,7 +276,6 @@ pub unsafe extern "win64" fn CreateFileMappingW(file: isize, _attr: usize, prote
 /// view replaces a placeholder, as Windows asks; a view past the section's end, or a writable
 /// view of a section made read-only, is refused. The view's address, or 0 with the last error.
 pub unsafe fn section_view(section: isize, offset: u64, len: usize, at: usize, protect: u32, replace: bool) -> usize {
-    use std::os::fd::AsRawFd;
     let t = table();
     let Some(Object::Section { file, size, protect: made }) = t.open.get(&section) else {
         crate::fail(crate::ERROR_INVALID_HANDLE);
@@ -302,9 +292,8 @@ pub unsafe fn section_view(section: isize, offset: u64, len: usize, at: usize, p
         crate::fail(crate::ERROR_ACCESS_DENIED);
         return 0;
     }
-    // Mapped under the table's lock: the descriptor cannot close meanwhile. (A view outlives
-    // its section's handle, as on Windows: the mapping holds the memory.)
-    unsafe { crate::memory::map_view(file.as_raw_fd(), offset, len, at, protect, replace) }
+    // A view outlives its section's handle, as on Windows: the view holds the file.
+    unsafe { crate::memory::map_view(file, offset, len, at, protect, replace) }
 }
 
 /// Take the object if it is signalled, as a wait that succeeds does. None: no such handle.

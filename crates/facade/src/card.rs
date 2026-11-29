@@ -5,7 +5,18 @@
 //! device and adapter object (`shared`): a Vulkan device is not opened per call.
 //!
 //! A heap is a block of the card's memory (`HeapMemory`), or processor memory the card was
-//! given (VK_EXT_external_memory_host). A buffer is a Vulkan buffer bound into one (`Buffer`).
+//! given. A buffer is a Vulkan buffer bound into one (`Buffer`).
+//!
+//! Processor memory is given by file: every allocation of `win` that holds bytes is pages of a
+//! memory file (private memory in its arena, a view in its section's file), which `win` lends
+//! (`win::memory::lend`: the file, the offset, the size, and no page of it dropped while lent).
+//! Those pages are made a dma-buf by the kernel's udmabuf and imported
+//! (VK_EXT_external_memory_dma_buf): the card then reads and writes the very pages the game's
+//! addresses show, whatever the mapping's kind or its pages' protections (the Radeon driver
+//! takes no shared mapping and no partly reserved range by its address, which is why the
+//! import by address is not the route). The pages are pinned from then until the heap goes;
+//! how many are pinned is said at each import. A card that imports no dma-buf is given the
+//! memory by its address (VK_EXT_external_memory_host), the lease held the same.
 //!
 //! The mapping, which is where this port's memory model rests: a game GPU address is the
 //! processor address of the same bytes, so the memory crate needs a card heap mapped at an
@@ -96,6 +107,21 @@ pub(crate) struct HeapMemory {
     size: u64,
     origin: Origin,
     mapped: Mutex<Mapped>,
+    /// How the memory came to the card, as a buffer or picture placed in it must say.
+    import: vk::Import,
+    /// For processor memory: `win`'s lease on the file behind it, given back after the card's
+    /// memory is freed (the field is dropped after `drop` has freed it).
+    #[allow(dead_code)]
+    lease: Option<win::memory::Lease>,
+}
+
+/// Bytes of processor memory pinned for the card now (given as dma-bufs and not yet freed).
+static PINNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The bytes of processor memory the card holds pinned now.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn pinned_bytes() -> u64 {
+    PINNED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl HeapMemory {
@@ -107,31 +133,43 @@ impl HeapMemory {
         // On the line a placed mapping sits on (and the page's), so the whole of it can be mapped at an address.
         let size = bytes.next_multiple_of(card.placed_alignment().unwrap_or(1).max(0x1000));
         let memory = card.allocate_type(ty, size).map_err(failed)?;
-        let heap = HeapMemory { card: card.clone(), memory, ty, size, origin: Origin::Made { visible: place != vk::Place::Card && card.type_is(ty).1 }, mapped: Mutex::new(Mapped::No) };
+        let heap = HeapMemory { card: card.clone(), memory, ty, size, origin: Origin::Made { visible: place != vk::Place::Card && card.type_is(ty).1 }, mapped: Mutex::new(Mapped::No), import: vk::Import::No, lease: None };
         if zeroed {
             card.zero(memory, size).map_err(failed)?;
         }
         Ok(Arc::new(heap))
     }
 
-    /// The `size` bytes of this process's memory at `at` as a heap of the card
-    /// (VK_EXT_external_memory_host). DXGI_ERROR_UNSUPPORTED when the card takes no processor
-    /// memory at all; when its driver refuses this memory (the kind of mapping, its
-    /// protection), E_INVALIDARG with the driver's code in the text, or E_OUTOFMEMORY when
-    /// that is the driver's word. Nothing is tried in a refusal's place.
-    fn given(card: &Arc<vk::Card>, at: usize, size: usize, origin: Origin) -> Result<Arc<HeapMemory>> {
-        if card.host_import_alignment().is_none() {
-            return Err(Error::new(DXGI_ERROR_UNSUPPORTED, format!("{} takes no processor memory as a heap (VK_EXT_external_memory_host)", card.name())));
-        }
-        let (memory, ty) = unsafe { card.import_host(at as *mut _, size as u64) }.map_err(|e| Error::new(if e.contains("OUT_OF_") { E_OUTOFMEMORY } else { E_INVALIDARG }, e))?;
-        Ok(Arc::new(HeapMemory { card: card.clone(), memory, ty, size: size as u64, origin, mapped: Mutex::new(Mapped::No) }))
+    /// The allocation of this process that starts at `at` (one of `win`'s) as a heap of the
+    /// card: the file behind it lent by `win` and its pages imported as a dma-buf (see the
+    /// module's text), or, on a card that imports no dma-buf, the range taken by its address
+    /// (VK_EXT_external_memory_host). E_INVALIDARG when `win` has no file behind `at` (no
+    /// allocation starts there; card memory's own mapping), with its reason;
+    /// DXGI_ERROR_UNSUPPORTED when the card takes processor memory in neither way; the
+    /// driver's or the kernel's refusal as E_INVALIDARG with its code in the text, or
+    /// E_OUTOFMEMORY when that is the word. Nothing is tried in a refusal's place.
+    fn given(card: &Arc<vk::Card>, at: usize, origin: Origin) -> Result<Arc<HeapMemory>> {
+        let refused = |e: String| Error::new(if e.contains("OUT_OF_") || e.contains("Cannot allocate memory") { E_OUTOFMEMORY } else { E_INVALIDARG }, e);
+        let lease = win::memory::lend(at).map_err(|e| Error::new(E_INVALIDARG, e))?;
+        let size = lease.len();
+        let (memory, ty, import) = if card.takes_dmabuf() {
+            let (m, ty) = card.import_memfd(lease.fd(), lease.offset(), size).map_err(refused)?;
+            let all = PINNED.fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size;
+            eprintln!("facade: {:.1} MiB of processor memory at {at:#x} given to the card as a dma-buf ({:.1} MiB pinned in all)", size as f64 / 1048576.0, all as f64 / 1048576.0);
+            (m, ty, vk::Import::DmaBuf)
+        } else if card.host_import_alignment().is_some() {
+            let (m, ty) = unsafe { card.import_host(at as *mut _, size) }.map_err(refused)?;
+            (m, ty, vk::Import::Host)
+        } else {
+            return Err(Error::new(DXGI_ERROR_UNSUPPORTED, format!("{} takes no processor memory as a heap (neither VK_EXT_external_memory_dma_buf nor VK_EXT_external_memory_host)", card.name())));
+        };
+        Ok(Arc::new(HeapMemory { card: card.clone(), memory, ty, size, origin, mapped: Mutex::new(Mapped::No), import, lease: Some(lease) }))
     }
 
     /// The allocation of this process that starts at `at` (one of `win`'s: VirtualAlloc's, or a
-    /// section's view) as a heap. E_INVALIDARG when no allocation starts there.
+    /// section's view) as a heap, as `given` makes it.
     pub(crate) fn over_address(card: &Arc<vk::Card>, at: usize) -> Result<Arc<HeapMemory>> {
-        let size = win::memory::allocation_size(at).ok_or_else(|| Error::new(E_INVALIDARG, format!("{at:#x} is not the start of an allocation of this process")))?;
-        Self::given(card, at, size, Origin::Address(at))
+        Self::given(card, at, Origin::Address(at))
     }
 
     /// The section behind `section` as a heap: a view of all of it is mapped (readable and
@@ -144,8 +182,7 @@ impl HeapMemory {
         if view == 0 {
             return Err(Error::from_thread());
         }
-        let size = win::memory::allocation_size(view).expect("a view just mapped is in the table");
-        Self::given(card, view, size, Origin::Section(view)).inspect_err(|_| unsafe {
+        Self::given(card, view, Origin::Section(view)).inspect_err(|_| unsafe {
             win::memory::unmap_view(view, false);
         })
     }
@@ -157,11 +194,6 @@ impl HeapMemory {
     /// The bytes behind the heap (its size, up to the mapping's line).
     pub(crate) fn size(&self) -> u64 {
         self.size
-    }
-
-    /// Whether the memory is the processor's own, given to the card.
-    fn given_memory(&self) -> bool {
-        !matches!(self.origin, Origin::Made { .. })
     }
 
     /// The processor address of the heap's first byte, mapping the heap at its first ask (see
@@ -220,6 +252,9 @@ impl Drop for HeapMemory {
             Mapped::No => {}
         }
         unsafe { self.card.free(self.memory, self.ty, self.size) };
+        if self.import == vk::Import::DmaBuf {
+            PINNED.fetch_sub(self.size, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Origin::Section(view) = self.origin {
             unsafe { win::memory::unmap_view(view, false) };
         }
@@ -241,7 +276,7 @@ impl Buffer {
     /// card does not put buffers in.
     pub(crate) fn placed(memory: &Arc<HeapMemory>, offset: u64, width: u64) -> Result<Buffer> {
         let card = memory.card();
-        let (buffer, needs) = card.buffer(width, memory.given_memory()).map_err(failed)?;
+        let (buffer, needs) = card.buffer(width, memory.import).map_err(failed)?;
         let fits = if offset % needs.alignment != 0 {
             Err(format!("a buffer at offset {offset:#x} is off the {:#x} line the card needs", needs.alignment))
         } else if offset + needs.size > memory.size {
@@ -266,7 +301,7 @@ impl Buffer {
     /// A buffer of `width` bytes in memory of its own of kind `place`, zeroed: a committed resource's.
     pub(crate) fn committed(card: &Arc<vk::Card>, place: vk::Place, width: u64) -> Result<Buffer> {
         // What the card needs for such a buffer, asked of one that is then let go.
-        let (probe, needs) = card.buffer(width, false).map_err(failed)?;
+        let (probe, needs) = card.buffer(width, vk::Import::No).map_err(failed)?;
         unsafe { card.device.destroy_buffer(probe, None) };
         Self::placed(&HeapMemory::made(card, place, needs.size, true)?, 0, width)
     }
@@ -353,7 +388,7 @@ pub(crate) fn buffer_at(address: u64) -> Option<(raw::Buffer, u64, u64)> {
 /// What the card needs to hold a buffer of `width` bytes: (bytes, line), each at least
 /// Direct3D's own 64 KiB line, which is what Direct3D itself answers for a buffer.
 pub(crate) fn buffer_needs(card: &vk::Card, width: u64) -> Result<(u64, u64)> {
-    let (probe, needs) = card.buffer(width, false).map_err(failed)?;
+    let (probe, needs) = card.buffer(width, vk::Import::No).map_err(failed)?;
     unsafe { card.device.destroy_buffer(probe, None) };
     Ok((needs.size.max(width).next_multiple_of(LINE), needs.alignment.max(LINE)))
 }

@@ -154,8 +154,8 @@ fn a_buffer_in_memory_of_a_kind_is_written_by_the_processor_and_read_by_the_card
     let d = &card.device;
     let size = 1u64 << 20;
     let ty = card.memory_type_for(Place::System).unwrap();
-    let (from, need) = card.buffer(size, false).unwrap();
-    let (to, _) = card.buffer(size, false).unwrap();
+    let (from, need) = card.buffer(size, Import::No).unwrap();
+    let (to, _) = card.buffer(size, Import::No).unwrap();
     assert!(need.memory_type_bits & (1 << ty) != 0 && need.size >= size);
     let (fm, tm) = (card.allocate_type(ty, need.size).unwrap(), card.allocate_type(ty, need.size).unwrap());
     unsafe {
@@ -239,10 +239,10 @@ mod memory {
                 *b = (i * 13 + i / 4096) as u8;
             }
             let (m, ty) = card.import_host(at, size)?;
-            let (over, need) = card.buffer(size, true).unwrap();
+            let (over, need) = card.buffer(size, Import::Host).unwrap();
             assert!(need.size <= size && need.memory_type_bits & (1 << ty) != 0);
             d.bind_buffer_memory(over, m, 0).unwrap();
-            let (back, br) = card.buffer(size, false).unwrap();
+            let (back, br) = card.buffer(size, Import::No).unwrap();
             let bt = card.memory_type_for(Place::System).unwrap();
             let bm = card.allocate_type(bt, br.size).unwrap();
             d.bind_buffer_memory(back, bm, 0).unwrap();
@@ -297,6 +297,108 @@ mod memory {
                 }
             }
             assert_eq!((munmap(shared, size), close(fd)), (0, 0));
+        }
+    }
+
+    extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    const MFD_CLOEXEC: u32 = 1;
+    const MFD_ALLOW_SEALING: u32 = 2;
+    const F_ADD_SEALS: i32 = 1033;
+    const F_SEAL_SHRINK: i32 = 2;
+
+    /// `size` bytes at `offset` of a memory file, mapped shared by the processor, given to the
+    /// card as a dma-buf (udmabuf, then VK_EXT_external_memory_dma_buf). Half the bytes are
+    /// written before the import and half after (pages the kernel pinned at the import must be
+    /// the ones the processor's mapping then faults in); the card copies all of them out and
+    /// they are compared; then the card fills a range of the imported buffer and the processor
+    /// reads it through its own mapping, the bytes around it untouched. Ok(None): done;
+    /// Ok(Some(why)): this card or system takes no dma-buf, said; Err: a fault.
+    unsafe fn memory_file_round_trip(card: &Card, offset: u64, size: u64) -> Res<Option<String>> {
+        let d = &card.device;
+        if !card.takes_dmabuf() {
+            return Ok(Some(format!("{} takes no dma-buf", card.name())));
+        }
+        unsafe {
+            let fd = memfd_create(c"vk-test-udmabuf".as_ptr() as _, MFD_CLOEXEC | MFD_ALLOW_SEALING);
+            assert!(fd >= 0 && ftruncate(fd, (offset + size) as i64) == 0);
+            assert_eq!(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK), 0);
+            let whole = (offset + size) as usize;
+            let map = mmap(std::ptr::null_mut(), whole, RW, MAP_SHARED, fd, 0);
+            assert_ne!(map, FAILED);
+            let bytes = std::slice::from_raw_parts_mut((map as *mut u8).add(offset as usize), size as usize);
+            let pattern = |i: usize| (i * 29 + i / 4096 + 1) as u8;
+            let half = size as usize / 2;
+            for (i, b) in bytes[..half].iter_mut().enumerate() {
+                *b = pattern(i);
+            }
+            let t = std::time::Instant::now();
+            let (m, ty) = match card.import_memfd(fd, offset, size) {
+                Ok(x) => x,
+                Err(e) if e.contains("/dev/udmabuf cannot be opened") => {
+                    assert_eq!((munmap(map, whole), close(fd)), (0, 0));
+                    return Ok(Some(e));
+                }
+                Err(e) => {
+                    assert_eq!((munmap(map, whole), close(fd)), (0, 0));
+                    return Err(e);
+                }
+            };
+            let took = t.elapsed();
+            for (i, b) in bytes[half..].iter_mut().enumerate() {
+                *b = pattern(half + i);
+            }
+            let (over, need) = card.buffer(size, Import::DmaBuf).unwrap();
+            assert!(need.size <= size && need.memory_type_bits & (1 << ty) != 0, "{need:?}, type {ty}");
+            d.bind_buffer_memory(over, m, 0).unwrap();
+            let (back, br) = card.buffer(size, Import::No).unwrap();
+            let bt = card.memory_type_for(Place::SystemCached).unwrap();
+            let bm = card.allocate_type(bt, br.size).unwrap();
+            d.bind_buffer_memory(back, bm, 0).unwrap();
+            card.run(|list| d.cmd_copy_buffer(list, over, back, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size }])).unwrap();
+            let p = card.map(bm).unwrap() as *const u8;
+            let read = std::slice::from_raw_parts(p, size as usize);
+            let first_wrong = read.iter().zip(bytes.iter()).position(|(a, b)| a != b);
+            assert_eq!(first_wrong, None, "the card read the memory file's bytes as the processor wrote them, on {}", card.name());
+            // The card writes: a fill of the middle quarter, seen through the processor's mapping.
+            let (from, len) = (size / 4 & !3, size / 4 & !3);
+            card.run(|list| d.cmd_fill_buffer(list, over, from, len, 0xa5c3_0f5a)).unwrap();
+            let words = std::slice::from_raw_parts(bytes.as_ptr().add(from as usize) as *const u32, len as usize / 4);
+            assert!(words.iter().all(|&w| w == 0xa5c3_0f5a), "the processor reads what the card wrote");
+            assert_eq!((bytes[from as usize - 1], bytes[(from + len) as usize]), (pattern(from as usize - 1), pattern((from + len) as usize)), "and the bytes around it are as they were");
+            card.unmap(bm);
+            d.destroy_buffer(over, None);
+            d.destroy_buffer(back, None);
+            card.free(bm, bt, br.size);
+            card.free(m, ty, size);
+            eprintln!("{}: {} MiB of a memory file at offset {offset:#x} imported as a dma-buf (type {ty}) in {took:?}, read and written by the card", card.name(), size >> 20);
+            assert_eq!((munmap(map, whole), close(fd)), (0, 0));
+            Ok(None)
+        }
+    }
+
+    /// A memory file's pages given to the card as a dma-buf: a few MiB at an offset into the
+    /// file, read and written by the card and the processor alike; or, on a card or system that
+    /// takes no dma-buf, that said.
+    #[test]
+    fn a_memory_files_pages_are_read_and_written_by_the_card_through_a_dmabuf() {
+        let card = Card::open().unwrap();
+        match unsafe { memory_file_round_trip(&card, 0x1_0000, 4 << 20) } {
+            Ok(None) => {}
+            Ok(Some(why)) => eprintln!("skipped: {why}"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// The same at 1 GiB: size is no limit on this route.
+    #[test]
+    fn a_gigabyte_of_a_memory_file_is_taken_by_the_card_through_a_dmabuf() {
+        let card = Card::open().unwrap();
+        match unsafe { memory_file_round_trip(&card, 0, 1 << 30) } {
+            Ok(None) => {}
+            Ok(Some(why)) => eprintln!("skipped: {why}"),
+            Err(e) => panic!("{e}"),
         }
     }
 }

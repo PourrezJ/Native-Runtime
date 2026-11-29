@@ -1,16 +1,41 @@
 //! Virtual memory as Windows gives it: reserved or committed, on the 64 KiB line, with a
 //! protection per page, and askable (`VirtualQuery`). Kept in a table of our own over `mmap`:
 //! Linux has no word for "reserved" and does not remember an allocation's base.
+//!
+//! Every page that holds bytes is a page of a memory file, so that it can be given to the card
+//! by file (a dma-buf made of the file's pages: the Radeon driver takes no shared or partly
+//! reserved mapping by its address). Private memory lives in one memory file of the process
+//! (the arena): an allocation is plain reserved address space until its first commit, and from
+//! then on a shared mapping of its own range of the arena (`back`), each page's protection
+//! being its state (none: reserved). A section's view is a mapping of the section's own file.
+//! `lend` gives the file and offset behind an allocation, and while it is lent no page of it is
+//! dropped from the file: a decommit there writes zeros over the pages instead of giving them
+//! back (the card holds those very pages, and a page dropped would be replaced under the
+//! processor's mapping by a new one the card never sees). Elsewhere a decommit and a release
+//! give the pages back (a hole punched in the file), and a page committed again reads zero.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::sync::{Arc, Mutex};
 
 extern "C" {
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    fn memfd_create(name: *const u8, flags: u32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
 }
+/// memfd_create: closed at exec; seals may be added (udmabuf asks F_SEAL_SHRINK).
+pub(crate) const MFD_CLOEXEC: u32 = 1;
+pub(crate) const MFD_ALLOW_SEALING: u32 = 2;
+const F_ADD_SEALS: i32 = 1033;
+const F_SEAL_SHRINK: i32 = 2;
+const FALLOC_FL_KEEP_SIZE: i32 = 1;
+const FALLOC_FL_PUNCH_HOLE: i32 = 2;
+const MAP_SHARED: i32 = 1;
 const MAP_PRIVATE: i32 = 2;
 const MAP_FIXED: i32 = 0x10;
 const MAP_ANONYMOUS: i32 = 0x20;
@@ -73,6 +98,196 @@ struct Alloc {
     protect: u32,
     pages: Pages,
     kind: Kind,
+    /// The memory file the allocation's pages are pages of: the arena's range for private
+    /// memory once committed (`back`), the section's file for a view; none for a reservation
+    /// never committed, a placeholder, or a range held for the card's own mapping.
+    backing: Option<Backing>,
+}
+
+/// A memory file and where in it an allocation's first byte is.
+#[derive(Clone)]
+struct Backing {
+    file: Arc<File>,
+    offset: u64,
+}
+
+/// A memory file sealed against shrinking (udmabuf takes no other), `len` bytes long: no page
+/// of it exists until it is touched. The reason when there is none.
+pub(crate) fn memory_file(name: &std::ffi::CStr, len: u64) -> Result<File, String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let fd = unsafe { memfd_create(name.as_ptr() as _, MFD_CLOEXEC | MFD_ALLOW_SEALING) };
+    if fd < 0 {
+        return Err(format!("memfd_create: {}", std::io::Error::last_os_error()));
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    file.set_len(len).map_err(|e| format!("a memory file of {len:#x} bytes: {e}"))?;
+    if unsafe { fcntl(file.as_raw_fd(), F_ADD_SEALS, F_SEAL_SHRINK) } != 0 {
+        return Err(format!("a memory file sealed against shrinking: {}", std::io::Error::last_os_error()));
+    }
+    Ok(file)
+}
+
+/// The memory file private memory lives in: one for the process, as long as the address space
+/// and grown should more be needed (a range of it is never used twice: a range released is a
+/// hole, and the next allocation takes the next range).
+struct Arena {
+    file: Arc<File>,
+    len: u64,
+    next: u64,
+}
+static ARENA: Mutex<Option<Result<Arena, String>>> = Mutex::new(None);
+
+/// A range of `size` bytes of the arena: its file and offset. The reason when there is no
+/// arena (said once, loudly, when that is first found: private memory then stays anonymous,
+/// and `lend` refuses it with that reason).
+fn arena_range(size: usize) -> Result<(Arc<File>, u64), String> {
+    let mut g = ARENA.lock().unwrap_or_else(|e| e.into_inner());
+    let a = g.get_or_insert_with(|| {
+        let made = memory_file(c"win-private", 1 << 40).map(|f| Arena { file: Arc::new(f), len: 1 << 40, next: 0 });
+        if let Err(e) = &made {
+            eprintln!("win: no memory file for private memory ({e}): private memory is anonymous, and no allocation can be given to the card by file");
+        }
+        made
+    });
+    let a = a.as_mut().map_err(|e| e.clone())?;
+    let (at, end) = (a.next, a.next + size.next_multiple_of(LINE) as u64);
+    if end > a.len {
+        let len = end.max(a.len * 2);
+        a.file.set_len(len).map_err(|e| format!("the private memory file grown to {len:#x} bytes: {e}"))?;
+        a.len = len;
+    }
+    a.next = end;
+    Ok((a.file.clone(), at))
+}
+
+/// The arena's ranges lent (`lend`): first byte, (bytes, how many leases). No page of them is
+/// dropped from the file while they are.
+static LENT: Mutex<BTreeMap<u64, (u64, u32)>> = Mutex::new(BTreeMap::new());
+
+/// Whether any of the arena's `[at, at + len)` is lent.
+fn lent(at: u64, len: u64) -> bool {
+    // The ranges are disjoint (each an allocation's): the last one starting before the end is
+    // the only one that can reach in.
+    LENT.lock().unwrap_or_else(|e| e.into_inner()).range(..at + len).next_back().is_some_and(|(s, (n, _))| s + n > at)
+}
+
+/// The bytes lent now, in all.
+pub fn lent_bytes() -> u64 {
+    LENT.lock().unwrap_or_else(|e| e.into_inner()).values().map(|v| v.0).sum()
+}
+
+/// A private allocation's pages made pages of the arena: at its first commit, while nothing in
+/// it is committed (so nothing is there to keep), the whole range is mapped shared over a range
+/// of the arena, every page reserved. True when the allocation has a file behind it (already, or
+/// now); false, with the reason said, when the arena gave none or the mapping failed.
+unsafe fn back(a: &mut Alloc, base: usize) -> bool {
+    use std::os::fd::AsRawFd;
+    if a.backing.is_some() {
+        return true;
+    }
+    if a.kind != Kind::Private || a.pages.any_committed() {
+        return false;
+    }
+    let Ok((file, offset)) = arena_range(a.size) else { return false };
+    let p = unsafe { mmap(base as *mut c_void, a.size, 0, MAP_SHARED | MAP_FIXED, file.as_raw_fd(), offset as i64) } as usize;
+    if p != base {
+        eprintln!("win: the private allocation at {base:#x} ({:#x} bytes) could not be put in the memory file: {}", a.size, std::io::Error::last_os_error());
+        return false;
+    }
+    a.backing = Some(Backing { file, offset });
+    true
+}
+
+/// `len` bytes of `file` from `at` given back to the system (a hole punched): they read zero
+/// from then on.
+fn punch(file: &File, at: u64, len: u64) {
+    use std::os::fd::AsRawFd;
+    if unsafe { fallocate(file.as_raw_fd(), FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, at as i64, len as i64) } != 0 {
+        eprintln!("win: {len:#x} bytes of a memory file at {at:#x} could not be given back: {}", std::io::Error::last_os_error());
+    }
+}
+
+/// `len` bytes of `file` from `at` written with zeros, its pages kept.
+fn zeroed(file: &File, mut at: u64, len: u64) {
+    static ZEROS: [u8; 1 << 16] = [0; 1 << 16];
+    let end = at + len;
+    while at < end {
+        let n = ((end - at) as usize).min(ZEROS.len());
+        if let Err(e) = file.write_all_at(&ZEROS[..n], at) {
+            eprintln!("win: {len:#x} bytes of a memory file at {at:#x} could not be zeroed: {e}");
+            return;
+        }
+        at += n as u64;
+    }
+}
+
+/// The file behind an allocation, lent (`lend`): the file, the offset of the allocation's
+/// first byte in it, and the allocation's size. While a lease lives no page of the range is
+/// dropped from the file (a decommit zeroes them instead).
+pub struct Lease {
+    file: Arc<File>,
+    offset: u64,
+    len: u64,
+    /// The range is the arena's, counted in `LENT` (a section's pages are never dropped).
+    arena: bool,
+}
+
+impl std::fmt::Debug for Lease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Lease {{ fd: {}, offset: {:#x}, len: {:#x} }}", self.fd(), self.offset, self.len)
+    }
+}
+
+impl Lease {
+    pub fn fd(&self) -> i32 {
+        use std::os::fd::AsRawFd;
+        self.file.as_raw_fd()
+    }
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.arena {
+            let mut l = LENT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = l.get_mut(&self.offset) {
+                e.1 -= 1;
+                if e.1 == 0 {
+                    l.remove(&self.offset);
+                }
+            }
+        }
+    }
+}
+
+/// The memory file behind the allocation that starts at `base`, lent to a caller that gives
+/// the pages to someone else by file (the card, as a dma-buf): private memory (put in the
+/// arena now when it was never committed) or a section's view. The reason when there is none:
+/// no allocation starts there, or it is a range held for the card's own mapping, or private
+/// memory the arena could not take.
+pub fn lend(base: usize) -> Result<Lease, String> {
+    let mut t = TABLE.lock().unwrap();
+    let Some(a) = t.get_mut(&base) else {
+        return Err(format!("{base:#x} is not the start of an allocation of this process"));
+    };
+    if !unsafe { back(a, base) } {
+        return Err(match a.kind {
+            Kind::Private => format!("the private allocation at {base:#x} has no memory file behind it (see the reason said before)"),
+            Kind::Placeholder => format!("{base:#x} is a placeholder: no memory is behind it"),
+            Kind::View => format!("{base:#x} is a range held for the card's own mapping, not memory of a file"),
+        });
+    }
+    let b = a.backing.clone().unwrap();
+    let arena = a.kind == Kind::Private;
+    if arena {
+        LENT.lock().unwrap_or_else(|e| e.into_inner()).entry(b.offset).or_insert((a.size as u64, 0)).1 += 1;
+    }
+    Ok(Lease { file: b.file, offset: b.offset, len: a.size as u64, arena })
 }
 
 /// Each page's protection (0: reserved, not committed). A range none of whose pages was ever
@@ -110,6 +325,9 @@ impl Pages {
     }
     fn any_reserved(&self, pages: std::ops::Range<usize>) -> bool {
         self.each.is_empty() || self.each[pages].iter().any(|&p| p == 0)
+    }
+    fn any_committed(&self) -> bool {
+        self.each.iter().any(|&p| p != 0)
     }
 }
 
@@ -226,7 +444,7 @@ unsafe fn alloc(t: &mut BTreeMap<usize, Alloc>, addr: usize, size: usize, kind: 
             crate::fail(crate::ERROR_INVALID_ADDRESS);
             return 0;
         }
-        t.insert(base, Alloc { size: len, protect, pages: Pages::reserved(len / PAGE), kind: Kind::Private });
+        t.insert(base, Alloc { size: len, protect, pages: Pages::reserved(len / PAGE), kind: Kind::Private, backing: None });
         (base, base, len)
     } else {
         let base = inside.unwrap();
@@ -239,11 +457,13 @@ unsafe fn alloc(t: &mut BTreeMap<usize, Alloc>, addr: usize, size: usize, kind: 
         (base, from, len)
     };
     if kind & MEM_COMMIT != 0 {
+        let a = t.get_mut(&base).unwrap();
+        // From its first commit on, the allocation's pages are the arena's (`back`).
+        unsafe { back(a, base) };
         if unsafe { mprotect(from as *mut c_void, len, bits) } != 0 {
             crate::fail(crate::ERROR_INVALID_ADDRESS);
             return 0;
         }
-        let a = t.get_mut(&base).unwrap();
         a.pages.fill((from - base) / PAGE..(from - base + len) / PAGE, protect);
     }
     from
@@ -266,6 +486,12 @@ pub unsafe extern "win64" fn VirtualFree(addr: usize, size: usize, kind: u32) ->
         MEM_RELEASE if addr == base && size == 0 => {
             let a = t.remove(&base).unwrap();
             unsafe { munmap(base as *mut c_void, a.size) };
+            // Private memory's pages go back to the system. (Its range of the arena is never
+            // used again: a card still holding pages of it, lent and not yet given back, keeps
+            // its own and shows them to no one.)
+            if let (Kind::Private, Some(b)) = (a.kind, &a.backing) {
+                punch(&b.file, b.offset, a.size as u64);
+            }
             released(base, a.size);
             1
         }
@@ -278,8 +504,24 @@ pub unsafe extern "win64" fn VirtualFree(addr: usize, size: usize, kind: u32) ->
                 crate::fail(crate::ERROR_INVALID_PARAMETER);
                 return 0;
             }
-            // Mapped again in place: the pages go back to the system and read zero at the next commit.
-            unsafe { mmap(from as *mut c_void, len, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) };
+            match (a.kind, &a.backing) {
+                // Private memory in the arena: no access, and the pages given back (a hole in
+                // the file) so they read zero at the next commit; or, where the range is lent,
+                // the pages kept and zeroed, as whoever holds them must go on seeing these.
+                (Kind::Private, Some(b)) => unsafe {
+                    mprotect(from as *mut c_void, len, 0);
+                    let at = b.offset + (from - base) as u64;
+                    if lent(at, len as u64) {
+                        zeroed(&b.file, at, len as u64);
+                    } else {
+                        punch(&b.file, at, len as u64);
+                    }
+                },
+                // Mapped again in place: the pages go back to the system and read zero at the next commit.
+                _ => unsafe {
+                    mmap(from as *mut c_void, len, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+                },
+            }
             a.pages.fill((from - base) / PAGE..(from - base + len) / PAGE, 0);
             1
         }
@@ -393,7 +635,7 @@ pub unsafe fn virtual_alloc2(addr: usize, size: usize, kind: u32, protect: u32, 
 pub unsafe fn placeholder_free(addr: usize, size: usize, kind: u32) -> bool {
     let mut t = TABLE.lock().unwrap();
     let whole = |a: &Alloc| a.kind == Kind::Placeholder;
-    let made = |size: usize| Alloc { size, protect: PAGE_NOACCESS, pages: Pages::reserved(size / PAGE), kind: Kind::Placeholder };
+    let made = |size: usize| Alloc { size, protect: PAGE_NOACCESS, pages: Pages::reserved(size / PAGE), kind: Kind::Placeholder, backing: None };
     let ok = if kind == MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER {
         match containing(&t, addr).map(|(b, a)| (b, a.size, whole(a))) {
             Some((base, len, true)) if size != 0 && addr % PAGE == 0 && size % PAGE == 0 && addr + size <= base + len && (addr, size) != (base, len) => {
@@ -428,11 +670,12 @@ pub unsafe fn placeholder_free(addr: usize, size: usize, kind: u32) -> bool {
     ok
 }
 
-/// A section's bytes shown at an address. `replace`: `at` is a placeholder of exactly `len`
-/// bytes and the view takes its place; else `at` 0 is anywhere and any other must be free.
-/// The view's address, or 0.
-pub unsafe fn map_view(fd: i32, offset: u64, len: usize, at: usize, protect: u32, replace: bool) -> usize {
-    const MAP_SHARED: i32 = 1;
+/// A section's bytes shown at an address: `len` bytes of its memory file `file` from `offset`.
+/// `replace`: `at` is a placeholder of exactly `len` bytes and the view takes its place; else
+/// `at` 0 is anywhere and any other must be free. The view's address, or 0.
+pub unsafe fn map_view(file: &Arc<File>, offset: u64, len: usize, at: usize, protect: u32, replace: bool) -> usize {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
     let Some(bits) = prot(protect) else {
         crate::fail(crate::ERROR_INVALID_PARAMETER);
         return 0;
@@ -464,7 +707,7 @@ pub unsafe fn map_view(fd: i32, offset: u64, len: usize, at: usize, protect: u32
         crate::fail(crate::ERROR_INVALID_ADDRESS);
         return 0;
     }
-    t.insert(base, Alloc { size: len, protect, pages: Pages::all(len / PAGE, protect), kind: Kind::View });
+    t.insert(base, Alloc { size: len, protect, pages: Pages::all(len / PAGE, protect), kind: Kind::View, backing: Some(Backing { file: file.clone(), offset }) });
     base
 }
 
@@ -523,7 +766,7 @@ pub unsafe fn held_for_mapping(len: usize, r: Requirements) -> usize {
         at
     };
     const PAGE_READWRITE: u32 = 4;
-    t.insert(at, Alloc { size: len, protect: PAGE_READWRITE, pages: Pages::all(len / PAGE, PAGE_READWRITE), kind: Kind::View });
+    t.insert(at, Alloc { size: len, protect: PAGE_READWRITE, pages: Pages::all(len / PAGE, PAGE_READWRITE), kind: Kind::View, backing: None });
     at
 }
 
@@ -542,7 +785,7 @@ pub unsafe fn unmap_view(at: usize, preserve: bool) -> bool {
     };
     if preserve {
         unsafe { mmap(at as *mut c_void, len, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) };
-        t.insert(at, Alloc { size: len, protect: PAGE_NOACCESS, pages: Pages::reserved(len / PAGE), kind: Kind::Placeholder });
+        t.insert(at, Alloc { size: len, protect: PAGE_NOACCESS, pages: Pages::reserved(len / PAGE), kind: Kind::Placeholder, backing: None });
     } else {
         unsafe { munmap(at as *mut c_void, len) };
         t.remove(&at);
@@ -788,13 +1031,154 @@ mod tests {
         }
     }
 
+    /// A dma-buf of a lease's pages (what the card is given), mapped: the pages the kernel pinned
+    /// at its making, as the card sees them. None when this system has no udmabuf to use.
+    unsafe fn pinned_view(l: &Lease) -> Option<(*mut u8, usize)> {
+        extern "C" {
+            fn ioctl(fd: i32, request: u64, ...) -> i32;
+        }
+        use std::os::fd::AsRawFd;
+        #[repr(C)]
+        struct Create {
+            memfd: u32,
+            flags: u32,
+            offset: u64,
+            size: u64,
+        }
+        let dev = match std::fs::OpenOptions::new().read(true).write(true).open("/dev/udmabuf") {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipped: no udmabuf here ({e})");
+                return None;
+            }
+        };
+        let ask = Create { memfd: l.fd() as u32, flags: 1, offset: l.offset(), size: l.len() };
+        let fd = unsafe { ioctl(dev.as_raw_fd(), 0x4018_7542, &ask) };
+        assert!(fd >= 0, "udmabuf takes the lease's file: {}", std::io::Error::last_os_error());
+        let p = unsafe { mmap(std::ptr::null_mut(), l.len() as usize, 3, MAP_SHARED, fd, 0) };
+        assert_ne!(p as usize, FAILED);
+        // The mapping holds the dma-buf (and so the pins) until it is unmapped.
+        drop(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) });
+        Some((p as *mut u8, l.len() as usize))
+    }
+
+    /// Where the next byte that is data (not a hole) lies in `file` from `at`, or None.
+    fn data_from(file: &File, at: u64) -> Option<u64> {
+        extern "C" {
+            fn lseek(fd: i32, off: i64, whence: i32) -> i64;
+        }
+        use std::os::fd::AsRawFd;
+        const SEEK_DATA: i32 = 3;
+        let r = unsafe { lseek(file.as_raw_fd(), at as i64, SEEK_DATA) };
+        (r >= 0).then_some(r as u64)
+    }
+
+    /// Private memory is pages of the arena from its first commit: the bytes written at the
+    /// address are the file's at the lease's offset, a part only reserved is the file's too
+    /// (zero, then what is written once committed); a decommit gives the pages back (a hole)
+    /// and a commit again reads zero; and while the range is lent, the pages the card was given
+    /// stay the ones the address shows: a decommit zeroes them in place, and what is written
+    /// after a commit again is seen by the card.
+    #[test]
+    fn private_memory_is_a_memory_files_pages_and_a_lent_range_keeps_them() {
+        unsafe {
+            let at = 0x5230_0000_0000usize;
+            let len = 8 * LINE;
+            assert_eq!(VirtualAlloc(at, len, MEM_RESERVE, 0x04), at);
+            assert_eq!(VirtualAlloc(at, 2 * LINE, MEM_COMMIT, 0x04), at);
+            *(at as *mut u64) = 0x1122_3344;
+            let l = lend(at).unwrap();
+            assert_eq!(l.len(), len as u64);
+            let mut word = [0u8; 8];
+            l.file.read_exact_at(&mut word, l.offset()).unwrap();
+            assert_eq!(u64::from_le_bytes(word), 0x1122_3344, "the address shows the file's bytes");
+            assert!(lent(l.offset(), 1) && LENT.lock().unwrap()[&l.offset()] == (len as u64, 1));
+            // Asked as before: committed and reserved runs, private memory.
+            let (c, r) = (ask(at), ask(at + 2 * LINE));
+            assert_eq!((c.state, c.size, c.kind, r.state, r.size, r.kind), (MEM_COMMIT, 2 * LINE, MEM_PRIVATE, MEM_RESERVE, 6 * LINE, MEM_PRIVATE));
+            let card = pinned_view(&l);
+            if let Some((p, _)) = card {
+                assert_eq!(*(p as *const u64), 0x1122_3344, "the card's pages hold what was written");
+                // A part reserved at the lease, committed and written after: the card's pages too.
+                assert_eq!(VirtualAlloc(at + 4 * LINE, LINE, MEM_COMMIT, 0x04), at + 4 * LINE);
+                *((at + 4 * LINE + 8) as *mut u32) = 77;
+                assert_eq!(*(p.add(4 * LINE + 8) as *const u32), 77, "pages committed after the lease are the card's");
+            }
+            // Decommitted while lent: zero, pages kept (no hole), and still the card's.
+            assert_eq!(VirtualFree(at, LINE, MEM_DECOMMIT), 1);
+            assert_eq!(ask(at).state, MEM_RESERVE);
+            assert_eq!(data_from(&l.file, l.offset()), Some(l.offset()), "a lent range's pages are not given back");
+            assert_eq!(VirtualAlloc(at, LINE, MEM_COMMIT, 0x04), at);
+            assert_eq!(*(at as *const u64), 0, "committed again: zero");
+            *(at as *mut u64) = 0x55;
+            if let Some((p, n)) = card {
+                assert_eq!(*(p as *const u64), 0x55, "a page decommitted and committed again while lent is still the card's");
+                assert_eq!(munmap(p as *mut c_void, n), 0);
+            }
+            let (file, offset) = (l.file.clone(), l.offset());
+            drop(l);
+            assert!(!LENT.lock().unwrap().contains_key(&offset), "the lease is given back");
+            // Not lent: a decommit gives the pages back (a hole in the file), zero again after.
+            assert_eq!(VirtualFree(at, 2 * LINE, MEM_DECOMMIT), 1);
+            assert!(data_from(&file, offset).is_none_or(|d| d >= offset + 2 * LINE as u64), "the pages are given back");
+            assert_eq!(VirtualAlloc(at, LINE, MEM_COMMIT, 0x04), at);
+            assert_eq!(*((at + 16) as *const u64), 0);
+            // Released: the whole range is a hole.
+            assert_eq!(VirtualFree(at, 0, MEM_RELEASE), 1);
+            assert!(data_from(&file, offset).is_none_or(|d| d >= offset + len as u64), "a release gives every page back");
+            assert!(lend(at).is_err(), "no allocation starts there any more");
+        }
+    }
+
+    /// What can be lent and what cannot: a reservation never committed is put in the arena at
+    /// the lease (and reads zero once committed); a section's view lends the section's own file
+    /// at the view's offset; a placeholder, a range held for the card's own mapping and an
+    /// address inside an allocation are refused, each with its reason.
+    #[test]
+    fn a_view_lends_its_sections_file_and_what_has_no_file_is_refused() {
+        unsafe {
+            let at = 0x5231_0000_0000usize;
+            assert_eq!(VirtualAlloc(at, 2 * LINE, MEM_RESERVE, 0x04), at);
+            let l = lend(at).unwrap();
+            assert!(lend(at + PAGE).unwrap_err().contains("not the start"));
+            assert_eq!(VirtualAlloc(at + LINE, PAGE, MEM_COMMIT, 0x04), at + LINE);
+            *((at + LINE) as *mut u32) = 9;
+            let mut word = [0u8; 4];
+            l.file.read_exact_at(&mut word, l.offset() + LINE as u64).unwrap();
+            assert_eq!(u32::from_le_bytes(word), 9);
+            drop(l);
+            assert_eq!(VirtualFree(at, 0, MEM_RELEASE), 1);
+
+            let s = crate::files::CreateFileMappingW(-1, 0, 0x04, 0, 4 * LINE as u32, std::ptr::null());
+            let view = crate::files::section_view(s, 2 * LINE as u64, 2 * LINE, 0, 0x04, false);
+            assert!(view != 0);
+            *((view + 8) as *mut u32) = 0xbeef;
+            let l = lend(view).unwrap();
+            assert_eq!((l.offset(), l.len()), (2 * LINE as u64, 2 * LINE as u64));
+            l.file.read_exact_at(&mut word, l.offset() + 8).unwrap();
+            assert_eq!(u32::from_le_bytes(word), 0xbeef, "the view's bytes are its section's at the view's offset");
+            if let Some((p, n)) = pinned_view(&l) {
+                assert_eq!(*(p.add(8) as *const u32), 0xbeef);
+                *((view + 12) as *mut u32) = 3;
+                assert_eq!(*(p.add(12) as *const u32), 3);
+                assert_eq!(munmap(p as *mut c_void, n), 0);
+            }
+            drop(l);
+            assert_eq!(crate::files::CloseHandle(s), 1);
+            assert!(unmap_view(view, false));
+
+            let ph = 0x5231_1000_0000usize;
+            assert_eq!(virtual_alloc2(ph, LINE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, None), ph);
+            assert!(lend(ph).unwrap_err().contains("placeholder"));
+            assert_eq!(VirtualFree(ph, 0, MEM_RELEASE), 1);
+            let held = held_for_mapping(LINE, Requirements { lowest: 0x5231_2000_0000, highest_end: 0x5231_2fff_ffff, alignment: 0 });
+            assert!(held != 0 && lend(held).unwrap_err().contains("card's own mapping"));
+            assert!(unmap_view(held, false));
+        }
+    }
+
     #[test]
     fn placeholders_are_cut_joined_and_replaced_by_views_of_a_section() {
-        extern "C" {
-            fn memfd_create(name: *const u8, flags: u32) -> i32;
-            fn ftruncate(fd: i32, len: i64) -> i32;
-            fn close(fd: i32) -> i32;
-        }
         unsafe {
             // A placement below 4 GiB, as the game's 32-bit-addressed regions need.
             let low = virtual_alloc2(0, 0x20000, MEM_RESERVE | MEM_COMMIT, 0x04, Some(Requirements { lowest: 0, highest_end: 0xffff_ffff, alignment: 0 }));
@@ -808,11 +1192,10 @@ mod tests {
             assert_eq!((ask(at).size, ask(at + LINE).alloc_base, ask(at + LINE).size, ask(at + 3 * LINE).alloc_base), (LINE, at + LINE, 2 * LINE, at + 3 * LINE));
             assert!(!placeholder_free(at + LINE, LINE / 2 + 1, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), "off the page line");
             // A section of 2 lines seen twice: in the middle placeholder and anywhere.
-            let fd = memfd_create(c"win-test-section".as_ptr() as _, 0);
-            assert!(fd >= 0 && ftruncate(fd, 2 * LINE as i64) == 0);
-            assert_eq!(map_view(fd, 0, LINE, at + LINE, 0x04, true), 0, "a view must fill its placeholder exactly");
-            assert_eq!(map_view(fd, 0, 2 * LINE, at + LINE, 0x04, true), at + LINE);
-            let other = map_view(fd, LINE as u64, LINE, 0, 0x04, false);
+            let file = Arc::new(memory_file(c"win-test-section", 2 * LINE as u64).unwrap());
+            assert_eq!(map_view(&file, 0, LINE, at + LINE, 0x04, true), 0, "a view must fill its placeholder exactly");
+            assert_eq!(map_view(&file, 0, 2 * LINE, at + LINE, 0x04, true), at + LINE);
+            let other = map_view(&file, LINE as u64, LINE, 0, 0x04, false);
             assert!(other != 0 && other % LINE == 0);
             *((at + 2 * LINE + 8) as *mut u64) = 0xfeed;
             assert_eq!(*((other + 8) as *const u64), 0xfeed, "two views of one section show the same bytes");
@@ -829,7 +1212,7 @@ mod tests {
             *(at as *mut u8) = 1;
             assert_eq!((ask(at).state, ask(at).kind), (MEM_COMMIT, MEM_PRIVATE));
             assert!(unmap_view(other, false) && !unmap_view(other, false));
-            assert_eq!((VirtualFree(at, 0, MEM_RELEASE), VirtualFree(low, 0, MEM_RELEASE), close(fd)), (1, 1, 0));
+            assert_eq!((VirtualFree(at, 0, MEM_RELEASE), VirtualFree(low, 0, MEM_RELEASE)), (1, 1));
         }
     }
 }

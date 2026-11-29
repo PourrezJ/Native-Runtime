@@ -586,7 +586,7 @@ impl Allocator {
             let size = need.max(CHUNK).next_multiple_of(UPLOAD_LINE);
             let card = &self.card;
             let ty = card.memory_type_for(vk::Place::System).ok_or_else(|| Error::new(E_FAIL, "the card has no memory the processor writes"))?;
-            let (buffer, needs) = card.buffer(size, false).map_err(crate::card::failed)?;
+            let (buffer, needs) = card.buffer(size, vk::Import::No).map_err(crate::card::failed)?;
             let memory = match card.allocate_type(ty, needs.size) {
                 Ok(m) => m,
                 Err(e) => {

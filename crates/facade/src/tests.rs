@@ -646,8 +646,9 @@ fn the_processors_own_memory_is_opened_as_a_heap_or_refused_as_documented() {
         let dev = device();
         let dev3: ID3D12Device3 = dev.cast().unwrap();
         let unsupported = HRESULT(0x887A_0004u32 as i32);
-        // Anonymous memory of this process: the card takes it and reads the very pages, or
-        // the answer is one of the two documented refusals.
+        // Memory of this process: the card takes it and reads the very pages, or the answer
+        // is one of the two documented refusals; a card that imports dma-bufs takes it (`win`
+        // lends the memory file behind it).
         let (at, len) = (0x5600_5000_0000usize, 16 * LINE);
         assert_eq!(VirtualAlloc(Some(at as _), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize, at);
         written(at as *mut u8, len);
@@ -665,7 +666,7 @@ fn the_processors_own_memory_is_opened_as_a_heap_or_refused_as_documented() {
                 eprintln!("{}: anonymous processor memory opened as a heap and read by the card", dev.card().name());
             }
             Err(e) => {
-                assert!(e.code() == E_INVALIDARG || e.code() == unsupported, "{e}");
+                assert!(!dev.card().takes_dmabuf() && (e.code() == E_INVALIDARG || e.code() == unsupported), "{e}");
                 eprintln!("{}: anonymous processor memory refused as a heap: {e}", dev.card().name());
             }
         }
@@ -674,8 +675,8 @@ fn the_processors_own_memory_is_opened_as_a_heap_or_refused_as_documented() {
         assert_eq!(dev3.OpenExistingHeapFromAddress::<ID3D12Heap>(0x5600_5800_0000usize as _).unwrap_err().code(), E_INVALIDARG);
         VirtualFree(at as _, 0, MEM_RELEASE).unwrap();
 
-        // A section: its pages are a shared file's, which a driver takes or refuses (this
-        // machine's Radeon driver refuses them; Mesa's software renderer takes them).
+        // A section: its pages are a memory file's, given as a dma-buf where the card imports
+        // those; else taken by address or refused, as the driver says.
         let section = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, len as u32, None).unwrap();
         match dev3.OpenExistingHeapFromFileMapping::<ID3D12Heap>(section) {
             Ok(heap) => {
@@ -690,7 +691,7 @@ fn the_processors_own_memory_is_opened_as_a_heap_or_refused_as_documented() {
                 eprintln!("{}: a section opened as a heap and read by the card", dev.card().name());
             }
             Err(e) => {
-                assert!(e.code() == E_INVALIDARG || e.code() == unsupported, "{e}");
+                assert!(!dev.card().takes_dmabuf() && (e.code() == E_INVALIDARG || e.code() == unsupported), "{e}");
                 eprintln!("{}: a section refused as a heap: {e}", dev.card().name());
             }
         }

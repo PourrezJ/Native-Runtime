@@ -56,6 +56,9 @@ pub struct Card {
     facts: Facts,
     /// VK_EXT_external_memory_host when the card has it, with the line an imported range sits on.
     host: Option<(ash::ext::external_memory_host::Device, u64)>,
+    /// VK_KHR_external_memory_fd with VK_EXT_external_memory_dma_buf when the card has both:
+    /// memory behind a dma-buf descriptor can be imported (`import_dmabuf`, `import_memfd`).
+    dmabuf: Option<ash::khr::external_memory_fd::Device>,
     /// VK_EXT_memory_budget is there: the heaps' budget and use can be asked.
     budget: bool,
     /// The memory types a buffer made by `buffer` may be bound to (the card's answer for one).
@@ -231,6 +234,16 @@ pub enum Place {
     SystemCached,
 }
 
+/// What memory a buffer will be bound to, as Vulkan asks to be told when the buffer is made:
+/// the card's own allocation, processor memory taken by address (`import_host`), or memory
+/// behind a dma-buf descriptor (`import_dmabuf`, `import_memfd`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Import {
+    No,
+    Host,
+    DmaBuf,
+}
+
 /// One of the card's memory heaps: its size, whether it is the card's own, and how much of it
 /// this process may use and does use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,6 +302,7 @@ impl Card {
         let (v12, v13) = (props.api_version >= vk::API_VERSION_1_2, props.api_version >= vk::API_VERSION_1_3);
         let placed_named = has(ash::khr::map_memory2::NAME) && has(ash::ext::map_memory_placed::NAME);
         let (mesh_named, host_named) = (has(ash::ext::mesh_shader::NAME), has(ash::ext::external_memory_host::NAME));
+        let dmabuf_named = has(ash::khr::external_memory_fd::NAME) && has(ash::ext::external_memory_dma_buf::NAME);
         let (accel_named, pipeline_named, query_named) = (has(ash::khr::acceleration_structure::NAME), has(ash::khr::ray_tracing_pipeline::NAME), has(ash::khr::ray_query::NAME));
         // The card's clock and the processor's monotonic one read together: the extension, and
         // both domains among those it calibrates.
@@ -557,6 +571,9 @@ impl Card {
         if host_named {
             names.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
+        if dmabuf_named {
+            names.extend([ash::khr::external_memory_fd::NAME.as_ptr(), ash::ext::external_memory_dma_buf::NAME.as_ptr()]);
+        }
         if calibrated_named {
             names.push(ash::ext::calibrated_timestamps::NAME.as_ptr());
         }
@@ -567,15 +584,16 @@ impl Card {
         let placed_alignment = placed_props.min_placed_memory_map_alignment;
         let placed = placed.then(|| ash::khr::map_memory2::Device::new(&instance, &device));
         let host = host_named.then(|| (ash::ext::external_memory_host::Device::new(&instance, &device), host_props.min_imported_host_pointer_alignment.max(1)));
+        let dmabuf = dmabuf_named.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
         let surface = surface_named.then(|| (ash::khr::surface::Instance::new(&entry, &instance), ash::khr::xlib_surface::Instance::new(&entry, &instance)));
         let swapchain = swapchain_named.then(|| ash::khr::swapchain::Device::new(&instance, &device));
         let calibration = calibrated_named.then(|| ash::ext::calibrated_timestamps::Device::new(&instance, &device));
         let push = (enabled.push_descriptors > 0).then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
         let mesh = enabled.mesh.then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
         let limits = props.limits;
-        let mut card = Card { surface, swapchain, calibration, queue_lock: std::sync::Mutex::new(()), _entry: entry, instance, physical, device, queue, family, memory, name: cards[i].0.clone(), placed, placed_alignment, facts, host, budget, buffer_types: 0, in_use: Default::default(), enabled, push, mesh, limits };
+        let mut card = Card { surface, swapchain, calibration, queue_lock: std::sync::Mutex::new(()), _entry: entry, instance, physical, device, queue, family, memory, name: cards[i].0.clone(), placed, placed_alignment, facts, host, dmabuf, budget, buffer_types: 0, in_use: Default::default(), enabled, push, mesh, limits };
         // The memory types a buffer of ours may live in: asked once, of a buffer of one page.
-        let (probe, needs) = card.buffer(4096, false)?;
+        let (probe, needs) = card.buffer(4096, Import::No)?;
         unsafe { card.device.destroy_buffer(probe, None) };
         card.buffer_types = needs.memory_type_bits;
         Ok(card)
@@ -690,17 +708,22 @@ impl Card {
 
     /// A buffer of `size` bytes for any use Direct3D 12 puts a buffer to (copies, constants,
     /// storage, indices, vertices, indirect arguments, typed views), with a card address when
-    /// the card gives those, and what memory it needs. `imported`: it will be bound to memory
-    /// from `import_host`.
-    pub fn buffer(&self, size: u64, imported: bool) -> Res<(vk::Buffer, vk::MemoryRequirements)> {
+    /// the card gives those, and what memory it needs. `import`: the kind of imported memory it
+    /// will be bound to (Vulkan asks a buffer to say so when it is made).
+    pub fn buffer(&self, size: u64, import: Import) -> Res<(vk::Buffer, vk::MemoryRequirements)> {
         use vk::BufferUsageFlags as U;
         let mut usage = U::TRANSFER_SRC | U::TRANSFER_DST | U::UNIFORM_BUFFER | U::STORAGE_BUFFER | U::INDEX_BUFFER | U::VERTEX_BUFFER | U::INDIRECT_BUFFER | U::UNIFORM_TEXEL_BUFFER | U::STORAGE_TEXEL_BUFFER;
         if self.facts.buffer_device_address {
             usage |= U::SHADER_DEVICE_ADDRESS;
         }
-        let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let kind = match import {
+            Import::No => vk::ExternalMemoryHandleTypeFlags::empty(),
+            Import::Host => vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+            Import::DmaBuf => vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+        };
+        let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(kind);
         let mut info = vk::BufferCreateInfo::default().size(size).usage(usage);
-        if imported {
+        if import != Import::No {
             info = info.push_next(&mut external);
         }
         let b = said("a buffer", unsafe { self.device.create_buffer(&info, None) })?;
@@ -744,7 +767,7 @@ impl Card {
     /// waited for), whatever the memory's type and whether or not it is mapped: Vulkan promises
     /// nothing about new memory's bytes, and Direct3D promises zeros.
     pub fn zero(&self, memory: vk::DeviceMemory, size: u64) -> Res<()> {
-        let (over, _) = self.buffer(size, false)?;
+        let (over, _) = self.buffer(size, Import::No)?;
         let d = &self.device;
         let r = said("a buffer's place in memory", unsafe { d.bind_buffer_memory(over, memory, 0) }).and_then(|()| self.run(|list| unsafe { d.cmd_fill_buffer(list, over, 0, vk::WHOLE_SIZE, 0) }));
         unsafe { d.destroy_buffer(over, None) };
@@ -788,6 +811,64 @@ impl Card {
         let m = unsafe { self.device.allocate_memory(&info, None) }.map_err(|e| format!("vk: the card refused {size:#x} bytes of processor memory at {at:p}: {e:?}"))?;
         self.in_use[self.memory.memory_types[ty as usize].heap_index as usize].fetch_add(size, Ordering::Relaxed);
         Ok((m, ty))
+    }
+
+    /// Whether the card imports memory behind a dma-buf descriptor (VK_KHR_external_memory_fd
+    /// and VK_EXT_external_memory_dma_buf).
+    pub fn takes_dmabuf(&self) -> bool {
+        self.dmabuf.is_some()
+    }
+
+    /// The `size` bytes behind the dma-buf `fd` as memory of the card: the memory and its type,
+    /// counted as in use until `free`. The descriptor is Vulkan's once the import succeeds, and
+    /// closed here when it fails. The type is the first one the driver allows for this
+    /// descriptor (vkGetMemoryFdPropertiesKHR) that a buffer made for dma-buf memory may live
+    /// in; a refusal is an error with Vulkan's own code in it.
+    #[cfg(target_os = "linux")]
+    pub fn import_dmabuf(&self, fd: std::os::fd::OwnedFd, size: u64) -> Res<(vk::DeviceMemory, u32)> {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let Some(x) = &self.dmabuf else {
+            return Err(format!("vk: {} imports no dma-buf (VK_KHR_external_memory_fd and VK_EXT_external_memory_dma_buf)", self.name));
+        };
+        let kind = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        let mut found = vk::MemoryFdPropertiesKHR::default();
+        said("a dma-buf's memory types", unsafe { x.get_memory_fd_properties(kind, fd.as_raw_fd(), &mut found) })?;
+        let (probe, needs) = self.buffer(size.min(1 << 20), Import::DmaBuf)?;
+        unsafe { self.device.destroy_buffer(probe, None) };
+        let allowed = found.memory_type_bits & needs.memory_type_bits;
+        let ty = (0..self.memory.memory_type_count).find(|i| allowed & (1 << i) != 0).ok_or_else(|| format!("vk: no memory type takes this dma-buf (the driver allows {:#x}, buffers {:#x})", found.memory_type_bits, needs.memory_type_bits))?;
+        let raw = fd.into_raw_fd();
+        let mut import = vk::ImportMemoryFdInfoKHR::default().handle_type(kind).fd(raw);
+        let mut addressed = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut info = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty).push_next(&mut import);
+        if self.facts.buffer_device_address {
+            info = info.push_next(&mut addressed);
+        }
+        match unsafe { self.device.allocate_memory(&info, None) } {
+            Ok(m) => {
+                self.in_use[self.memory.memory_types[ty as usize].heap_index as usize].fetch_add(size, Ordering::Relaxed);
+                Ok((m, ty))
+            }
+            Err(e) => {
+                // A failed import leaves the descriptor the caller's (here: ours to close).
+                drop(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) });
+                Err(format!("vk: the card refused a dma-buf of {size:#x} bytes: {e:?}"))
+            }
+        }
+    }
+
+    /// The `size` bytes at `offset` of the memory file `memfd` (made with MFD_ALLOW_SEALING and
+    /// sealed against shrinking) as memory of the card: the file's pages are made a dma-buf
+    /// (`udmabuf`) and imported (`import_dmabuf`). The card then reads and writes those very
+    /// pages, which every mapping of the file shows. The pages stay pinned (in memory, never
+    /// moved) until the memory is freed: a caller that drops pages from the file in that time
+    /// (a hole punched, a truncation) leaves the card on the old ones.
+    #[cfg(target_os = "linux")]
+    pub fn import_memfd(&self, memfd: i32, offset: u64, size: u64) -> Res<(vk::DeviceMemory, u32)> {
+        if self.dmabuf.is_none() {
+            return Err(format!("vk: {} imports no dma-buf (VK_KHR_external_memory_fd and VK_EXT_external_memory_dma_buf)", self.name));
+        }
+        self.import_dmabuf(udmabuf(memfd, offset, size)?, size)
     }
 
     /// Each heap's size, budget and use for this process: the driver's own figures
@@ -1013,6 +1094,38 @@ impl Drop for Card {
             self.instance.destroy_instance(None);
         }
     }
+}
+
+/// A dma-buf of the `size` bytes at `offset` of the memory file `memfd`, made by the kernel's
+/// udmabuf device (`/dev/udmabuf`, UDMABUF_CREATE): the file must have been made with
+/// MFD_ALLOW_SEALING and carry F_SEAL_SHRINK (and not F_SEAL_WRITE), and `offset` and `size`
+/// must sit on the page. The kernel pins the file's pages of that range at once (allocating
+/// those not yet there) and holds them while the dma-buf lives. The refusal is the kernel's
+/// word (its errno) with what was asked.
+#[cfg(target_os = "linux")]
+pub fn udmabuf(memfd: i32, offset: u64, size: u64) -> Res<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    extern "C" {
+        fn ioctl(fd: i32, request: u64, ...) -> i32;
+    }
+    #[repr(C)]
+    struct Create {
+        memfd: u32,
+        flags: u32,
+        offset: u64,
+        size: u64,
+    }
+    // _IOW('u', 0x42, struct udmabuf_create): write, 24 bytes, type 'u', number 0x42.
+    const UDMABUF_CREATE: u64 = 1 << 30 | (std::mem::size_of::<Create>() as u64) << 16 | (b'u' as u64) << 8 | 0x42;
+    const UDMABUF_FLAGS_CLOEXEC: u32 = 1;
+    static DEVICE: std::sync::OnceLock<Result<std::fs::File, String>> = std::sync::OnceLock::new();
+    let device = DEVICE.get_or_init(|| std::fs::OpenOptions::new().read(true).write(true).open("/dev/udmabuf").map_err(|e| format!("vk: /dev/udmabuf cannot be opened: {e}"))).as_ref().map_err(|e| e.clone())?;
+    let ask = Create { memfd: memfd as u32, flags: UDMABUF_FLAGS_CLOEXEC, offset, size };
+    let fd = unsafe { ioctl(device.as_raw_fd(), UDMABUF_CREATE, &ask as *const Create) };
+    if fd < 0 {
+        return Err(format!("vk: udmabuf refused {size:#x} bytes at offset {offset:#x} of memory file {memfd}: {}", std::io::Error::last_os_error()));
+    }
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 
 #[cfg(test)]

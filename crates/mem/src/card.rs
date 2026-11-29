@@ -67,9 +67,18 @@ pub(crate) fn pool_bytes() -> (usize, bool) {
 /// it is (gate5e: the graphics heap's move waited past the game's 18 s watchdog). The buffer
 /// over opened memory takes unordered access (the game's views into the pool, gate5a); an upload
 /// heap's does not. Tests set it with `set_in_pc`.
+///
+/// On Linux it is the default (`ONYX_MEM_POOL_IN_PC=0` turns it off): there the pool on the
+/// card is memory the processor writes and reads through a write-combined mapping, and the
+/// game, which reads its pool back, never presents (a 55 s run with the pool on the card: 0
+/// presents; with it in PC memory, given to the card as a dma-buf: 57).
 static IN_PC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 pub(crate) fn in_pc() -> bool {
-    *IN_PC.get_or_init(|| std::env::var("ONYX_MEM_POOL_IN_PC").as_deref() == Ok("1"))
+    *IN_PC.get_or_init(|| match std::env::var("ONYX_MEM_POOL_IN_PC").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => cfg!(target_os = "linux"),
+    })
 }
 #[cfg(test)]
 pub(crate) fn set_in_pc() {
@@ -105,7 +114,7 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
     }
     *pool = Some(Pool { base, size, heaps: Heaps(Vec::new()), card: false });
     if in_pc() {
-        host::log!("mem: write-only pool {} MiB at {base:#x} in PC memory, opened for the card at its first bind (ONYX_MEM_POOL_IN_PC=1: no fence, no driver wait, none of the card's memory)", size >> 20);
+        host::log!("mem: write-only pool {} MiB at {base:#x} in PC memory, opened for the card at its first bind (the pool in PC memory, ONYX_MEM_POOL_IN_PC; the default on Linux: no fence, no driver wait, none of the card's memory)", size >> 20);
     }
     if let Some(d) = dev {
         place(&d, pool.as_mut().unwrap(), true);

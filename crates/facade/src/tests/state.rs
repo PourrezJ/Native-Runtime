@@ -403,3 +403,100 @@ fn a_pipeline_without_a_root_signature_or_a_stream_is_refused_with_its_reason() 
         assert!(e.code() == E_INVALIDARG && e.message().contains("no stream"), "{e}");
     }
 }
+
+/// The bytes at `at`, `len` of them, against the read-back buffer `back`'s first `len`.
+unsafe fn same_as(back: &ID3D12Resource, at: usize, len: usize) -> Option<usize> {
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).unwrap();
+        let wrong = std::slice::from_raw_parts(p as *const u8, len).iter().zip(std::slice::from_raw_parts(at as *const u8, len)).position(|(a, b)| a != b);
+        back.Unmap(0, None);
+        wrong
+    }
+}
+
+/// The game's memory opened as heaps through Direct3D's own calls, on a card that imports
+/// dma-bufs: memory from VirtualAlloc with a part only reserved, and a section (by its handle and
+/// by a view's address). A buffer placed at an offset in each reads, in a list's copy, exactly
+/// the bytes the processor wrote at that address, the reserved part too once committed and
+/// written after the heap was opened; what the card writes there (a copy into it) the processor
+/// reads at the address; a line decommitted and committed again while the heap is open reads
+/// zero, and what is written there next is what the card reads.
+#[test]
+fn the_processors_memory_opened_as_a_heap_is_the_bytes_at_its_address_both_ways() {
+    unsafe {
+        let dev = device();
+        let dev3: ID3D12Device3 = dev.cast().unwrap();
+        let card = dev.card().clone();
+        if !card.takes_dmabuf() {
+            println!("skipped: {} imports no dma-buf", card.name());
+            return;
+        }
+        let mut rig = Rig::new(&dev);
+        let flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let placed = |heap: &ID3D12Heap, offset: u64, width: u64| {
+            let mut r: Option<ID3D12Resource> = None;
+            dev.CreatePlacedResource(heap, offset, &buffer_of(width, flags), D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+            r.unwrap()
+        };
+        let back = committed(&dev, D3D12_HEAP_TYPE_READBACK, 16 * LINE as u64);
+        let up = committed(&dev, D3D12_HEAP_TYPE_UPLOAD, LINE as u64);
+        let mut u = std::ptr::null_mut();
+        up.Map(0, None, Some(&mut u)).unwrap();
+        for (i, b) in std::slice::from_raw_parts_mut(u as *mut u8, LINE).iter_mut().enumerate() {
+            *b = !(i as u8) ^ 0x3c;
+        }
+
+        // VirtualAlloc: 32 lines reserved, the first 16 committed and written before the open,
+        // the other 16 committed and written after it.
+        let (at, len) = (0x5600_6000_0000usize, 32 * LINE);
+        assert_eq!(VirtualAlloc(Some(at as _), len, MEM_RESERVE, PAGE_READWRITE) as usize, at);
+        assert_eq!(VirtualAlloc(Some(at as _), 16 * LINE, MEM_COMMIT, PAGE_READWRITE) as usize, at);
+        written(at as *mut u8, 16 * LINE);
+        let heap: ID3D12Heap = dev3.OpenExistingHeapFromAddress(at as _).expect("memory with a part only reserved opened as a heap");
+        assert_eq!(heap.GetDesc().SizeInBytes, len as u64);
+        assert!(crate::card::pinned_bytes() >= len as u64, "its pages are counted as pinned");
+        assert_eq!(VirtualAlloc(Some((at + 16 * LINE) as _), 16 * LINE, MEM_COMMIT, PAGE_READWRITE) as usize, at + 16 * LINE);
+        written((at + 16 * LINE) as *mut u8, 16 * LINE);
+        // A buffer at line 8 of the heap, over both halves.
+        let over = placed(&heap, 8 * LINE as u64, 16 * LINE as u64);
+        rig.list.CopyBufferRegion(&back, 0, &over, 0, 16 * LINE as u64);
+        rig.run();
+        assert_eq!(same_as(&back, at + 8 * LINE, 16 * LINE), None, "the card read the bytes at the buffer's address, written before and after the open");
+        // The card writes one line of it: the processor reads it at the address.
+        rig.list.CopyBufferRegion(&over, LINE as u64, &up, 0, LINE as u64);
+        rig.run();
+        assert!(std::slice::from_raw_parts((at + 9 * LINE) as *const u8, LINE) == std::slice::from_raw_parts(u as *const u8, LINE), "the processor reads what the card wrote");
+        // A line decommitted and committed again under the open heap: zero, then the card reads what is written next.
+        VirtualFree((at + 10 * LINE) as *mut c_void, LINE, MEM_DECOMMIT).unwrap();
+        assert_eq!(VirtualAlloc(Some((at + 10 * LINE) as _), LINE, MEM_COMMIT, PAGE_READWRITE) as usize, at + 10 * LINE);
+        assert!(std::slice::from_raw_parts((at + 10 * LINE) as *const u8, LINE).iter().all(|&b| b == 0), "committed again: zero");
+        std::ptr::write_bytes((at + 10 * LINE + 64) as *mut u8, 0x5a, 64);
+        rig.list.CopyBufferRegion(&back, 0, &over, 0, 16 * LINE as u64);
+        rig.run();
+        assert_eq!(same_as(&back, at + 8 * LINE, 16 * LINE), None, "the card reads the line committed again as the processor sees it");
+        drop((over, heap));
+        VirtualFree(at as *mut c_void, 0, MEM_RELEASE).unwrap();
+
+        // A section of 8 lines, by its handle and by a view's address.
+        let section = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, 8 * LINE as u32, None).unwrap();
+        let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, 0).Value as usize;
+        written(view as *mut u8, 8 * LINE);
+        let by_handle: ID3D12Heap = dev3.OpenExistingHeapFromFileMapping(section).expect("a section opened as a heap");
+        let by_view: ID3D12Heap = dev3.OpenExistingHeapFromAddress(view as _).expect("a section's view opened as a heap");
+        for heap in [&by_handle, &by_view] {
+            let over = placed(heap, 2 * LINE as u64, 4 * LINE as u64);
+            rig.list.CopyBufferRegion(&back, 0, &over, 0, 4 * LINE as u64);
+            rig.run();
+            assert_eq!(same_as(&back, view + 2 * LINE, 4 * LINE), None, "the card read the section's bytes at the buffer's offset");
+        }
+        let over = placed(&by_handle, 4 * LINE as u64, LINE as u64);
+        rig.list.CopyBufferRegion(&over, 0, &up, 0, LINE as u64);
+        rig.run();
+        assert!(std::slice::from_raw_parts((view + 4 * LINE) as *const u8, LINE) == std::slice::from_raw_parts(u as *const u8, LINE), "the processor reads in its view what the card wrote in the section");
+        drop((over, by_handle, by_view));
+        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut c_void }).unwrap();
+        CloseHandle(section).unwrap();
+        println!("{}: processor memory and a section opened as heaps, read and written by the card", card.name());
+    }
+}
