@@ -1,0 +1,573 @@
+//! Handles, and the objects a thread can wait on: events, semaphores, mutexes, threads.
+//! (Files come next.)
+//!
+//! One table under one lock, and one condition every signal wakes: a wait on several objects
+//! is then a plain loop, and no object needs a list of its waiters. Simple before fast: the
+//! game's hot locks are its own (critical sections, wait-on-address), not these.
+
+use std::collections::BTreeMap as HashMap;
+use std::ffi::c_void;
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pub(crate) enum Object {
+    Mutex { name: String, owner: u32, depth: u32 },
+    Event { manual: bool, set: bool },
+    Semaphore { count: i32, max: i32 },
+    /// A thread: its id, its exit code once it ended, and whether it still waits to be resumed.
+    Thread { id: u32, exit: Option<u32>, suspended: bool },
+    File(std::fs::File),
+    /// A listing: the entries found, and the next to give.
+    Find(Vec<(String, std::fs::Metadata)>, usize),
+    /// A section (a file mapping object): memory of its own behind a descriptor, shown by views;
+    /// its size in bytes and the protection it was made with.
+    Section { file: std::fs::File, size: u64, protect: u32 },
+}
+
+/// Look at (and change) the object behind a handle, under the table's lock.
+pub(crate) fn with_object<T>(h: isize, f: impl FnOnce(Option<&mut Object>) -> T) -> T {
+    f(table().open.get_mut(&h))
+}
+
+pub(crate) struct Handles {
+    next: isize,
+    open: HashMap<isize, Object>,
+}
+
+static HANDLES: Mutex<Handles> = Mutex::new(Handles { next: 0x100, open: HashMap::new() });
+static SIGNAL: Condvar = Condvar::new();
+
+fn table() -> MutexGuard<'static, Handles> {
+    HANDLES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn open(o: Object) -> isize {
+    let mut h = table();
+    // Handles are multiples of 4, as Windows' are.
+    h.next += 4;
+    let k = h.next;
+    h.open.insert(k, o);
+    k
+}
+
+const ERROR_ALREADY_EXISTS: u32 = 183;
+pub const WAIT_OBJECT_0: u32 = 0;
+pub const WAIT_TIMEOUT: u32 = 258;
+pub const WAIT_FAILED: u32 = u32::MAX;
+pub const INFINITE: u32 = u32::MAX;
+
+/// A mutex, by name when it has one: a second creation of a name gives a handle to the same
+/// name and says so in the last error (how a program finds another instance of itself here;
+/// across processes it is not yet seen).
+#[no_mangle]
+pub unsafe extern "win64" fn CreateMutexW(_attr: usize, owner: i32, name: *const u16) -> isize {
+    mutex(unsafe { crate::wide(name) }, owner != 0)
+}
+#[no_mangle]
+pub unsafe extern "win64" fn CreateMutexA(_attr: usize, owner: i32, name: *const u8) -> isize {
+    mutex(unsafe { crate::narrow(name) }, owner != 0)
+}
+fn mutex(name: String, owned: bool) -> isize {
+    let existed = !name.is_empty() && table().open.values().any(|o| matches!(o, Object::Mutex { name: n, .. } if *n == name));
+    crate::fail(if existed { ERROR_ALREADY_EXISTS } else { 0 });
+    let me = unsafe { crate::process::GetCurrentThreadId() };
+    open(Object::Mutex { name, owner: if owned { me } else { 0 }, depth: owned as u32 })
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn CreateEventW(_attr: usize, manual: i32, set: i32, _name: *const u16) -> isize {
+    open(Object::Event { manual: manual != 0, set: set != 0 })
+}
+#[no_mangle]
+pub unsafe extern "win64" fn CreateEventA(_attr: usize, manual: i32, set: i32, _name: *const u8) -> isize {
+    open(Object::Event { manual: manual != 0, set: set != 0 })
+}
+#[no_mangle]
+pub unsafe extern "win64" fn SetEvent(h: isize) -> i32 {
+    match table().open.get_mut(&h) {
+        Some(Object::Event { set, .. }) => {
+            *set = true;
+            SIGNAL.notify_all();
+            1
+        }
+        _ => {
+            crate::fail(crate::ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+#[no_mangle]
+pub unsafe extern "win64" fn ResetEvent(h: isize) -> i32 {
+    match table().open.get_mut(&h) {
+        Some(Object::Event { set, .. }) => {
+            *set = false;
+            1
+        }
+        _ => {
+            crate::fail(crate::ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+/// One release by the owner; the mutex is free when its owner has released as often as taken.
+#[no_mangle]
+pub unsafe extern "win64" fn ReleaseMutex(h: isize) -> i32 {
+    const ERROR_NOT_OWNER: u32 = 288;
+    let me = unsafe { crate::process::GetCurrentThreadId() };
+    match table().open.get_mut(&h) {
+        Some(Object::Mutex { owner, depth, .. }) if *owner == me && *depth > 0 => {
+            *depth -= 1;
+            if *depth == 0 {
+                *owner = 0;
+                SIGNAL.notify_all();
+            }
+            1
+        }
+        Some(Object::Mutex { .. }) => {
+            crate::fail(ERROR_NOT_OWNER);
+            0
+        }
+        _ => {
+            crate::fail(crate::ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+#[no_mangle]
+pub unsafe extern "win64" fn CreateSemaphoreW(_attr: usize, initial: i32, max: i32, _name: *const u16) -> isize {
+    semaphore(initial, max)
+}
+#[no_mangle]
+pub unsafe extern "win64" fn CreateSemaphoreExW(_attr: usize, initial: i32, max: i32, _name: *const u16, _flags: u32, _access: u32) -> isize {
+    semaphore(initial, max)
+}
+fn semaphore(initial: i32, max: i32) -> isize {
+    if max <= 0 || initial < 0 || initial > max {
+        crate::fail(crate::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    open(Object::Semaphore { count: initial, max })
+}
+
+/// `n` more to the count; refused whole when it would pass the maximum, as on Windows.
+#[no_mangle]
+pub unsafe extern "win64" fn ReleaseSemaphore(h: isize, n: i32, previous: *mut i32) -> i32 {
+    const ERROR_TOO_MANY_POSTS: u32 = 298;
+    match table().open.get_mut(&h) {
+        Some(Object::Semaphore { count, max }) if n > 0 && *count <= *max - n => {
+            if !previous.is_null() {
+                unsafe { *previous = *count };
+            }
+            *count += n;
+            SIGNAL.notify_all();
+            1
+        }
+        Some(Object::Semaphore { .. }) => {
+            crate::fail(ERROR_TOO_MANY_POSTS);
+            0
+        }
+        _ => {
+            crate::fail(crate::ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn CloseHandle(h: isize) -> i32 {
+    match table().open.remove(&h) {
+        Some(_) => 1,
+        None => {
+            crate::fail(crate::ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+
+const ERROR_NOT_SUPPORTED: u32 = 50;
+const ERROR_MAPPED_ALIGNMENT: u32 = 1132;
+const SEC_RESERVE: u32 = 0x400_0000;
+const SEC_COMMIT: u32 = 0x800_0000;
+
+/// A section of `size_high:size_low` bytes backed by the paging file (`file` is
+/// INVALID_HANDLE_VALUE): here, anonymous memory behind a descriptor (`memfd_create`), its size
+/// rounded up to the page, which views then show (`section_view`). Its pages come into being
+/// when first touched, under SEC_COMMIT and SEC_RESERVE alike. A section over a real file, a
+/// named section (two creations of one name must give one object) and the other SEC_ kinds
+/// (image, large pages) are not written: each is refused with its error, never answered wrong.
+#[no_mangle]
+pub unsafe extern "win64" fn CreateFileMappingW(file: isize, _attr: usize, protect: u32, size_high: u32, size_low: u32, name: *const u16) -> isize {
+    use std::os::fd::FromRawFd;
+    extern "C" {
+        fn memfd_create(name: *const u8, flags: u32) -> i32;
+    }
+    const MFD_CLOEXEC: u32 = 1;
+    let size = (size_high as u64) << 32 | size_low as u64;
+    if file != -1 || !unsafe { crate::wide(name) }.is_empty() {
+        crate::fail(ERROR_NOT_SUPPORTED);
+        return 0;
+    }
+    if size == 0 || protect & !(0xff | SEC_COMMIT | SEC_RESERVE) != 0 || crate::memory::prot(protect).is_none_or(|bits| bits & 1 == 0) {
+        crate::fail(crate::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let fd = unsafe { memfd_create(c"win-section".as_ptr() as _, MFD_CLOEXEC) };
+    if fd < 0 {
+        crate::fail(8); // not enough memory
+        return 0;
+    }
+    // The descriptor is the file's from here: it closes with the object.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let size = size.next_multiple_of(crate::memory::PAGE as u64);
+    if file.set_len(size).is_err() {
+        crate::fail(8);
+        return 0;
+    }
+    crate::fail(0);
+    open(Object::Section { file, size, protect: protect & 0xff })
+}
+
+/// A view of the section behind `section`: `len` bytes from `offset` (0: to the section's end)
+/// shown at `at`, as `memory::map_view` places it (`replace`: in a placeholder's exact place;
+/// else `at` 0 is anywhere). The offset sits on the 64 KiB line, or on the page line when the
+/// view replaces a placeholder, as Windows asks; a view past the section's end, or a writable
+/// view of a section made read-only, is refused. The view's address, or 0 with the last error.
+pub unsafe fn section_view(section: isize, offset: u64, len: usize, at: usize, protect: u32, replace: bool) -> usize {
+    use std::os::fd::AsRawFd;
+    let t = table();
+    let Some(Object::Section { file, size, protect: made }) = t.open.get(&section) else {
+        crate::fail(crate::ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let line = if replace { crate::memory::PAGE } else { crate::memory::LINE } as u64;
+    if offset % line != 0 {
+        crate::fail(ERROR_MAPPED_ALIGNMENT);
+        return 0;
+    }
+    let len = if len == 0 { size.saturating_sub(offset) as usize } else { len.next_multiple_of(crate::memory::PAGE) };
+    let writes = |p: u32| crate::memory::prot(p).is_some_and(|bits| bits & 2 != 0);
+    if len == 0 || offset + len as u64 > *size || writes(protect) && !writes(*made) {
+        crate::fail(crate::ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    // Mapped under the table's lock: the descriptor cannot close meanwhile. (A view outlives
+    // its section's handle, as on Windows: the mapping holds the memory.)
+    unsafe { crate::memory::map_view(file.as_raw_fd(), offset, len, at, protect, replace) }
+}
+
+/// Take the object if it is signalled, as a wait that succeeds does. None: no such handle.
+fn take(t: &mut Handles, h: isize, me: u32) -> Option<bool> {
+    Some(match t.open.get_mut(&h)? {
+        Object::Event { manual, set } => {
+            let was = *set;
+            if was && !*manual {
+                *set = false;
+            }
+            was
+        }
+        Object::Semaphore { count, .. } => {
+            let was = *count > 0;
+            if was {
+                *count -= 1;
+            }
+            was
+        }
+        Object::Mutex { owner, depth, .. } => {
+            let free = *owner == 0 || *owner == me;
+            if free {
+                (*owner, *depth) = (me, *depth + 1);
+            }
+            free
+        }
+        Object::Thread { exit, .. } => exit.is_some(),
+        // A file is always signalled (its transfers are complete at their return).
+        Object::File(_) | Object::Find(..) => true,
+        // A section is nothing a thread can wait on: its handle is refused, as on Windows.
+        Object::Section { .. } => return None,
+    })
+}
+
+/// Whether the object is signalled, taking nothing.
+fn ready(t: &Handles, h: isize, me: u32) -> Option<bool> {
+    Some(match t.open.get(&h)? {
+        Object::Event { set, .. } => *set,
+        Object::Semaphore { count, .. } => *count > 0,
+        Object::Mutex { owner, .. } => *owner == 0 || *owner == me,
+        Object::Thread { exit, .. } => exit.is_some(),
+        Object::File(_) | Object::Find(..) => true,
+        Object::Section { .. } => return None,
+    })
+}
+
+fn wait(handles: &[isize], all: bool, ms: u32) -> u32 {
+    let me = unsafe { crate::process::GetCurrentThreadId() };
+    let until = (ms != INFINITE).then(|| Instant::now() + Duration::from_millis(ms as u64));
+    let mut t = table();
+    loop {
+        if all {
+            // All at once or none: nothing is taken until every one is ready.
+            match handles.iter().map(|&h| ready(&t, h, me)).collect::<Option<Vec<bool>>>() {
+                None => break,
+                Some(r) if r.iter().all(|&x| x) => {
+                    for &h in handles {
+                        take(&mut t, h, me);
+                    }
+                    return WAIT_OBJECT_0;
+                }
+                Some(_) => {}
+            }
+        } else {
+            for (i, &h) in handles.iter().enumerate() {
+                match take(&mut t, h, me) {
+                    None => {
+                        crate::fail(crate::ERROR_INVALID_HANDLE);
+                        return WAIT_FAILED;
+                    }
+                    Some(true) => return WAIT_OBJECT_0 + i as u32,
+                    Some(false) => {}
+                }
+            }
+        }
+        t = match until {
+            None => SIGNAL.wait(t).unwrap_or_else(|e| e.into_inner()),
+            Some(u) => {
+                let now = Instant::now();
+                if now >= u {
+                    return WAIT_TIMEOUT;
+                }
+                SIGNAL.wait_timeout(t, u - now).unwrap_or_else(|e| e.into_inner()).0
+            }
+        };
+    }
+    crate::fail(crate::ERROR_INVALID_HANDLE);
+    WAIT_FAILED
+}
+
+#[no_mangle]
+pub unsafe extern "win64" fn WaitForSingleObject(h: isize, ms: u32) -> u32 {
+    wait(&[h], false, ms)
+}
+/// (Alertable waits are answered as plain ones: no queued procedure call is written yet.)
+#[no_mangle]
+pub unsafe extern "win64" fn WaitForSingleObjectEx(h: isize, ms: u32, _alertable: i32) -> u32 {
+    wait(&[h], false, ms)
+}
+#[no_mangle]
+pub unsafe extern "win64" fn WaitForMultipleObjects(n: u32, handles: *const isize, all: i32, ms: u32) -> u32 {
+    if n == 0 || n > 64 || handles.is_null() {
+        crate::fail(crate::ERROR_INVALID_PARAMETER);
+        return WAIT_FAILED;
+    }
+    wait(unsafe { std::slice::from_raw_parts(handles, n as usize) }, all != 0, ms)
+}
+
+type Start = unsafe extern "win64" fn(*mut c_void) -> u32;
+const CREATE_SUSPENDED: u32 = 4;
+
+/// A thread of this system that enters Windows' world first (its thread block, `teb::enter`),
+/// waits if it was made suspended, runs `start`, and leaves its exit code in its handle.
+#[no_mangle]
+pub unsafe extern "win64" fn CreateThread(_attr: usize, stack: usize, start: Start, arg: *mut c_void, flags: u32, id: *mut u32) -> isize {
+    let h = open(Object::Thread { id: 0, exit: None, suspended: flags & CREATE_SUSPENDED != 0 });
+    let arg = arg as usize;
+    let (told, hear) = std::sync::mpsc::channel();
+    let made = std::thread::Builder::new().stack_size(if stack == 0 { 1 << 20 } else { stack.max(64 << 10) }).spawn(move || {
+        crate::teb::enter();
+        let me = unsafe { crate::process::GetCurrentThreadId() };
+        {
+            let mut t = table();
+            if let Some(Object::Thread { id, .. }) = t.open.get_mut(&h) {
+                *id = me;
+            }
+            let _ = told.send(me);
+            while matches!(t.open.get(&h), Some(Object::Thread { suspended: true, .. })) {
+                t = SIGNAL.wait(t).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let code = unsafe { start(arg as *mut c_void) };
+        if let Some(Object::Thread { exit, .. }) = table().open.get_mut(&h) {
+            *exit = Some(code);
+        }
+        SIGNAL.notify_all();
+    });
+    if made.is_err() {
+        table().open.remove(&h);
+        crate::fail(8); // not enough memory
+        return 0;
+    }
+    let tid = hear.recv().unwrap_or(0);
+    if !id.is_null() {
+        unsafe { *id = tid };
+    }
+    h
+}
+
+/// A thread made suspended starts; any other is answered "was not suspended" (suspending a
+/// running thread is not written).
+#[no_mangle]
+pub unsafe extern "win64" fn ResumeThread(h: isize) -> u32 {
+    match table().open.get_mut(&h) {
+        Some(Object::Thread { suspended, .. }) => {
+            let was = *suspended as u32;
+            *suspended = false;
+            SIGNAL.notify_all();
+            was
+        }
+        _ => {
+            crate::fail(crate::ERROR_INVALID_HANDLE);
+            u32::MAX
+        }
+    }
+}
+const STILL_ACTIVE: u32 = 259;
+#[no_mangle]
+pub unsafe extern "win64" fn GetExitCodeThread(h: isize, code: *mut u32) -> i32 {
+    match table().open.get(&h) {
+        Some(Object::Thread { exit, .. }) => {
+            unsafe { *code = exit.unwrap_or(STILL_ACTIVE) };
+            1
+        }
+        _ => {
+            crate::fail(crate::ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+#[no_mangle]
+pub unsafe extern "win64" fn GetThreadId(h: isize) -> u32 {
+    match table().open.get(&h) {
+        Some(Object::Thread { id, .. }) => *id,
+        _ => {
+            crate::fail(crate::ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(unused_unsafe)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_named_mutex_made_twice_says_it_existed() {
+        unsafe {
+            let n: Vec<u16> = "win-test-mutex\0".encode_utf16().collect();
+            let a = CreateMutexW(0, 0, n.as_ptr());
+            assert!(a != 0 && a % 4 == 0);
+            assert_eq!(crate::process::GetLastError(), 0);
+            let b = CreateMutexW(0, 0, n.as_ptr());
+            assert_eq!(crate::process::GetLastError(), ERROR_ALREADY_EXISTS);
+            assert_ne!(a, b);
+            assert_eq!((CloseHandle(a), CloseHandle(b), CloseHandle(a)), (1, 1, 0));
+            assert_eq!(crate::process::GetLastError(), crate::ERROR_INVALID_HANDLE);
+        }
+    }
+
+    unsafe extern "win64" fn body(arg: *mut c_void) -> u32 {
+        // The thread is in Windows' world: its own block is its gs base.
+        assert_eq!(crate::teb::gs_base(), crate::teb::enter());
+        let go = arg as isize;
+        assert_eq!(unsafe { WaitForSingleObject(go, 5000) }, WAIT_OBJECT_0);
+        41 + 1
+    }
+
+    #[test]
+    fn threads_events_and_semaphores_wait_as_on_windows() {
+        unsafe {
+            // An auto-reset event lets one wait through; a manual one stays set.
+            let auto = CreateEventW(0, 0, 0, std::ptr::null());
+            assert_eq!(WaitForSingleObject(auto, 0), WAIT_TIMEOUT);
+            assert_eq!(SetEvent(auto), 1);
+            assert_eq!((WaitForSingleObject(auto, 0), WaitForSingleObject(auto, 0)), (WAIT_OBJECT_0, WAIT_TIMEOUT));
+            let manual = CreateEventW(0, 1, 1, std::ptr::null());
+            assert_eq!((WaitForSingleObject(manual, 0), WaitForSingleObject(manual, 0)), (WAIT_OBJECT_0, WAIT_OBJECT_0));
+            // A semaphore counts down; its bounds are checked.
+            let s = CreateSemaphoreW(0, 2, 2, std::ptr::null());
+            assert_eq!((WaitForSingleObject(s, 0), WaitForSingleObject(s, 0), WaitForSingleObject(s, 0)), (0, 0, WAIT_TIMEOUT));
+            assert_eq!(CreateSemaphoreW(0, 3, 2, std::ptr::null()), 0);
+            let mut before = -1;
+            assert_eq!((ReleaseSemaphore(s, 2, &mut before), before), (1, 0));
+            assert_eq!(ReleaseSemaphore(s, 1, std::ptr::null_mut()), 0, "past its maximum: refused whole");
+            assert_eq!((WaitForSingleObject(s, 0), WaitForSingleObject(s, 0)), (0, 0));
+            // A timed wait takes about its time.
+            let t0 = Instant::now();
+            assert_eq!(WaitForSingleObject(auto, 30), WAIT_TIMEOUT);
+            assert!(t0.elapsed() >= Duration::from_millis(30));
+            // A thread made suspended runs only once resumed; its handle is signalled at its end.
+            let mut id = 0;
+            let go = CreateEventW(0, 0, 0, std::ptr::null());
+            let th = CreateThread(0, 0, body, go as *mut c_void, CREATE_SUSPENDED, &mut id);
+            assert!(th != 0 && id != 0 && id != crate::process::GetCurrentThreadId());
+            assert_eq!(GetThreadId(th), id);
+            let mut code = 0;
+            assert_eq!((GetExitCodeThread(th, &mut code), code), (1, STILL_ACTIVE));
+            assert_eq!(ResumeThread(th), 1);
+            // Any of two: the event is not set and the thread waits on it, so nothing yet.
+            assert_eq!(WaitForMultipleObjects(2, [auto, th].as_ptr(), 0, 20), WAIT_TIMEOUT);
+            SetEvent(go);
+            assert_eq!(WaitForMultipleObjects(2, [auto, th].as_ptr(), 0, 5000), WAIT_OBJECT_0 + 1, "the second of the two");
+            assert_eq!((GetExitCodeThread(th, &mut code), code), (1, 42));
+            // All of two: only when both are ready, and both are taken together.
+            SetEvent(auto);
+            assert_eq!(WaitForMultipleObjects(2, [auto, s].as_ptr(), 1, 0), WAIT_TIMEOUT);
+            assert_eq!(WaitForSingleObject(auto, 0), WAIT_OBJECT_0, "the failed wait took nothing");
+            assert_eq!(WaitForSingleObject(0x7777_0000, 0), WAIT_FAILED);
+            // A mutex is its owner's until released as often as taken; a reset event is unset.
+            let m = CreateMutexW(0, 1, std::ptr::null());
+            assert_eq!(WaitForSingleObject(m, 0), WAIT_OBJECT_0, "the owner again");
+            let mh = m as usize;
+            assert_eq!(std::thread::spawn(move || unsafe { (WaitForSingleObject(mh as isize, 0), ReleaseMutex(mh as isize)) }).join().unwrap(), (WAIT_TIMEOUT, 0));
+            assert_eq!((ReleaseMutex(m), ReleaseMutex(m), ReleaseMutex(m)), (1, 1, 0));
+            assert_eq!(std::thread::spawn(move || unsafe { WaitForSingleObject(mh as isize, 0) }).join().unwrap(), WAIT_OBJECT_0);
+            SetEvent(manual);
+            assert_eq!((ResetEvent(manual), WaitForSingleObject(manual, 0)), (1, WAIT_TIMEOUT));
+            CloseHandle(m);
+            for h in [auto, manual, s, go, th] {
+                assert_eq!(CloseHandle(h), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_section_is_memory_of_its_own_shown_by_views() {
+        use crate::memory::{unmap_view, LINE, PAGE};
+        use crate::process::GetLastError;
+        unsafe {
+            // 100 KiB asked: a section of 25 pages, read and written.
+            let s = CreateFileMappingW(-1, 0, 0x04 | SEC_COMMIT, 0, 100 << 10, std::ptr::null());
+            assert!(s != 0 && s % 4 == 0);
+            // What is not written is refused with its error: a file's section, a name, an image.
+            let n: Vec<u16> = "win-test-section\0".encode_utf16().collect();
+            assert_eq!((CreateFileMappingW(-1, 0, 0x04, 0, 4096, n.as_ptr()), GetLastError()), (0, ERROR_NOT_SUPPORTED));
+            assert_eq!((CreateFileMappingW(0x1234, 0, 0x04, 0, 4096, std::ptr::null()), GetLastError()), (0, ERROR_NOT_SUPPORTED));
+            assert_eq!((CreateFileMappingW(-1, 0, 0x04 | 0x100_0000, 0, 4096, std::ptr::null()), GetLastError()), (0, crate::ERROR_INVALID_PARAMETER));
+            assert_eq!((CreateFileMappingW(-1, 0, 0x04, 0, 0, std::ptr::null()), GetLastError()), (0, crate::ERROR_INVALID_PARAMETER), "no size");
+            assert_eq!((CreateFileMappingW(-1, 0, 0x01, 0, 4096, std::ptr::null()), GetLastError()), (0, crate::ERROR_INVALID_PARAMETER), "a section nothing could read");
+            // Two views anywhere, the whole and its second line: one memory.
+            let whole = section_view(s, 0, 0, 0, 0x04, false);
+            let part = section_view(s, LINE as u64, PAGE, 0, 0x02, false);
+            assert!(whole != 0 && part != 0 && whole % LINE == 0 && part % LINE == 0);
+            *((whole + LINE + 16) as *mut u32) = 0xabcd;
+            assert_eq!(*((part + 16) as *const u32), 0xabcd);
+            let mut i = crate::memory::Info::default();
+            crate::memory::VirtualQuery(whole, &mut i, 48);
+            assert_eq!((i.size, i.kind), (25 * PAGE, crate::memory::MEM_MAPPED), "to the section's end, in whole pages");
+            // Off the line, past the end, or on no section: refused, each with its error.
+            assert_eq!((section_view(s, PAGE as u64, PAGE, 0, 0x04, false), GetLastError()), (0, ERROR_MAPPED_ALIGNMENT));
+            assert_eq!((section_view(s, LINE as u64, LINE, 0, 0x04, false), GetLastError()), (0, crate::ERROR_ACCESS_DENIED));
+            let event = CreateEventW(0, 0, 0, std::ptr::null());
+            assert_eq!((section_view(event, 0, 0, 0, 0x04, false), GetLastError()), (0, crate::ERROR_INVALID_HANDLE));
+            // A section made read-only gives no writable view.
+            let ro = CreateFileMappingW(-1, 0, 0x02, 0, 4096, std::ptr::null());
+            assert_eq!((section_view(ro, 0, 0, 0, 0x04, false), GetLastError()), (0, crate::ERROR_ACCESS_DENIED));
+            let seen = section_view(ro, 0, 0, 0, 0x02, false);
+            assert!(seen != 0 && *(seen as *const u8) == 0);
+            // A section is not waited on; its views outlive its handle.
+            assert_eq!(WaitForSingleObject(s, 0), WAIT_FAILED);
+            assert_eq!((CloseHandle(s), CloseHandle(ro), CloseHandle(event), CloseHandle(s)), (1, 1, 1, 0));
+            assert_eq!(*((part + 16) as *const u32), 0xabcd);
+            assert!(unmap_view(whole, false) && unmap_view(part, false) && unmap_view(seen, false));
+        }
+    }
+}

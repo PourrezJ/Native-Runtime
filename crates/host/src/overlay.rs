@@ -5,8 +5,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-#[link(name = "user32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "user32", kind = "raw-dylib"))]
+extern "win64" {
     fn RegisterClassW(c: *const WndClass) -> u16;
     fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: usize, menu: usize, inst: usize, p: usize) -> usize;
     fn DefWindowProcW(w: usize, m: u32, a: usize, b: isize) -> isize;
@@ -22,8 +22,8 @@ extern "system" {
     fn SystemParametersInfoW(action: u32, n: u32, p: *mut [i32; 4], f: u32) -> i32;
     fn SetWindowPos(w: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
 }
-#[link(name = "gdi32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "gdi32", kind = "raw-dylib"))]
+extern "win64" {
     fn GetStockObject(i: i32) -> usize;
     fn SetTextColor(dc: usize, c: u32) -> u32;
     fn SetBkMode(dc: usize, m: i32) -> i32;
@@ -34,7 +34,7 @@ extern "system" {
 #[repr(C)]
 struct WndClass {
     style: u32,
-    proc_: unsafe extern "system" fn(usize, u32, usize, isize) -> isize,
+    proc_: unsafe extern "win64" fn(usize, u32, usize, isize) -> isize,
     extra: [i32; 2],
     inst: usize,
     icon: usize,
@@ -48,7 +48,7 @@ struct WndClass {
 pub(crate) static WINDOW: AtomicUsize = AtomicUsize::new(0);
 static TEXT: Mutex<String> = Mutex::new(String::new());
 
-unsafe extern "system" fn proc_(w: usize, m: u32, a: usize, b: isize) -> isize {
+unsafe extern "win64" fn proc_(w: usize, m: u32, a: usize, b: isize) -> isize {
     if m != 0x000f {
         return DefWindowProcW(w, m, a, b); // all but WM_PAINT
     }

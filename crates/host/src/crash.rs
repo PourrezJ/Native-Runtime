@@ -24,10 +24,10 @@ struct Pointers {
     context: *const Context,
 }
 
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
-    fn SetUnhandledExceptionFilter(f: Option<unsafe extern "system" fn(*const Pointers) -> i32>) -> usize;
-    fn AddVectoredExceptionHandler(first: u32, f: unsafe extern "system" fn(*const Pointers) -> i32) -> usize;
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
+    fn SetUnhandledExceptionFilter(f: Option<unsafe extern "win64" fn(*const Pointers) -> i32>) -> usize;
+    fn AddVectoredExceptionHandler(first: u32, f: unsafe extern "win64" fn(*const Pointers) -> i32) -> usize;
     fn CreateEventW(attr: usize, manual: i32, initial: i32, name: *const u16) -> isize;
     fn SetEvent(h: isize) -> i32;
     fn GetCurrentThreadId() -> u32;
@@ -63,7 +63,7 @@ struct ThreadEntry {
 /// The stall reporter: once the game has presented, 8, 20 and 30 s with no further present write every
 /// thread's stack to the log (the place each one waits), then the counters. The run goes on; a
 /// stall that ends and comes back reports again. A run that waits names what it waits on.
-unsafe extern "system" fn stall_watch(_: *mut c_void) -> u32 {
+unsafe extern "win64" fn stall_watch(_: *mut c_void) -> u32 {
     let (mut last, mut still, mut secs) = (0u64, 0u32, 0u32);
     // VICTORY_STACKS_AT=<s>,<s>: the same report at those seconds of the run, stalled or not (where
     // every thread of a game that presents but does not go on is waiting).
@@ -188,15 +188,15 @@ pub(crate) fn install() {
 
 /// The game's SetUnhandledExceptionFilter: kept, never installed over ours. Returns the
 /// filter the game set before, as Windows would.
-pub(crate) unsafe extern "system" fn set_unhandled_exception_filter(f: usize) -> usize {
+pub(crate) unsafe extern "win64" fn set_unhandled_exception_filter(f: usize) -> usize {
     GAME_FILTER.swap(f, Ordering::AcqRel)
 }
 
-unsafe extern "system" fn unhandled(p: *const Pointers) -> i32 {
+unsafe extern "win64" fn unhandled(p: *const Pointers) -> i32 {
     report(p, 0)
 }
 
-unsafe extern "system" fn first_chance(p: *const Pointers) -> i32 {
+unsafe extern "win64" fn first_chance(p: *const Pointers) -> i32 {
     let code: u32 = rd((*p).record as usize);
     let at: usize = rd((*p).record as usize + 0x10);
     if let Some(r) = crate::listen::on_exception(code, at, (*p).context as usize) {
@@ -262,8 +262,8 @@ pub fn place(addr: usize) -> String {
 }
 
 fn symbol(addr: usize) -> Option<String> {
-    type Init = unsafe extern "system" fn(isize, *const u16, i32) -> i32;
-    type FromAddr = unsafe extern "system" fn(isize, u64, *mut u64, *mut u8) -> i32;
+    type Init = unsafe extern "win64" fn(isize, *const u16, i32) -> i32;
+    type FromAddr = unsafe extern "win64" fn(isize, u64, *mut u64, *mut u8) -> i32;
     static READY: AtomicUsize = AtomicUsize::new(0);
     // The symbol library is single-threaded: one lookup (and its one-time set-up) at a time.
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -288,9 +288,9 @@ fn symbol(addr: usize) -> Option<String> {
             let dir = path[..n].iter().rposition(|&c| c == b'\\' as u16).unwrap_or(0);
             let mut search: Vec<u16> = path[..dir].to_vec();
             search.push(0);
-            std::mem::transmute::<usize, unsafe extern "system" fn(u32) -> u32>(opts)(0x2 | 0x4 | 0x200); // undecorated, deferred, no dialogs
+            std::mem::transmute::<usize, unsafe extern "win64" fn(u32) -> u32>(opts)(0x2 | 0x4 | 0x200); // undecorated, deferred, no dialogs
             std::mem::transmute::<usize, Init>(init)(GetCurrentProcess(), search.as_ptr(), 0);
-            type Load = unsafe extern "system" fn(isize, isize, *const u16, *const u16, u64, u32, usize, u32) -> u64;
+            type Load = unsafe extern "win64" fn(isize, isize, *const u16, *const u16, u64, u32, usize, u32) -> u64;
             std::mem::transmute::<usize, Load>(load)(GetCurrentProcess(), 0, path.as_ptr(), std::ptr::null(), me as u64, OUR_SIZE.load(Ordering::Relaxed) as u32, 0, 0);
             READY.store(h, Ordering::Relaxed);
         }
@@ -312,7 +312,7 @@ fn symbol(addr: usize) -> Option<String> {
     }
 }
 
-unsafe extern "system" fn reporter(_: *mut c_void) -> u32 {
+unsafe extern "win64" fn reporter(_: *mut c_void) -> u32 {
     while REQUEST.load(Ordering::Acquire) == 0 {
         WaitForSingleObject(EVENT, u32::MAX);
     }
@@ -445,8 +445,8 @@ mod tests {
 
     unsafe fn windows_tid(t: &std::thread::JoinHandle<()>) -> u32 {
         use std::os::windows::io::AsRawHandle;
-        #[link(name = "kernel32", kind = "raw-dylib")]
-        extern "system" {
+        #[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+        extern "win64" {
             fn GetThreadId(h: isize) -> u32;
         }
         unsafe { GetThreadId(t.as_raw_handle() as isize) }

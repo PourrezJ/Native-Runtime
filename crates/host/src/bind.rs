@@ -118,12 +118,12 @@ static CENSUS: AtomicBool = AtomicBool::new(false);
 std::arch::global_asm!(
     ".globl victory_thunk_common",
     ".p2align 4",
-    ".seh_proc victory_thunk_common",
+    ".if {W}", ".seh_proc victory_thunk_common", ".endif",
     "victory_thunk_common:",
-    "push rcx", ".seh_pushreg rcx", "push rdx", ".seh_pushreg rdx",
-    "push r8", ".seh_pushreg r8", "push r9", ".seh_pushreg r9",
-    "sub rsp, 0x68", ".seh_stackalloc 0x68",
-    ".seh_endprologue",
+    "push rcx", ".if {W}", ".seh_pushreg rcx", ".endif", "push rdx", ".if {W}", ".seh_pushreg rdx", ".endif",
+    "push r8", ".if {W}", ".seh_pushreg r8", ".endif", "push r9", ".if {W}", ".seh_pushreg r9", ".endif",
+    "sub rsp, 0x68", ".if {W}", ".seh_stackalloc 0x68", ".endif",
+    ".if {W}", ".seh_endprologue", ".endif",
     "movdqu [rsp+0x20], xmm0", "movdqu [rsp+0x30], xmm1", "movdqu [rsp+0x40], xmm2", "movdqu [rsp+0x50], xmm3",
     "mov rcx, r11",
     "mov rdx, [rsp+0x88]", // the game's return address
@@ -133,14 +133,16 @@ std::arch::global_asm!(
     "add rsp, 0x68",
     "pop r9", "pop r8", "pop rdx", "pop rcx",
     "jmp rax",
-    ".seh_endproc",
+    ".if {W}", ".seh_endproc", ".endif",
     ft = sym first_touch,
+    // (The unwind directives are Windows' own: left out where the target has none.)
+    W = const (cfg!(windows) as u32),
 );
-extern "C" {
+extern "win64" {
     fn victory_thunk_common();
 }
 
-extern "C" fn first_touch(t: &Thunk, ret: usize, regs: &[u64; 4]) -> usize {
+extern "win64" fn first_touch(t: &Thunk, ret: usize, regs: &[u64; 4]) -> usize {
     let err = unsafe { GetLastError() };
     if !t.touched.swap(true, Ordering::AcqRel) && CENSUS.load(Ordering::Relaxed) {
         let n = TOUCHES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -230,6 +232,9 @@ impl Host {
     /// One of the game's own DLLs: in the game's folder and not one Windows has.
     fn is_game_dll(dll: &str) -> Option<PathBuf> {
         let p = paths::game_dir().join(dll);
+        // Linux tells a file name's upper case from its lower: found as Windows would find it.
+        #[cfg(not(windows))]
+        let p = win::locate(&p.to_string_lossy());
         let sys = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32").join(dll);
         (p.is_file() && !sys.is_file()).then_some(p)
     }
@@ -361,6 +366,24 @@ impl Host {
 /// Windows' loader owns the per-thread TLS vectors, so it makes the slot for a mapped image
 /// through a stand-in DLL carrying the image's template. Returns (slot, the image's index
 /// word, its callbacks).
+#[cfg(not(windows))]
+fn stand_in(_name: &str, img: &Image) -> Result<Option<(u32, usize, Vec<usize>)>, String> {
+    linux_slot(img, None)
+}
+
+/// On Linux the per-thread vectors are ours (`win::teb`): the image's template is registered
+/// there and its slot given, with no stand-in. `want`: the slot it must have.
+#[cfg(not(windows))]
+fn linux_slot(img: &Image, want: Option<usize>) -> Result<Option<(u32, usize, Vec<usize>)>, String> {
+    let Some((start, end, zero, ch, index_at, cbs)) = img.tls() else { return Ok(None) };
+    let template = unsafe { std::slice::from_raw_parts(start as *const u8, end.saturating_sub(start)) };
+    // The alignment is the characteristics' bits 20 to 23, a power of two plus one (0: none said).
+    let align = match (ch >> 20) & 0xf { 0 => 16, n => 1usize << (n - 1) };
+    let slot = win::teb::register(template, zero as usize, align, want)?;
+    Ok(Some((slot as u32, index_at, cbs)))
+}
+
+#[cfg(windows)]
 fn stand_in(name: &str, img: &Image) -> Result<Option<(u32, usize, Vec<usize>)>, String> {
     let Some((start, end, zero, ch, index_at, cbs)) = img.tls() else { return Ok(None) };
     let template = unsafe { std::slice::from_raw_parts(start as *const u8, end.saturating_sub(start)) };
@@ -415,8 +438,8 @@ struct ThreadEntry {
     delta_pri: i32,
     flags: u32,
 }
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
     fn Thread32First(snap: isize, e: *mut ThreadEntry) -> i32;
     fn Thread32Next(snap: isize, e: *mut ThreadEntry) -> i32;
@@ -424,8 +447,8 @@ extern "system" {
     fn CloseHandle(h: isize) -> i32;
     fn GetCurrentThreadId() -> u32;
 }
-#[link(name = "ntdll", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "ntdll", kind = "raw-dylib"))]
+extern "win64" {
     fn NtQueryInformationThread(h: isize, class: u32, info: *mut u8, len: u32, ret: *mut u32) -> i32;
 }
 
@@ -438,6 +461,19 @@ extern "system" {
 /// before anything on them reads TLS. Blocks never move, so a pointer into one taken before
 /// the swap stays right; Windows' reallocation of the vectors (when a DLL with TLS loads)
 /// copies them slot by slot and keeps the swap.
+#[cfg(not(windows))]
+fn take_slot_zero(img: &Image) -> Result<Vec<usize>, String> {
+    // No trade on Linux: slot 0 is free until the game's exe takes it here, and this thread's
+    // block is made now (every later thread makes its own before it runs game code).
+    let got = linux_slot(img, Some(0))?;
+    win::teb::enter();
+    let Some((_, game_index_at, cbs)) = got else { return Ok(Vec::new()) };
+    write_index(game_index_at, 0);
+    log!("host: TLS: the game's exe has slot 0 on every thread (the thread blocks are our own on Linux)");
+    Ok(cbs)
+}
+
+#[cfg(windows)]
 fn take_slot_zero(img: &Image) -> Result<Vec<usize>, String> {
     let Some((k, game_index_at, cbs)) = stand_in("game-exe", img)? else { return Ok(Vec::new()) };
     let me = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -487,7 +523,7 @@ fn take_slot_zero(img: &Image) -> Result<Vec<usize>, String> {
     Ok(cbs)
 }
 
-type Notice = unsafe extern "system" fn(usize, u32, usize) -> i32;
+type Notice = unsafe extern "win64" fn(usize, u32, usize) -> i32;
 
 /// Run a module's start notices (TLS callbacks, then its DLL entry) and put it on the live
 /// list, so threads made from now on tell it they start and end.
@@ -517,7 +553,7 @@ fn start_pending() {
 
 /// Windows calls our exe's TLS callbacks on every thread start and end: pass them on to the
 /// mapped images, as Windows would if it had loaded them.
-unsafe extern "system" fn thread_notice(_: *mut c_void, reason: u32, _: *mut c_void) {
+unsafe extern "win64" fn thread_notice(_: *mut c_void, reason: u32, _: *mut c_void) {
     let k = OUR_SLOT.load(Ordering::Acquire);
     if reason == 2 && k != 0 {
         swap_slots(tls_vector(), k as usize); // first, before anything reads TLS here
@@ -540,7 +576,7 @@ unsafe extern "system" fn thread_notice(_: *mut c_void, reason: u32, _: *mut c_v
 }
 #[used]
 #[link_section = ".CRT$XLB"]
-static THREAD_NOTICE: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = thread_notice;
+static THREAD_NOTICE: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) = thread_notice;
 
 fn proc_address(h: usize, name: &str) -> usize {
     match name.strip_prefix('#') {
@@ -560,7 +596,7 @@ fn proc_address(h: usize, name: &str) -> usize {
 // more, to the export a crate hands over as dll "site", name = the site's name); or
 // `call-hook` on a 5-byte `call rel32`: the call goes to a stub of ours that calls the
 // original function with the same four register arguments, then the crate's "site" export as
-// `extern "system" fn(returned, rcx, rdx, r8, r9)`, and returns what the original returned.
+// `extern "win64" fn(returned, rcx, rdx, r8, r9)`, and returns what the original returned.
 // Only for functions with no stack arguments. A site with no replacement is checked only.
 // Any mismatch stops the start.
 
@@ -731,13 +767,13 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
 std::arch::global_asm!(
     ".globl victory_hook_common",
     ".p2align 4",
-    ".seh_proc victory_hook_common",
+    ".if {W}", ".seh_proc victory_hook_common", ".endif",
     "victory_hook_common:",
-    "push rcx", ".seh_pushreg rcx", "push rdx", ".seh_pushreg rdx",
-    "push r8", ".seh_pushreg r8", "push r9", ".seh_pushreg r9",
-    "push r11", ".seh_pushreg r11",
-    "sub rsp, 0x40", ".seh_stackalloc 0x40",
-    ".seh_endprologue",
+    "push rcx", ".if {W}", ".seh_pushreg rcx", ".endif", "push rdx", ".if {W}", ".seh_pushreg rdx", ".endif",
+    "push r8", ".if {W}", ".seh_pushreg r8", ".endif", "push r9", ".if {W}", ".seh_pushreg r9", ".endif",
+    "push r11", ".if {W}", ".seh_pushreg r11", ".endif",
+    "sub rsp, 0x40", ".if {W}", ".seh_stackalloc 0x40", ".endif",
+    ".if {W}", ".seh_endprologue", ".endif",
     "call qword ptr [r11]",
     "mov [rsp+0x30], rax",
     "mov r11, [rsp+0x40]",
@@ -752,7 +788,9 @@ std::arch::global_asm!(
     "mov rax, [rsp+0x30]",
     "add rsp, 0x68",
     "ret",
-    ".seh_endproc",
+    ".if {W}", ".seh_endproc", ".endif",
+    // (The unwind directives are Windows' own: left out where the target has none.)
+    W = const (cfg!(windows) as u32),
 );
 
 /// The registers an inline call can pass, in the order victory_inline_common saves them
@@ -795,14 +833,14 @@ std::arch::global_asm!(
     "ret",
     d = sym inline_dispatch,
 );
-extern "C" {
+extern "win64" {
     fn victory_hook_common();
     fn victory_inline_common();
 }
 
 /// After a hooked call: each hook in order, as fn(returned, rcx, rdx, r8, r9).
-extern "system" fn hooks_after(ret: usize, a: usize, b: usize, c: usize, d: usize, info: *const usize) {
-    type Hook = unsafe extern "system" fn(usize, usize, usize, usize, usize);
+extern "win64" fn hooks_after(ret: usize, a: usize, b: usize, c: usize, d: usize, info: *const usize) {
+    type Hook = unsafe extern "win64" fn(usize, usize, usize, usize, usize);
     unsafe {
         let n = *info.add(2);
         for i in 0..n {
@@ -812,8 +850,8 @@ extern "system" fn hooks_after(ret: usize, a: usize, b: usize, c: usize, d: usiz
 }
 
 /// An inline call: the site's registers by index from where victory_inline_common saved them.
-extern "C" fn inline_dispatch(info: *const usize, saved: *const usize) {
-    type Call = unsafe extern "system" fn(usize, usize, usize, usize);
+extern "win64" fn inline_dispatch(info: *const usize, saved: *const usize) {
+    type Call = unsafe extern "win64" fn(usize, usize, usize, usize);
     unsafe {
         let n = *info.add(1);
         let mut args = [0usize; 4];
@@ -879,7 +917,10 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
     img.preferred = img.base;
     // Before any thread of ours is made: the swap of TLS slots covers only threads alive now.
     let exe_tls = take_slot_zero(&img).unwrap_or_else(|e| crate::stop_now(&format!("host: exe: {e}")));
+    #[cfg(windows)]
     crate::crash::install();
+    #[cfg(not(windows))]
+    log!("host: crash reports are not written for Linux yet (a fault ends the run with the system's own message)");
     crate::timer::start();
     crate::meter::start();
     log!("host: {}: mapped at {:#x} (preferred {:#x}), {} patch sites checked", exe.display(), img.base, img.preferred, sites.len());
@@ -935,7 +976,7 @@ pub fn exe_base() -> usize {
     EXE_BASE.load(Ordering::Acquire)
 }
 
-unsafe extern "system" fn entry_thread(arg: *mut c_void) -> u32 {
+unsafe extern "win64" fn entry_thread(arg: *mut c_void) -> u32 {
     let exe = &*(arg as *const Module);
     LIVE.store(true, Ordering::Release);
     start_pending();
@@ -945,7 +986,7 @@ unsafe extern "system" fn entry_thread(arg: *mut c_void) -> u32 {
         std::mem::transmute::<usize, Notice>(cb)(exe.img.base, 1, 0);
     }
     host().as_mut().unwrap().go_live(exe);
-    let entry: unsafe extern "system" fn(usize) -> u32 = std::mem::transmute(exe.img.base + exe.img.entry_rva() as usize);
+    let entry: unsafe extern "win64" fn(usize) -> u32 = std::mem::transmute(exe.img.base + exe.img.entry_rva() as usize);
     entry(0)
 }
 
@@ -1003,11 +1044,11 @@ pub(crate) fn mapped_place(a: usize) -> Option<String> {
     }
 }
 
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
     fn DisableThreadLibraryCalls(m: usize) -> i32;
 }
-unsafe extern "system" fn disable_thread_library_calls(m: usize) -> i32 {
+unsafe extern "win64" fn disable_thread_library_calls(m: usize) -> i32 {
     match host().as_ref().and_then(|h| h.module(m)) {
         Some(md) => {
             md.no_thread_calls.store(true, Ordering::Relaxed);
@@ -1017,12 +1058,12 @@ unsafe extern "system" fn disable_thread_library_calls(m: usize) -> i32 {
     }
 }
 
-#[link(name = "kernel32", kind = "raw-dylib")]
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
 extern "system-unwind" {
     fn RaiseException(code: u32, flags: u32, n: u32, args: *const usize);
 }
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
     fn RtlPcToFileHeader(pc: usize, base: *mut usize) -> usize;
 }
 
@@ -1082,22 +1123,22 @@ fn load_runtime(name: &str, flags: u32) -> Option<usize> {
     r
 }
 
-unsafe extern "system" fn load_library_ex_w(name: *const u16, file: isize, flags: u32) -> usize {
+unsafe extern "win64" fn load_library_ex_w(name: *const u16, file: isize, flags: u32) -> usize {
     if name.is_null() {
         return LoadLibraryExW(name, file, flags);
     }
     load_runtime(&wide(name), flags).unwrap_or_else(|| LoadLibraryExW(name, file, flags))
 }
-unsafe extern "system" fn load_library_ex_a(name: *const u8, file: isize, flags: u32) -> usize {
+unsafe extern "win64" fn load_library_ex_a(name: *const u8, file: isize, flags: u32) -> usize {
     if name.is_null() {
         return LoadLibraryExA(name, file, flags);
     }
     load_runtime(&narrow(name), flags).unwrap_or_else(|| LoadLibraryExA(name, file, flags))
 }
-unsafe extern "system" fn load_library_w(name: *const u16) -> usize {
+unsafe extern "win64" fn load_library_w(name: *const u16) -> usize {
     load_library_ex_w(name, 0, 0)
 }
-unsafe extern "system" fn load_library_a(name: *const u8) -> usize {
+unsafe extern "win64" fn load_library_a(name: *const u8) -> usize {
     load_library_ex_a(name, 0, 0)
 }
 
@@ -1110,13 +1151,13 @@ fn handle_of(name: &str) -> Option<usize> {
     }
     h.is_console(&dll).then(|| h.pseudo(&dll))
 }
-unsafe extern "system" fn get_module_handle_w(name: *const u16) -> usize {
+unsafe extern "win64" fn get_module_handle_w(name: *const u16) -> usize {
     if name.is_null() {
         return EXE_BASE.load(Ordering::Relaxed);
     }
     handle_of(&wide(name)).unwrap_or_else(|| GetModuleHandleW(name))
 }
-unsafe extern "system" fn get_module_handle_a(name: *const u8) -> usize {
+unsafe extern "win64" fn get_module_handle_a(name: *const u8) -> usize {
     if name.is_null() {
         return EXE_BASE.load(Ordering::Relaxed);
     }
@@ -1153,13 +1194,13 @@ fn put_name<T: Copy + Default>(src: &[T], buf: *mut T, n: u32) -> u32 {
     unsafe { SetLastError(0) };
     k as u32
 }
-unsafe extern "system" fn get_module_file_name_w(m: usize, buf: *mut u16, n: u32) -> u32 {
+unsafe extern "win64" fn get_module_file_name_w(m: usize, buf: *mut u16, n: u32) -> u32 {
     match path_of(m) {
         Some(p) => put_name(&p.to_string_lossy().encode_utf16().collect::<Vec<u16>>(), buf, n),
         None => GetModuleFileNameW(m, buf, n),
     }
 }
-unsafe extern "system" fn get_module_file_name_a(m: usize, buf: *mut u8, n: u32) -> u32 {
+unsafe extern "win64" fn get_module_file_name_a(m: usize, buf: *mut u8, n: u32) -> u32 {
     match path_of(m) {
         Some(p) => put_name(p.to_string_lossy().as_bytes(), buf, n),
         None => GetModuleFileNameA(m, buf, n),
@@ -1195,24 +1236,24 @@ fn cmdline() -> &'static Cmdline {
         c
     })
 }
-unsafe extern "system" fn get_command_line_a() -> *const u8 {
+unsafe extern "win64" fn get_command_line_a() -> *const u8 {
     cmdline().a.as_ptr() as *const u8
 }
-unsafe extern "system" fn get_command_line_w() -> *const u16 {
+unsafe extern "win64" fn get_command_line_w() -> *const u16 {
     cmdline().w.as_ptr()
 }
-unsafe extern "C" fn p_argv() -> *const usize {
+unsafe extern "win64" fn p_argv() -> *const usize {
     &cmdline().argv_at
 }
-unsafe extern "C" fn p_argc() -> *const i32 {
+unsafe extern "win64" fn p_argc() -> *const i32 {
     &cmdline().argc
 }
 
-unsafe extern "system" fn free_library(m: usize) -> i32 {
+unsafe extern "win64" fn free_library(m: usize) -> i32 {
     if path_of(m).is_some() { 1 } else { FreeLibrary(m) }
 }
 
-unsafe extern "system" fn get_proc_address(m: usize, name: *const u8) -> usize {
+unsafe extern "win64" fn get_proc_address(m: usize, name: *const u8) -> usize {
     let name_s = if (name as usize) < 0x10000 { format!("#{}", name as usize) } else { narrow(name) };
     let mut g = host();
     let Some(h) = g.as_mut() else { return GetProcAddress(m, name) };
@@ -1283,14 +1324,14 @@ const FILE_OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("MoveFileExW", || move_file_ex_w as *const () as usize),
     ("_wstat64", || wstat64 as *const () as usize),
 ];
-#[link(name = "ucrtbase", kind = "raw-dylib")]
-extern "C" {
+#[cfg_attr(windows, link(name = "ucrtbase", kind = "raw-dylib"))]
+extern "win64" {
     fn _wstat64(p: *const u16, st: *mut c_void) -> i32;
 }
 static STATS: crate::Counter = crate::Counter::new("host: _wstat64 calls (the path translated like the Win32 file calls)");
 // The C runtime's stat, which the game calls with console paths (G:) before it starts its saves:
 // passed to Windows untranslated it never finds the file.
-unsafe extern "C" fn wstat64(p: *const u16, st: *mut c_void) -> i32 {
+unsafe extern "win64" fn wstat64(p: *const u16, st: *mut c_void) -> i32 {
     let (pc, _) = pc_path(p);
     let r = _wstat64(arg(p, &pc), st);
     if STATS.hit() <= 8 {
@@ -1299,8 +1340,8 @@ unsafe extern "C" fn wstat64(p: *const u16, st: *mut c_void) -> i32 {
     file_log("_wstat64", &pc, r == 0);
     r
 }
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
     fn CreateFileW(p: *const u16, access: u32, share: u32, sa: usize, disp: u32, flags: u32, tmpl: isize) -> isize;
     fn ReadFile(h: isize, buf: *mut u8, n: u32, read: *mut u32, ov: *mut [u32; 8]) -> i32;
     fn SetFilePointerEx(h: isize, to: i64, at: *mut i64, how: u32) -> i32;
@@ -1399,7 +1440,7 @@ fn refuse_write(f: &str, p: &[u16]) -> bool {
 fn arg(p: *const u16, pc: &[u16]) -> *const u16 {
     if p.is_null() { p } else { pc.as_ptr() }
 }
-unsafe extern "system" fn create_file_w(p: *const u16, access: u32, share: u32, sa: usize, disp: u32, flags: u32, tmpl: isize) -> isize {
+unsafe extern "win64" fn create_file_w(p: *const u16, access: u32, share: u32, sa: usize, disp: u32, flags: u32, tmpl: isize) -> isize {
     let (pc, g) = pc_path(p);
     // A write, or anything but opening what exists, on the read-only drive.
     if g && (access & 0x4001_0116 != 0 || disp != 3) && refuse_write("CreateFileW", &pc) {
@@ -1418,7 +1459,7 @@ unsafe extern "system" fn create_file_w(p: *const u16, access: u32, share: u32, 
 // The game's Windows file reads (VICTORY_ARCHIVE_LOG: archives' reads logged; otherwise passed
 // straight on). An overlapped read names its offset in the OVERLAPPED; a plain one reads at the
 // file's position.
-unsafe extern "system" fn read_file(h: isize, buf: *mut u8, n: u32, read: *mut u32, ov: *mut [u32; 8]) -> i32 {
+unsafe extern "win64" fn read_file(h: isize, buf: *mut u8, n: u32, read: *mut u32, ov: *mut [u32; 8]) -> i32 {
     if crate::archlog::name(h as usize).is_none() {
         return ReadFile(h, buf, n, read, ov);
     }
@@ -1443,7 +1484,7 @@ unsafe extern "system" fn read_file(h: isize, buf: *mut u8, n: u32, read: *mut u
     SetLastError(err);
     r
 }
-unsafe extern "system" fn set_file_pointer_ex(h: isize, to: i64, at: *mut i64, how: u32) -> i32 {
+unsafe extern "win64" fn set_file_pointer_ex(h: isize, to: i64, at: *mut i64, how: u32) -> i32 {
     let r = SetFilePointerEx(h, to, at, how);
     if crate::archlog::name(h as usize).is_some() {
         let err = GetLastError();
@@ -1453,7 +1494,7 @@ unsafe extern "system" fn set_file_pointer_ex(h: isize, to: i64, at: *mut i64, h
     }
     r
 }
-unsafe extern "system" fn get_file_size_ex(h: isize, size: *mut i64) -> i32 {
+unsafe extern "win64" fn get_file_size_ex(h: isize, size: *mut i64) -> i32 {
     let r = GetFileSizeEx(h, size);
     if crate::archlog::name(h as usize).is_some() {
         let err = GetLastError();
@@ -1462,7 +1503,7 @@ unsafe extern "system" fn get_file_size_ex(h: isize, size: *mut i64) -> i32 {
     }
     r
 }
-unsafe extern "system" fn close_handle(h: isize) -> i32 {
+unsafe extern "win64" fn close_handle(h: isize) -> i32 {
     crate::archlog::close(h as usize);
     CloseHandle(h)
 }
@@ -1471,9 +1512,9 @@ unsafe extern "system" fn close_handle(h: isize) -> i32 {
 /// forgets what it noted there, since the address can be another allocation's at once
 /// (mem::freed sets it).
 pub static FREE_HOOK: std::sync::OnceLock<fn(usize, usize, u32)> = std::sync::OnceLock::new();
-unsafe extern "system" fn virtual_free(addr: usize, size: usize, kind: u32) -> i32 {
-    #[link(name = "kernel32", kind = "raw-dylib")]
-    extern "system" {
+unsafe extern "win64" fn virtual_free(addr: usize, size: usize, kind: u32) -> i32 {
+    #[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+    extern "win64" {
         fn VirtualFree(addr: usize, size: usize, kind: u32) -> i32;
     }
     if let Some(f) = FREE_HOOK.get() {
@@ -1481,38 +1522,38 @@ unsafe extern "system" fn virtual_free(addr: usize, size: usize, kind: u32) -> i
     }
     VirtualFree(addr, size, kind)
 }
-unsafe extern "system" fn get_file_attributes_w(p: *const u16) -> u32 {
+unsafe extern "win64" fn get_file_attributes_w(p: *const u16) -> u32 {
     let (pc, _) = pc_path(p);
     let a = GetFileAttributesW(arg(p, &pc));
     file_log("GetFileAttributesW", &pc, a != u32::MAX);
     a
 }
-unsafe extern "system" fn get_file_attributes_a(p: *const u8) -> u32 {
+unsafe extern "win64" fn get_file_attributes_a(p: *const u8) -> u32 {
     if p.is_null() {
         return get_file_attributes_w(std::ptr::null());
     }
     let w: Vec<u16> = narrow(p).encode_utf16().chain([0]).collect();
     get_file_attributes_w(w.as_ptr())
 }
-unsafe extern "system" fn get_file_attributes_ex_w(p: *const u16, level: u32, info: *mut c_void) -> i32 {
+unsafe extern "win64" fn get_file_attributes_ex_w(p: *const u16, level: u32, info: *mut c_void) -> i32 {
     let (pc, _) = pc_path(p);
     let r = GetFileAttributesExW(arg(p, &pc), level, info);
     file_log("GetFileAttributesExW", &pc, r != 0);
     r
 }
-unsafe extern "system" fn find_first_file_w(p: *const u16, data: *mut c_void) -> isize {
+unsafe extern "win64" fn find_first_file_w(p: *const u16, data: *mut c_void) -> isize {
     let (pc, _) = pc_path(p);
     let h = FindFirstFileW(arg(p, &pc), data);
     file_log("FindFirstFileW", &pc, h != -1);
     h
 }
-unsafe extern "system" fn get_disk_free_space_ex_w(p: *const u16, a: *mut u64, b: *mut u64, c: *mut u64) -> i32 {
+unsafe extern "win64" fn get_disk_free_space_ex_w(p: *const u16, a: *mut u64, b: *mut u64, c: *mut u64) -> i32 {
     let (pc, _) = pc_path(p);
     let r = GetDiskFreeSpaceExW(arg(p, &pc), a, b, c);
     file_log("GetDiskFreeSpaceExW", &pc, r != 0);
     r
 }
-unsafe extern "system" fn create_directory_w(p: *const u16, sa: usize) -> i32 {
+unsafe extern "win64" fn create_directory_w(p: *const u16, sa: usize) -> i32 {
     let (pc, g) = pc_path(p);
     if g && refuse_write("CreateDirectoryW", &pc) {
         return 0;
@@ -1521,7 +1562,7 @@ unsafe extern "system" fn create_directory_w(p: *const u16, sa: usize) -> i32 {
     file_log("CreateDirectoryW", &pc, r != 0);
     r
 }
-unsafe extern "system" fn delete_file_w(p: *const u16) -> i32 {
+unsafe extern "win64" fn delete_file_w(p: *const u16) -> i32 {
     let (pc, g) = pc_path(p);
     if g && refuse_write("DeleteFileW", &pc) {
         return 0;
@@ -1530,7 +1571,7 @@ unsafe extern "system" fn delete_file_w(p: *const u16) -> i32 {
     file_log("DeleteFileW", &pc, r != 0);
     r
 }
-unsafe extern "system" fn remove_directory_w(p: *const u16) -> i32 {
+unsafe extern "win64" fn remove_directory_w(p: *const u16) -> i32 {
     let (pc, g) = pc_path(p);
     if g && refuse_write("RemoveDirectoryW", &pc) {
         return 0;
@@ -1539,7 +1580,7 @@ unsafe extern "system" fn remove_directory_w(p: *const u16) -> i32 {
     file_log("RemoveDirectoryW", &pc, r != 0);
     r
 }
-unsafe extern "system" fn set_file_attributes_w(p: *const u16, a: u32) -> i32 {
+unsafe extern "win64" fn set_file_attributes_w(p: *const u16, a: u32) -> i32 {
     let (pc, g) = pc_path(p);
     if g && refuse_write("SetFileAttributesW", &pc) {
         return 0;
@@ -1548,7 +1589,7 @@ unsafe extern "system" fn set_file_attributes_w(p: *const u16, a: u32) -> i32 {
     file_log("SetFileAttributesW", &pc, r != 0);
     r
 }
-unsafe extern "system" fn move_file_ex_w(a: *const u16, b: *const u16, f: u32) -> i32 {
+unsafe extern "win64" fn move_file_ex_w(a: *const u16, b: *const u16, f: u32) -> i32 {
     let ((pa, ga), (pb, gb)) = (pc_path(a), pc_path(b));
     if (ga || gb) && refuse_write("MoveFileExW", &pa) {
         return 0;
@@ -1575,20 +1616,20 @@ fn console_mode() -> u32 {
 fn profile_key() -> usize {
     &PROFILE_KEY as *const u8 as usize
 }
-#[link(name = "advapi32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "advapi32", kind = "raw-dylib"))]
+extern "win64" {
     fn RegOpenKeyW(key: usize, sub: *const u16, out: *mut usize) -> i32;
     fn RegQueryValueExW(key: usize, name: *const u16, reserved: *mut u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> i32;
     fn RegCloseKey(key: usize) -> i32;
 }
-unsafe extern "system" fn reg_open_key_w(key: usize, sub: *const u16, out: *mut usize) -> i32 {
+unsafe extern "win64" fn reg_open_key_w(key: usize, sub: *const u16, out: *mut usize) -> i32 {
     if key as u32 == 0x8000_0002 && !sub.is_null() && wide(sub).trim_end_matches('\\').eq_ignore_ascii_case(OEM_KEY) {
         *out = profile_key();
         return 0;
     }
     RegOpenKeyW(key, sub, out)
 }
-unsafe extern "system" fn reg_query_value_ex_w(key: usize, name: *const u16, r: *mut u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> i32 {
+unsafe extern "win64" fn reg_query_value_ex_w(key: usize, name: *const u16, r: *mut u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> i32 {
     if key != profile_key() {
         return RegQueryValueExW(key, name, r, kind, data, size);
     }
@@ -1616,7 +1657,7 @@ unsafe extern "system" fn reg_query_value_ex_w(key: usize, name: *const u16, r: 
     }
     0
 }
-unsafe extern "system" fn reg_close_key(key: usize) -> i32 {
+unsafe extern "win64" fn reg_close_key(key: usize) -> i32 {
     if key == profile_key() { 0 } else { RegCloseKey(key) }
 }
 
@@ -1659,8 +1700,8 @@ mod tests {
     /// calls answer as Windows does.
     #[test]
     fn the_games_virtual_free_is_told_to_mem_first_then_done_by_windows() {
-        #[link(name = "kernel32", kind = "raw-dylib")]
-        extern "system" {
+        #[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+        extern "win64" {
             fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize;
         }
         static SEEN: Mutex<Vec<(usize, usize, u32)>> = Mutex::new(Vec::new());
@@ -1735,7 +1776,7 @@ mod tests {
             return;
         }
         static BINK: AtomicUsize = AtomicUsize::new(0);
-        extern "system" fn wrapper() {}
+        extern "win64" fn wrapper() {}
         wrap_game_export(dll, "BinkDoFrameAsyncWait", wrapper as *const () as usize, &BINK);
         let mut h = Host { census: false, ours: HashMap::new(), mods: Vec::new(), pending: Vec::new(), tail: None, windows: HashMap::new(), pseudo: HashMap::new(), made: HashMap::new() };
         let (a, kind) = h.resolve(dll, "BinkDoFrameAsyncWait");

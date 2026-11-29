@@ -28,6 +28,9 @@ pub mod meter;
 pub mod paths;
 mod overlay;
 pub use overlay::place_game_window;
+// Windows' functions on Linux: linked from the `win` crate, under the names the blocks below declare.
+#[cfg(not(windows))]
+extern crate win;
 mod pe;
 pub mod stills;
 mod timer;
@@ -209,8 +212,8 @@ pub fn go_on(name: &str) -> bool {
     first
 }
 
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
     fn CreateMutexW(attr: usize, owner: i32, name: *const u16) -> isize;
     fn GetLastError() -> u32;
     #[link_name = "CloseHandle"]

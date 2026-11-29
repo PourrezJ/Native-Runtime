@@ -23,8 +23,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
     fn ReadProcessMemory(process: isize, at: usize, out: *mut u8, n: usize, got: *mut usize) -> i32;
     fn GetCurrentProcess() -> isize;
 }

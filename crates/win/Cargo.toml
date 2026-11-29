@@ -1,0 +1,9 @@
+[package]
+name = "win"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+# Windows' functions answered on Linux, for the runtime's own calls and for the game's imports.
+# No dependency: the C library's calls are declared where they are used.
+[dependencies]

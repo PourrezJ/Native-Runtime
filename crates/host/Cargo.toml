@@ -6,6 +6,10 @@ publish.workspace = true
 
 [dependencies]
 
+# Windows' functions on Linux: the native Linux program links them from here.
+[target.'cfg(not(windows))'.dependencies]
+win = { path = "../win" }
+
 [[example]]
 name = "testdll"
 crate-type = ["cdylib"]

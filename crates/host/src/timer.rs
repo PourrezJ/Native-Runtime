@@ -9,16 +9,16 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-#[link(name = "winmm", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "winmm", kind = "raw-dylib"))]
+extern "win64" {
     fn timeBeginPeriod(ms: u32) -> u32;
 }
-#[link(name = "ntdll", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "ntdll", kind = "raw-dylib"))]
+extern "win64" {
     fn NtQueryTimerResolution(coarsest: *mut u32, finest: *mut u32, current: *mut u32) -> i32;
 }
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
     fn GetCurrentProcess() -> isize;
     fn SetProcessInformation(p: isize, class: u32, info: *const u32, size: u32) -> i32;
     fn Sleep(ms: u32);
@@ -50,7 +50,7 @@ pub(crate) fn start() {
 }
 
 /// The game's Sleep: Windows' own, counted when the census is on.
-pub(crate) unsafe extern "system" fn sleep(ms: u32) {
+pub(crate) unsafe extern "win64" fn sleep(ms: u32) {
     if !CENSUS.load(Ordering::Relaxed) {
         return crate::waits::sleep(ms, || Sleep(ms));
     }

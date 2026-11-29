@@ -24,8 +24,8 @@ pub(crate) struct MemInfo {
     pub kind: u32,
 }
 
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
     pub(crate) fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize;
     pub(crate) fn VirtualProtect(addr: usize, size: usize, protect: u32, old: *mut u32) -> i32;
     pub(crate) fn VirtualQuery(addr: usize, info: *mut MemInfo, len: usize) -> usize;
@@ -43,7 +43,7 @@ extern "system" {
     pub(crate) fn GetLastError() -> u32;
     pub(crate) fn SetLastError(code: u32);
     pub(crate) fn RtlAddFunctionTable(table: usize, count: u32, base: u64) -> u8;
-    pub(crate) fn CreateThread(attr: usize, stack: usize, start: unsafe extern "system" fn(*mut c_void) -> u32, arg: *mut c_void, flags: u32, id: *mut u32) -> isize;
+    pub(crate) fn CreateThread(attr: usize, stack: usize, start: unsafe extern "win64" fn(*mut c_void) -> u32, arg: *mut c_void, flags: u32, id: *mut u32) -> isize;
     pub(crate) fn WaitForSingleObject(h: isize, ms: u32) -> u32;
     pub(crate) fn GetExitCodeThread(h: isize, code: *mut u32) -> i32;
 }

@@ -89,10 +89,10 @@ pub fn listen_table(table: &str, entries: &mut [usize]) {
 std::arch::global_asm!(
     ".globl victory_listen_common",
     ".p2align 4",
-    ".seh_proc victory_listen_common",
+    ".if {W}", ".seh_proc victory_listen_common", ".endif",
     "victory_listen_common:",
-    "sub rsp, 0x118", ".seh_stackalloc 0x118",
-    ".seh_endprologue",
+    "sub rsp, 0x118", ".if {W}", ".seh_stackalloc 0x118", ".endif",
+    ".if {W}", ".seh_endprologue", ".endif",
     "mov [rsp+0xa0], rcx", "mov [rsp+0xa8], rdx", "mov [rsp+0xb0], r8", "mov [rsp+0xb8], r9",
     "mov [rsp+0xc0], r11",
     "movdqu [rsp+0xd0], xmm0", "movdqu [rsp+0xe0], xmm1", "movdqu [rsp+0xf0], xmm2", "movdqu [rsp+0x100], xmm3",
@@ -122,21 +122,23 @@ std::arch::global_asm!(
     "movdqu xmm0, [rsp+0xd0]",
     "add rsp, 0x118",
     "ret",
-    ".seh_endproc",
+    ".if {W}", ".seh_endproc", ".endif",
     before = sym before,
     after = sym after,
+    // (The unwind directives are Windows' own: left out where the target has none.)
+    W = const (cfg!(windows) as u32),
 );
-extern "C" {
+extern "win64" {
     fn victory_listen_common();
 }
 
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
     fn GetLastError() -> u32;
     fn SetLastError(e: u32);
 }
 
-extern "C" fn before(s: &Site, ret: usize, args: &[u64; 4], idx: &mut u64) -> usize {
+extern "win64" fn before(s: &Site, ret: usize, args: &[u64; 4], idx: &mut u64) -> usize {
     let err = unsafe { GetLastError() };
     if s.order.load(Ordering::Relaxed) == 0 {
         let n = ORDER.fetch_add(1, Ordering::Relaxed) + 1;
@@ -169,7 +171,7 @@ extern "C" fn before(s: &Site, ret: usize, args: &[u64; 4], idx: &mut u64) -> us
     s.target
 }
 
-extern "C" fn after(s: &Site, idx: u64, rax: u64) {
+extern "win64" fn after(s: &Site, idx: u64, rax: u64) {
     if idx == 0 {
         return;
     }
@@ -372,7 +374,7 @@ std::arch::global_asm!(
     "xor eax, eax",
     "ret",
 );
-extern "C" {
+extern "win64" {
     fn victory_answer_notimpl();
     fn victory_answer_zero();
 }
@@ -544,8 +546,8 @@ fn readable(a: usize, len: usize) -> bool {
         protect: u32,
         kind: u32,
     }
-    #[link(name = "kernel32", kind = "raw-dylib")]
-    extern "system" {
+    #[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+    extern "win64" {
         fn VirtualQuery(a: usize, m: *mut Mbi, len: usize) -> usize;
     }
     let mut at = a;
@@ -803,7 +805,7 @@ pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
 
-    unsafe extern "system" fn add(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    unsafe extern "win64" fn add(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
         a + b * 10 + c * 100 + d * 1000 + e * 10_000 + f * 100_000
     }
 
@@ -820,10 +822,10 @@ mod tests {
         assert!(on());
         let f = listen("test table", 7, add as *const () as usize);
         assert_ne!(f, add as *const () as usize, "a thunk in front");
-        let g: unsafe extern "system" fn(u64, u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(f) };
+        let g: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(f) };
         // One call site, so one (table, slot, caller) row even when an optimized profile unrolls the loop.
         #[inline(never)]
-        fn call(g: unsafe extern "system" fn(u64, u64, u64, u64, u64, u64) -> u64) -> u64 {
+        fn call(g: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64) -> u64) -> u64 {
             unsafe { std::hint::black_box(g)(1, 2, 3, 4, 5, 6) }
         }
         for _ in 0..3 {
@@ -849,7 +851,7 @@ mod tests {
         std::env::set_var("VICTORY_RUN", format!("gather-test-{}", std::process::id()));
         let m = crate::unwritten("test iface", "slot 9 (+0x48)") as usize;
         let i = crate::bind::make_thunk("test.dll", "Missing", 0, 0);
-        type F = unsafe extern "system" fn(u64, u64) -> u32;
+        type F = unsafe extern "win64" fn(u64, u64) -> u32;
         let (m, i): (F, F) = unsafe { (std::mem::transmute(m), std::mem::transmute(i)) };
         for _ in 0..2 {
             assert_eq!(unsafe { m(0x11, 0x22) }, 0x8000_4001, "a method: E_NOTIMPL");
@@ -868,7 +870,7 @@ mod tests {
     }
 
     static ANSWER: AtomicU64 = AtomicU64::new(0);
-    unsafe extern "system" fn answer() -> u64 {
+    unsafe extern "win64" fn answer() -> u64 {
         ANSWER.load(Ordering::SeqCst)
     }
 
@@ -879,14 +881,14 @@ mod tests {
     fn a_checked_answer_is_judged_both_ways() {
         let _l = serial();
         std::env::set_var("VICTORY_LISTEN", "1");
-        #[link(name = "kernel32", kind = "raw-dylib")]
+        #[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
         #[allow(clashing_extern_declarations)]
-        extern "system" {
+        extern "win64" {
             fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize;
             #[link_name = "AddVectoredExceptionHandler"]
-            fn add_handler(first: u32, f: unsafe extern "system" fn(*const [usize; 2]) -> i32) -> usize;
+            fn add_handler(first: u32, f: unsafe extern "win64" fn(*const [usize; 2]) -> i32) -> usize;
         }
-        unsafe extern "system" fn handler(p: *const [usize; 2]) -> i32 {
+        unsafe extern "win64" fn handler(p: *const [usize; 2]) -> i32 {
             let (rec, ctx) = ((*p)[0], (*p)[1]);
             on_exception(crate::pe::rd::<u32>(rec), crate::pe::rd::<usize>(rec + 0x10), ctx).unwrap_or(0)
         }
@@ -903,7 +905,7 @@ mod tests {
             let ret = code + 10;
             arm(code + 19, false, "check table:3_answer@ret=test", ret); // the ok branch
             arm(code + 25, true, "check table:3_answer@ret=test", ret); // the fail branch
-            let f: unsafe extern "system" fn() -> u32 = std::mem::transmute(code);
+            let f: unsafe extern "win64" fn() -> u32 = std::mem::transmute(code);
             ANSWER.store(5, Ordering::SeqCst);
             assert_eq!(f(), 1);
             ANSWER.store(0, Ordering::SeqCst);

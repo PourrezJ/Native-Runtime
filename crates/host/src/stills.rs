@@ -13,9 +13,9 @@
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 
-#[link(name = "user32", kind = "raw-dylib")]
-extern "system" {
-    fn EnumWindows(f: extern "system" fn(usize, isize) -> i32, l: isize) -> i32;
+#[cfg_attr(windows, link(name = "user32", kind = "raw-dylib"))]
+extern "win64" {
+    fn EnumWindows(f: extern "win64" fn(usize, isize) -> i32, l: isize) -> i32;
     fn GetWindowThreadProcessId(w: usize, pid: *mut u32) -> u32;
     fn IsWindowVisible(w: usize) -> i32;
     fn GetClientRect(w: usize, r: *mut [i32; 4]) -> i32;
@@ -23,8 +23,8 @@ extern "system" {
     fn ReleaseDC(w: usize, dc: usize) -> i32;
     fn PrintWindow(w: usize, dc: usize, flags: u32) -> i32;
 }
-#[link(name = "gdi32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "gdi32", kind = "raw-dylib"))]
+extern "win64" {
     fn CreateCompatibleDC(dc: usize) -> usize;
     fn CreateCompatibleBitmap(dc: usize, w: i32, h: i32) -> usize;
     fn SelectObject(dc: usize, o: usize) -> usize;
@@ -32,8 +32,8 @@ extern "system" {
     fn DeleteObject(o: usize) -> i32;
     fn DeleteDC(dc: usize) -> i32;
 }
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
     fn GetCurrentProcessId() -> u32;
 }
 
@@ -144,7 +144,7 @@ pub(crate) fn finish() {
 /// The process's largest visible top-level window: (handle, width, height).
 fn window() -> Option<(usize, i32, i32)> {
     static BEST: Mutex<(usize, i32, i32)> = Mutex::new((0, 0, 0));
-    extern "system" fn each(w: usize, _: isize) -> i32 {
+    extern "win64" fn each(w: usize, _: isize) -> i32 {
         let mut pid = 0;
         let mut r = [0i32; 4];
         unsafe {

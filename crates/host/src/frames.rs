@@ -21,8 +21,8 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
     fn QueryPerformanceCounter(t: *mut i64) -> i32;
     fn QueryPerformanceFrequency(f: *mut i64) -> i32;
 }
@@ -241,8 +241,8 @@ pub fn dwm_period() -> u64 {
 }
 
 fn dwm() -> Option<DwmTiming> {
-    #[link(name = "dwmapi", kind = "raw-dylib")]
-    extern "system" {
+    #[cfg_attr(windows, link(name = "dwmapi", kind = "raw-dylib"))]
+    extern "win64" {
         fn DwmGetCompositionTimingInfo(hwnd: isize, info: *mut DwmTiming) -> i32;
     }
     let mut t = DwmTiming { size: std::mem::size_of::<DwmTiming>() as u32, ..Default::default() };

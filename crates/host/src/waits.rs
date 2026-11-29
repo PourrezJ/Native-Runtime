@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering:
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
     fn WaitForSingleObject(h: isize, ms: u32) -> u32;
     fn WaitForSingleObjectEx(h: isize, ms: u32, alertable: i32) -> u32;
     fn WaitForMultipleObjects(n: u32, hs: *const isize, all: i32, ms: u32) -> u32;
@@ -150,13 +150,13 @@ fn result(r: u32) -> String {
     }
 }
 
-pub(crate) unsafe extern "system" fn wait_one(h: isize, ms: u32) -> u32 {
+pub(crate) unsafe extern "win64" fn wait_one(h: isize, ms: u32) -> u32 {
     hold(0, &[h as usize], ms, || WaitForSingleObject(h, ms), |&r| result(r))
 }
-pub(crate) unsafe extern "system" fn wait_one_ex(h: isize, ms: u32, alertable: i32) -> u32 {
+pub(crate) unsafe extern "win64" fn wait_one_ex(h: isize, ms: u32, alertable: i32) -> u32 {
     hold(1, &[h as usize], ms, || WaitForSingleObjectEx(h, ms, alertable), |&r| result(r))
 }
-pub(crate) unsafe extern "system" fn wait_many(n: u32, hs: *const isize, all: i32, ms: u32) -> u32 {
+pub(crate) unsafe extern "win64" fn wait_many(n: u32, hs: *const isize, all: i32, ms: u32) -> u32 {
     let objs: Vec<usize> = if hs.is_null() { Vec::new() } else { std::slice::from_raw_parts(hs, n.min(64) as usize).iter().map(|&h| h as usize).collect() };
     hold(2, &objs, ms, || WaitForMultipleObjects(n, hs, all, ms), |&r| result(r))
 }
@@ -180,19 +180,19 @@ pub(crate) fn sleep(ms: u32, f: impl FnOnce()) {
 /// This second's sleeps by caller: (microseconds, calls).
 static SLEPT: Mutex<Option<HashMap<usize, (u64, u64)>>> = Mutex::new(None);
 
-pub(crate) unsafe extern "system" fn create_event_w(sa: usize, manual: i32, initial: i32, n: *const u16) -> isize {
+pub(crate) unsafe extern "win64" fn create_event_w(sa: usize, manual: i32, initial: i32, n: *const u16) -> isize {
     made("event", CreateEventW(sa, manual, initial, n), wide(n))
 }
-pub(crate) unsafe extern "system" fn create_event_a(sa: usize, manual: i32, initial: i32, n: *const u8) -> isize {
+pub(crate) unsafe extern "win64" fn create_event_a(sa: usize, manual: i32, initial: i32, n: *const u8) -> isize {
     made("event", CreateEventA(sa, manual, initial, n), narrow(n))
 }
-pub(crate) unsafe extern "system" fn create_semaphore_w(sa: usize, initial: i32, max: i32, n: *const u16) -> isize {
+pub(crate) unsafe extern "win64" fn create_semaphore_w(sa: usize, initial: i32, max: i32, n: *const u16) -> isize {
     made(&format!("semaphore (max {max})"), CreateSemaphoreW(sa, initial, max, n), wide(n))
 }
-pub(crate) unsafe extern "system" fn create_semaphore_ex_w(sa: usize, initial: i32, max: i32, n: *const u16, flags: u32, access: u32) -> isize {
+pub(crate) unsafe extern "win64" fn create_semaphore_ex_w(sa: usize, initial: i32, max: i32, n: *const u16, flags: u32, access: u32) -> isize {
     made(&format!("semaphore (max {max})"), CreateSemaphoreExW(sa, initial, max, n, flags, access), wide(n))
 }
-pub(crate) unsafe extern "system" fn create_mutex_a(sa: usize, owner: i32, n: *const u8) -> isize {
+pub(crate) unsafe extern "win64" fn create_mutex_a(sa: usize, owner: i32, n: *const u8) -> isize {
     made("mutex", CreateMutexA(sa, owner, n), narrow(n))
 }
 
@@ -282,8 +282,8 @@ mod tests {
             assert_eq!(mine.len(), 1, "{lines:?}");
             assert!(mine[0].contains("WaitForSingleObject on") && mine[0].contains("event made at") && mine[0].contains("INFINITE"), "{}", mine[0]);
             assert!(look(now_ms(), &slots, |_| None).iter().all(|l| !l.contains(&format!("{h:#x}"))), "reported once");
-            #[link(name = "kernel32", kind = "raw-dylib")]
-            extern "system" {
+            #[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+            extern "win64" {
                 fn SetEvent(h: isize) -> i32;
             }
             SetEvent(ev);

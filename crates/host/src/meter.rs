@@ -117,8 +117,8 @@ struct Meter {
     cpu0: f64,
 }
 
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
     fn GetCurrentProcess() -> isize;
     fn GetProcessTimes(p: isize, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
     fn GetSystemTimePreciseAsFileTime(t: *mut u64);
