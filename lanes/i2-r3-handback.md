@@ -1,9 +1,330 @@
-A104 READY f1aa121 (F19 FIRST): a console program's LDS accesses are now bounded by its own allocation, never the translator's words after it. CS_CalcRasterClassificationListCounts (wave64, 3,300 bytes, rounded to 3,584) clears 4,096 bytes, and on our 32-lane host the last 512 landed in xlate's own wave64 exchange. XLATE CHANGE: the engine cache must be rebuilt (the source hash changes; x22 with lane I1's merge). Branch lane3/i2-passes, orch cac859b merged; gfx suite ok three times on f1aa121: 70 passed, 8 ignored; xlate lib on WARP: 404 passed, 10 ignored. A104: WRITER FOUND + DIAG READY a5bd351, NO FIX YET (F18 FIRST). The record writer is cascadeshadows_classify:CS_CopyShadowTileCounts (run16 pipeline 89): x = ceil(sum of a per-class count column x a factor), and 104's factor is 1.0. So 0x48AF2000 means the counts it summed held the float 358,656.0. Which input holds it is not in run16's log: one watch run, keys in F18 (watch lines now give a direct dispatch's group counts). Branch lane3/i2-passes, orch b50e2e3 merged; gfx suite ok three times on a5bd351: 67 passed, 8 ignored. RING SIZE READY bfefa2a (F17 FIRST): the host ring has no fixed size. Host chunks grow down from the top of the heap while the persistent slots, twins and gfx's own (from the bottom) leave room, up to the game's 108, and free top chunks go back. Includes 00d8711 (strays) and 8f94f0b (watch test). WARNING: orch 8d96957 "wip lane3/i2-passes" has the new ring.rs with the OLD views.rs (GameTokens has no room()): it does not build alone; take bfefa2a. Branch lane3/i2-passes, orch 8d96957 merged; gfx suite ok three times on bfefa2a: 67 passed, 8 ignored. RETIRE READY 8f94f0b (F16 FIRST): host ring chunks come back by the game's own rule. Site gfx_chunk_retired reads each retired record's chunk, token and takes; the host chunk is given back once that token has completed on its queue's fence (-1: at once), and kept if the game takes the record again. No list holds, no 10 s wait, no time limit. NEEDS two things from you: W's three patch lines, and ONE sites line, fence_table, in a new gfx.sites.txt (F16) (branch lane3/i2-passes, orch 605448b merged; gfx suite ok three times on 8f94f0b: 65 passed, 8 ignored). WORD VIEWS READY 7706c29 (F15 FIRST): runs 11/13 [0xFC000000, 1, 1] = the light probes' counter read through an R8G8B8A8_UNORM view we made for a title structured view of 4-byte elements: a 0xFF byte became 1.0 = 0x3F800000, times N*N/32 = 8 (N = 16). Such views are now typed R32_UINT (VICTORY_WORD_VIEWS_UNORM=1 = old). Includes RING READY 2f0816b (F14) and the watch at 512 words (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 7706c29: 61 passed, 8 ignored). RING READY 2f0816b (F14 FIRST): the host view ring no longer folds two live game chunks onto one host chunk. A host chunk is given per game chunk at its first use and taken back only once no list that bound it is left recording or on the card. VICTORY_RING_FOLD=1 = the old fold (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 2f0816b: 61 passed, 8 ignored). Not proven to be run10's cause: the stopped chain's own chunk had no live partner in the traces; see F14. RUN9: HYPOTHESIS KILLED + TEST f74d0b8, WATCH WORKS (F13 FIRST). A typed title view and its raw twin cover the same bytes (code and a WARP test). The watch printed 96 lines in run9 (the log is binary: grep -a). Next run: watch the light-probe chain, keys in F13 (branch lane3/i2-passes, orch 15df64d merged; gfx suite ok three times on f74d0b8: 52 passed, 8 ignored). A1: WRITER FOUND + DIAG READY 8478556, NO FIX YET (F12 FIRST). The record writer and its formula are read, but which input is wrong is not proven from the log; the diag VICTORY_WATCH_PROGRAM prints the inputs at the stall (branch lane3/i2-passes, orch 2c248e5 merged; gfx suite ok three times on 8478556: 52 passed, 8 ignored). Run line in F12.
+ROW D DIAG READY 944f065 (F21 FIRST, then F22; F20 is the frame-time hand-back you already applied). Row D's records are made in the same frame by the game's shader-binning chain, which runs with ray tracing off: ClearShaderBins, the tracers, then GenerateShaderBinOffsets writes x = umax(ceil(count / s7)) and y += 1 per bin (F12, listings). y = 22 / 1 / 19 says the records were filled this frame or were never cleared. Both point at a word the offsets pass reads, which the watch could not see. NO FIX YET (no class shown). Diag built: the watch's card-side read-back (no new switch: VICTORY_WATCH_PROGRAM now copies card-memory entries on the card). One run, keys in F21. F22: run19's 17,628 MB shared segment = stream's staging 11,968 MiB (187 chunks, never given back: ours, and 12 GB of the machine's commit at the out-of-memory end) + mem's opened game pools ~5,500 (the game's) + ~170. Branch lane3/i2-frame (= lane3/i2-passes at 944f065), orch 85d8f4e merged; gfx suite ok three times on 944f065 at idle priority: 73 passed, 9 ignored. F20 READY fffaa8d (F20 FIRST): "card ms" is not card time. Run18's "card ms 1,390-1,600" adds every queue's submission brackets. The compute queues stand at the game's cell waits in parallel with the direct queue, and those gates are 5,584 of the 10,001 ms. So the waits are not the bulk of the frame. A world frame is 372-795 ms of issuing, the card done 209-356 ms past the present call, then 0.1-1.8 s with nothing issued, while the world was still streaming in. OURS IN MEMORY: stream keeps every 64 MiB staging upload chunk it ever made (173 = 11,072 MiB of PC memory, all of the shared segment's growth), and up to ~2 GB of tile-heap slack. Demotion is not shown either way. Diag built: <run>.worldpasses.tsv, shared-segment gauges each second, the card's own memory logged. One measuring run asked (keys in F20). PRIORITY: my builds ran at NORMAL priority (my idle wrapper did nothing). The last one, ~22:03-22:04, overlapped run 20 (CARD-RUN 22:02:41); its timing there is suspect. The final suite ran at idle (checked). Orch's note that three compilers died of out-of-memory as run 19 ended may be my builds: mine ran from ~21:40 at normal priority with -j 6. Branch lane3/i2-frame (= lane3/i2-passes at fffaa8d). Orch 17c4fab already holds the first F20 commit (a4525c5); the follow-up is 14100f7, five files over orch 9946c32: idle rows name the game's own queue waits and their signalling queue, the file is made anew per process, and mem logs the card's own memory. Orch 9946c32 merged; gfx suite ok three times on fffaa8d at idle priority: 71 passed, 8 ignored; mem's new test ok. A104 READY f1aa121 (F19 FIRST): a console program's LDS accesses are now bounded by its own allocation, never the translator's words after it. CS_CalcRasterClassificationListCounts (wave64, 3,300 bytes, rounded to 3,584) clears 4,096 bytes, and on our 32-lane host the last 512 landed in xlate's own wave64 exchange. XLATE CHANGE: the engine cache must be rebuilt (the source hash changes; x22 with lane I1's merge). Branch lane3/i2-passes, orch cac859b merged; gfx suite ok three times on f1aa121: 70 passed, 8 ignored; xlate lib on WARP: 404 passed, 10 ignored. A104: WRITER FOUND + DIAG READY a5bd351, NO FIX YET (F18 FIRST). The record writer is cascadeshadows_classify:CS_CopyShadowTileCounts (run16 pipeline 89): x = ceil(sum of a per-class count column x a factor), and 104's factor is 1.0. So 0x48AF2000 means the counts it summed held the float 358,656.0. Which input holds it is not in run16's log: one watch run, keys in F18 (watch lines now give a direct dispatch's group counts). Branch lane3/i2-passes, orch b50e2e3 merged; gfx suite ok three times on a5bd351: 67 passed, 8 ignored. RING SIZE READY bfefa2a (F17 FIRST): the host ring has no fixed size. Host chunks grow down from the top of the heap while the persistent slots, twins and gfx's own (from the bottom) leave room, up to the game's 108, and free top chunks go back. Includes 00d8711 (strays) and 8f94f0b (watch test). WARNING: orch 8d96957 "wip lane3/i2-passes" has the new ring.rs with the OLD views.rs (GameTokens has no room()): it does not build alone; take bfefa2a. Branch lane3/i2-passes, orch 8d96957 merged; gfx suite ok three times on bfefa2a: 67 passed, 8 ignored. RETIRE READY 8f94f0b (F16 FIRST): host ring chunks come back by the game's own rule. Site gfx_chunk_retired reads each retired record's chunk, token and takes; the host chunk is given back once that token has completed on its queue's fence (-1: at once), and kept if the game takes the record again. No list holds, no 10 s wait, no time limit. NEEDS two things from you: W's three patch lines, and ONE sites line, fence_table, in a new gfx.sites.txt (F16) (branch lane3/i2-passes, orch 605448b merged; gfx suite ok three times on 8f94f0b: 65 passed, 8 ignored). WORD VIEWS READY 7706c29 (F15 FIRST): runs 11/13 [0xFC000000, 1, 1] = the light probes' counter read through an R8G8B8A8_UNORM view we made for a title structured view of 4-byte elements: a 0xFF byte became 1.0 = 0x3F800000, times N*N/32 = 8 (N = 16). Such views are now typed R32_UINT (VICTORY_WORD_VIEWS_UNORM=1 = old). Includes RING READY 2f0816b (F14) and the watch at 512 words (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 7706c29: 61 passed, 8 ignored). RING READY 2f0816b (F14 FIRST): the host view ring no longer folds two live game chunks onto one host chunk. A host chunk is given per game chunk at its first use and taken back only once no list that bound it is left recording or on the card. VICTORY_RING_FOLD=1 = the old fold (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 2f0816b: 61 passed, 8 ignored). Not proven to be run10's cause: the stopped chain's own chunk had no live partner in the traces; see F14. RUN9: HYPOTHESIS KILLED + TEST f74d0b8, WATCH WORKS (F13 FIRST). A typed title view and its raw twin cover the same bytes (code and a WARP test). The watch printed 96 lines in run9 (the log is binary: grep -a). Next run: watch the light-probe chain, keys in F13 (branch lane3/i2-passes, orch 15df64d merged; gfx suite ok three times on f74d0b8: 52 passed, 8 ignored). A1: WRITER FOUND + DIAG READY 8478556, NO FIX YET (F12 FIRST). The record writer and its formula are read, but which input is wrong is not proven from the log; the diag VICTORY_WATCH_PROGRAM prints the inputs at the stall (branch lane3/i2-passes, orch 2c248e5 merged; gfx suite ok three times on 8478556: 52 passed, 8 ignored). Run line in F12.
 
 # Lane I2 round 3 hand-back (findings first, newest at the top)
 
 Branch `lane3/i2-passes` from `orch` 5710231. Nothing committed yet. Statements are marked verified (read
 here, with where) or inferred.
+
+## F21. Row D (run19): the resolve records' writer, ray tracing off, and the card-side read-back (committed 02fb1c9, merge 944f065)
+- **What the card hung on (verified, run19.log 76373-76379 and 53891-53938):**
+  - Signal 5229, cut list 238: per-material `CS_RaytracingResolve` dispatches, each indirect, from
+    records 32 bytes apart in one buffer: +0x5987f470 ... +0x5987f9b0.
+  - Most records are [0, 0, 1]: an empty bin's record as ClearShaderBins writes it. Three are garbage:
+    422 prop_batch_dirt_cutout [103638133, 19, 1], 707 standard_cutout_hbb [31345319, 1, 1], and 651
+    standard [101163853, 22, 1] (the card stops in 651).
+  - Signal 5045: ptfx draws (pipelines 1546/1548, ptfx_VS/PS) DrawIndexed at +0x7a2fcb3c:
+    [3249382023, 126, 0, 0, 0]. 3249382023 = 0xC1AD9287 is the bits of the float -21.70. The record
+    0x78 bytes later (+0x7a2fcbb4) is [0, 0, 0, 0, 0].
+- **Who writes the resolve records (the chain verified from the console listings in F12; its programs in
+  run19 matched by key):**
+  - 589 shader_binning_utils:CS_ClearShaderBins (576d10e9...): record i = (0, 0, 1) for i < s2; bin
+    counts zeroed for i < s8.
+  - The tracers add each wave's ray count into its bin: 861 sr_tracing:RaytraceVBuffer_RayBinning
+    (c9ba3fca...), 229 ScreenProbes_TraceRays_RayBinning_BVH (cedd4718...), 230
+    EvaluateRayRequests_RayBinning (97a2f12b...).
+  - 591 CS_GenerateShaderBinOffsets (919fa8da...): for each bin with count c, record r = (dword 0 of its
+    116-byte element) >> 22. Then x = umax(x, ceil(c / s7)) and y += 1. No clamp.
+  - 590 ClearShaderBinCoordCounts, then a GenerateShaderBins (227 ScreenProbes, 594 Tiled, 296 Alpha,
+    289 IrradianceCache, 257 Primary), then the resolves.
+- **Does the writer run with ray tracing off? Yes, in the same submission (verified, signal 5229's lists
+  in order):**
+  - Cut list 184 has 589 ClearShaderBins (three times), the ray-bin clears and offsets, and the
+    tracers 852/861.
+  - Cut list 223 has 589 again and the shadow traces.
+  - Cut list 156 has 591/590/289 and 591/590/257, then resolves.
+  - Cut list 238 has 591/590/227, 591/590/594, 591/590/296, then the resolves that hung.
+  - VICTORY_RT_OFF=1 removes only our builder (rt/src/lib.rs `at::make`: no structure is built). The
+    game's programs all run; the BVH walks find a null root.
+- **What the values say (inferred):**
+  - y = 22 / 1 / 19 is the number of bins the offsets pass gave those records.
+  - Either the record was cleared to (0, 0, 1) this frame and x is the largest ceil(c / s7) of a bin
+    whose count word c is not a ray count (stale bytes, or bytes read through a view that does not meet
+    the tracer's), as in run8;
+  - or the record lies past what 589 cleared (r >= s2: an index from dword 0 >> 22 that is not this
+    frame's). Then x and y carry earlier frames' values and old memory: "a record nobody wrote this
+    frame".
+  - Ray tracing off can feed the second. The 116-byte per-bin elements and the bins the tracers pick
+    are made from the structures' instance data, and with no structure the walks hit nothing real.
+  - Not shown which. It decides the fix: clear range (s2 against the indices used), or two views of one
+    array that do not meet.
+- **The ptfx draw (inferred):** a float's bits in an index count. The census reads its buffer as a custom
+  heap with CPU pages, so it is PC memory the card reads. Candidate writers are GpuParticleUpdate:CS_DrawBatch
+  (2430276f...) and ptx_prerender:ptfx_CS_PreRenderBegin (279b577b...); otherwise the processor writes
+  them. Not shown.
+- **The diag, built (no new switch): `VICTORY_WATCH_PROGRAM` now reads card memory too.**
+  - Every watched entry homed in card memory (mem's `registered_covering`: a buffer, `pc == 0`) is
+    copied by the card into a read-back (at most 64 KiB an entry), in the list right before the watched
+    call. The copy is moved to a copy source through states.rs as the census does.
+  - The stall line prints "home +0x... of <resource>; CARD BYTES before this use:" with the first 512
+    words, then every non-zero word past them as index=value (up to 1,024).
+  - A region still holding the sentinel 0x5EE05EE0 is "not copied yet: the card had not reached this
+    use".
+  - Entries in PC memory print the processor's words as before.
+  - "home +off" is the offset the census names records by ("at +0x5987f9b0 of its buffer"). So the
+    record block is found among the offsets pass's entries.
+  - One kept use per instance (program and set of addresses): the binning passes run five times a
+    frame on different buffers, and each set is kept.
+  - Test (WARP, debug layer, no error): `watch::tests::the_card_copies_a_card_buffers_bytes_at_the_use_on_warp`.
+    A card buffer filled by the card is copied at two offsets. The words are the card's, the non-zero
+    words past 512 are listed, and an uncopied region reads "not copied yet". The mem lookup is not in
+    the test (it needs the game's homes).
+  - Cost: none unless a program is watched.
+- **The run (x23 keys, same build otherwise):**
+
+      VICTORY_WATCH_PROGRAM=576d10e9c26f868a9ffad6308577f4fc,919fa8da66a6eee03bbca04385f0fc36,2b53e37ab87aec0b30edbfb638810c61,c9ba3fca4be44945f4e11152311c0059,cedd4718c72e757ef9c18237d4fc6dad,0391255f07f197a6ab4983aa2709ee21,2430276f80e661cee9d17d75c3e54faa,279b577bd18a654b5c7851962fca9209
+
+  (589 clear, 591 offsets, 590, 861 and 229 tracers, 651 resolve, ptfx DrawBatch and PreRenderBegin).
+  At the next HUGE stall, read the "watched program" lines:
+  1. 589's root constants: s2 (records cleared) and s8 (bins cleared). Then 591's: s6, s7 (the divisor)
+     and s9 (bins).
+  2. 591's entry whose home range holds the HUGE record's "+0x... of its buffer". Its CARD BYTES there
+     are the records as the card had them before 591 ran: (0, 0, 1) means cleared.
+  3. 591's 116-byte elements (table 0 entry 36): dword 0 >> 22 per bin. A bin naming the HUGE record:
+     - if its index >= 589's s2, the record was never cleared (stale);
+     - else 591's count word for that bin (its typed +0x20 entry, CARD BYTES) is the huge c = about
+       x * s7.
+  4. That count against the tracers' entries (861 table 1 entries 11, 15): the same home and offset? If
+     not, the views do not meet.
+- **No fix built:** none of the two classes is shown, and a guess would be the stopgap the rules forbid.
+
+## F22. Run19's memory: the shared segment's 17.6 GB, and what of it the console does not hold
+- **The split (verified: minute lines 2609, 22087 and 59213, with the staging counter on the totals line
+  just before each):**
+
+  | at | shared in use | stream's staging chunks (x 64 MiB) | rest | local / budget |
+  |---|---|---|---|---|
+  | 62.6 s | 11,475 MB | 93 = 5,952 MiB | 5,523 MB | 5,560 / 9,283 |
+  | 122.9 s | 15,822 MB | 160 = 10,240 MiB | 5,582 MB | 10,360 / 9,168 |
+  | 183.3 s | 17,628 MB | 187 = 11,968 MiB | 5,660 MB | 12,157 / 9,125 |
+
+  - The rest stays at 5.5-5.7 GB while local goes 3 GB over budget. All the growth is stream's staging,
+    as in run18 (F20).
+- **What the rest is (inferred by the sums; the new gauge settles it):**
+  - It is mem's PC pools the card reads: "2 per-frame PC" 3,094 + "3 card results PC" 2,393 = 5,487 MB,
+    opened for the card. The remaining ~170 MB is the runtime's and our small read-backs.
+  - "4 processor-only PC" (6,269 MB) is not in it (5,487 + 6,269 would be 11.8 GB, twice the rest).
+  - Run 20 and later print "mem: card shared segment: PC memory opened for the card MB" each second
+    (orch 17c4fab), which names the opened part directly.
+- **What of it the console does not hold:**
+  - **stream's staging, 11,968 MiB: ours.** The console's card reads the game's bytes where they are,
+    and stages nothing.
+    - stream makes a 64 MiB upload chunk whenever none has room and never gives one back. That is still
+      so at orch 85d8f4e: lane W's round 3i moved staging under its own lock, and no chunk is released
+      (`upload_buffer_now`; `reclaim`/`give_spares` free tiles and heaps only).
+    - Upload heaps are committed system memory. So at run19's end these are 12 GB of the machine's
+      commit, and the process vanished with three compilers dying of out-of-memory in the same second.
+      The fix is lane W's file (row B's owner): staging sized by what is in flight, free chunks given
+      back, and a run held only by its own uses (the `retire` queue holds every run behind its oldest).
+      I can take it if you move it to me.
+  - **mem's opened pools, ~5.5 GB: the game's own memory** (its per-frame and card-result pools). The
+    console holds the same bytes once; on the PC they are the same pages, opened. They are not ours to
+    cut.
+- **The card side (frame line, sec 202, as you list it):** stream's tile heaps 6,592 MB against 3,690
+  MB of streamed assets is ~2.9 GB with no asset (lane W's row B), and the depth twins are 322 MB (ours).
+- **Card ms 1,400-4,200 a frame, gaps of 6.7-14.8 s with 73,000-78,000 card ms:** "card ms" adds all
+  queues' brackets, waits included (F20). The world-frame file of a VICTORY_PASS_TIMES run separates
+  passes, gates and idle per queue.
+  - With local 3 GB over the card's budget and above its 10,240 MB, paging is the first suspect for the
+    long gaps (inferred).
+  - The per-second "beyond the PC memory opened" gauge rising with them would show memory going to
+    system memory; it stays flat if the paging is within the local figure.
+
+## F20. Where a world frame's card time goes (run18), the waits, and what of ours holds memory
+### (1) The diag: `<run>.worldpasses.tsv` (committed with fffaa8d; VICTORY_PASS_TIMES=1, diag builds only)
+- **What it writes:** for every present whose submissions ran over 100 draws and dispatches, one row per
+  interval of each of its lists, on one timeline. Each queue's timestamps are put on the processor's
+  counter by that queue's own `GetClockCalibration` at its submit.
+  - Columns: present, queue, list, mark, kind, pipeline, programs, start_ms (from the frame's first
+    moment), ms, draws, dispatches, groups, cells.
+  - kind `pass`: a game pipeline, from its first call to the next pipeline's.
+  - kind `gate`: from a cut (slot 74 wait, slot 72 write) to the next call. Its `cells` names each wait
+    or write with who writes the cell, e.g. `wait 0x... >= v (written by queue queue 0 type 0 with v')`
+    or `(written by the processor)`.
+  - kind `idle`: a queue with nothing of the game's on it, between two of its lists in the frame, or
+    since its last list of the frame before.
+    - Its `cells` name **the game's own queue waits** issued before the list after it (its slot Wait,
+      passed at the submit, lib.rs) and the queue that signals each fence: `the game's wait: fence F >= v
+      (signalled by queue Q)`.
+    - So a gap is either our submit not there yet (no wait named) or the queue waiting for another queue.
+  - Per present and queue: `sum:pass`, `sum:gate`, `sum:idle` and `sum:span`; the first three add to
+    the fourth. `frame:span` covers all queues, and its `draws` column is the frame's calls.
+- **How it is written:**
+  - A frame goes to the file once 16 presents have passed it, and the rest at the process's end (host's
+    write hooks run only at the exit and at a stop: listen.rs, lib.rs). Nothing is held for the whole run.
+  - The process's first write makes the file anew, so an old file of the same run name is not appended to.
+  - Frames of 100 calls or fewer write no rows. Their lists' ends are still kept, so the next frame's
+    idle is right.
+- **Where:**
+  - New module crates/gfx/src/worldpasses.rs.
+  - passes.rs: Sub carries its present, clock and the game's waits; Rec carries the gates' cells;
+    report() hands each done submission over.
+  - lib.rs, call sites only: the submit's wait loop names each wait; queue_signal notes the fence's
+    signalling queue (only with VICTORY_PASS_TIMES; otherwise one switch read).
+  - sched.rs (lane W's): one call in `wait` and one in `write` name the gate's cell. These are call-site
+    lines; the cut is unchanged, and `write` now uses cut's result.
+  - `sched::writer(at)` answers who writes a cell (try-lock).
+- **Test (WARP, gfx suite):** `a_world_frame_is_accounted_to_passes_gates_and_idle_on_warp`.
+  - Two submissions on one queue. The first is cut at a wait on cell 0x1000; the second comes after a
+    game queue wait.
+  - The rows are pass 201, gate (`wait 0x1000 >= 5 (written by no cell)`), pass 202, idle (naming the
+    game's wait), pass 203.
+  - pass + gate + idle = span within 0.01 ms, and frame:span = the queue's span.
+- **Cost:** none with the switch off. With it on: one calibration call a submission, and rows for 16
+  frames held.
+
+### (2) Run18: the waits are not the bulk; which fence they wait for
+- **The gates are the compute queues' (verified, run18.log "pass time:" lines from 36275):**
+  - Every slow compute submission (queues 1-4, type 2: one list each, 7-64 passes) has 79-100% of its
+    span in gates. These are sums of its 8 longest intervals, so they are a floor. Examples: 317 ms
+    with 286 ms of gates; 335/325; 194/194; 316/315; 343/342; 299/298; the lowest 105/83, 124/105,
+    153/133.
+  - Every slow direct submission (queue 0, 26-31 lists, 942-1,693 passes) has 0-12 ms of gates.
+  - passes.tsv: gates 5,584.1 ms of 10,001.1 in 2,467 intervals (longest 342 ms). So passes are
+    4,417 ms over the whole run, loading included. Frames 2242-2246 alone take ~5.6 s of wall time
+    (verified bound: the card's passes cannot fill the world frames).
+- **What they wait for (verified, code and run18's first-32 wait lines):**
+  - They wait for the game's cells: the pass objects' u64 slots (X-439, X-441, X-470) that another
+    queue's slot 72 writes, with first sight sometimes before any list wrote them (the frame gate, X-442).
+    Logged waits: compute queues 1-4 wait for cells 0x...fe00 to 0x...ffc8 and 0x...1110078; the
+    direct queue waits for 0x...fe18.
+  - **Never stream's copy queue on the card:** gfx's queue Waits are sched.rs's cells, layouts.rs's
+    moves, and the game's own queue Waits on its own fences, passed at the submit (lib.rs, the vtable
+    form). Searched both `.Wait(` and `Wait)(`. Stream's own Waits are in its read-back and its tests.
+  - **Stream on the processor, not settled:** the per-second line shows game-side waits on stream's
+    wire lock. In world seconds: sec 114 held 628 ms, waited 3,614 ms; sec 115 held 794 ms, waited
+    7,291 ms (microseconds summed over threads). It is as high in loading seconds of 33 ms frames
+    (sec 100-103: waited 5.3-8.2 s). The line does not say whose threads wait, so whether it is in the
+    issuing time is open. The call-costs run below lists it if game entries wait there.
+- **Both halves:**
+  - The console: an async-compute list stops at WAIT_REG_MEM64 until the graphics list's RELEASE_MEM
+    writes the frame number. The compute pipe stands idle while graphics runs, and this costs the frame
+    nothing.
+  - Ours: the same pair as a queue Wait / queue Signal on the cell's fence. The compute queue stands on
+    the card with no processor involved (sched.rs).
+  - meter::card adds those standing brackets to the direct queue's, so "card ms" counts the wait beside
+    the work it waits for. That number is not card busy time.
+- **The one gate that can be ours:** a cell the processor writes (the frame gate) opens only when gfx
+  sees the write: at the writer hook or the game's next submit or signal (`cpu_cells`). If the hook is
+  late, the card waits for our processor side. The new file names such gates "(written by the
+  processor)"; their ms in the run will say whether this costs anything.
+- **Where the frame goes (verified, run18.frames.tsv, world frames 2242-2246):**
+
+  | frame | issuing (first call to present call) | card done after the present call | to the next frame's first call |
+  |---|---|---|---|
+  | 2242 | 795 ms (30 submits) | 209 ms | (2243 began before it) |
+  | 2243 | 418 ms (20) | 341 ms | (2244 began before it) |
+  | 2244 | 375 ms (21) | 356 ms | **1,805 ms** |
+  | 2245 | 372 ms (22) | 326 ms | 115 ms |
+  | 2246 | 393 ms (22) | 312 ms | **854 ms** |
+
+  - The direct queue ran two slow submissions a frame: 102-237 ms each, 327-422 ms a pair. The log
+    shows only those over 100 ms.
+  - So in these frames the game's processor issues for ~370-800 ms, the card finishes ~210-360 ms
+    after, and then 0.1-1.8 s pass with nothing issued.
+  - **The gaps are not shown to be ours:** these frames ran while the world was still streaming in
+    (stream's tile heaps grew 2.2 to 5.5 GB over them, "1 static assets card copies" 1.3 to 3.6 GB).
+    So the gaps may be the game's own load.
+  - In the gap after 2244 (wait lines at 112.7-113.7 s, read whole), the long waits are the game's:
+    - 14 worker threads on events made at one site (INFINITE);
+    - semaphores of its job system (2 s time-outs);
+    - single threads on events made at three other game sites (+0x5b6036b, +0x5b55745 and +0x43c3945,
+      one 1.0-1.2 s each).
+    - No wait of ours is named there.
+  - Our processor time: "ours ms/frame [gfx 1769.11]" at sec 117 (summed over the game's recording
+    threads; 1,353-3,296 in secs 111-115). Which entries take it is what `VICTORY_CALL_COSTS=1` lists
+    (run18 had it off).
+- **The run I ask for (a measuring run of the same build and segment, no speed work):**
+  `VICTORY_PASS_TIMES=1 VICTORY_CALL_COSTS=1`, the rest as run 19. **Let it run until "card held by
+  stream: tile heaps" is flat for 30 s** (the world loaded) and through at least 10 frames after that.
+  - `<run>.worldpasses.tsv`, per world frame: the `frame:span` row, and per queue the four `sum:` rows.
+    The direct queue's `sum:pass` is the card's work; its `sum:idle` is the card with nothing to run;
+    the idle rows' `cells` say when that was a wait for another queue.
+  - Then the `gate` rows "written by the processor", and their ms.
+  - In the log: the call-costs lines (15 entries by time) for the seconds of world frames, and "stream:
+    wire lock waited".
+  - The memory lines, each second: "mem: card shared segment in use MB", "...: PC memory opened for the
+    card MB", "... beyond the PC memory opened MB"; and, once at the start, "mem: the card has N MB of
+    its own memory".
+
+### (3) Memory: demotion, and what of ours holds memory the console does not
+- **Demotion: not shown either way in run18; the shared segment's growth is all stream's staging.**
+  - Run18's figures (verified: totals lines at 60.3 s and 121.3 s, and the minute lines 2673 and 38579):
+
+    | at | shared in use | stream's staging chunks (x 64 MiB) | shared minus staging | local in use / budget |
+    |---|---|---|---|---|
+    | 60 s | 11,589 MB | 94 = 6,016 MiB | 5,573 MB | 5,702 / 9,283 (under) |
+    | 121 s | 16,734 MB | 173 = 11,072 MiB | 5,662 MB | 11,294 / 9,166 (2.1 GB over) |
+
+    From 60 to 121 s the shared segment grew 5,145 MB, and the staging grew 5,056 MiB. The rest moved
+    89 MB while local went 2.1 GB over its budget.
+  - The zero is not proven able to fire: WDDM may keep an evicted allocation in the local figure, and
+    then the shared segment cannot show it.
+  - The pressure is real: "mem: card budget changes from Windows" went from 41 at 80.6 s to 1,436 at
+    121.3 s.
+  - Local in use (11,294 MB) is above the card's own memory (10,240 MB for a 3080, from its
+    specification; the log now names it: "mem: the card has N MB of its own memory"). If so, at least
+    ~1 GB counted local cannot be on the card at once, and Windows pages it per submission (inferred).
+  - **Prove or kill, with the new gauges:**
+    - "card shared segment beyond the PC memory opened" rising with local over budget, and falling
+      under it, is demotion into system memory.
+    - Local in use above the logged card memory is paging whatever the shared figure says.
+    - Getting under the budget removes both.
+  - mem/src/budget.rs: NON_LOCAL is now read each second, not each minute; homes.rs `opened_bytes()`
+    sums the opened heaps' buffers. Test `the_shared_segment_splits_into_opened_and_the_rest`.
+  - **These gauges run in every build** (one QueryVideoMemoryInfo and a short sum a second, on mem's
+    budget thread), not only diag.
+- **What of ours holds memory the console does not (sizes at sec 117, the 1,466 ms frame, run18.log
+  line 38531, unless named):**
+  1. **stream's staging upload chunks: 11,072 MiB of PC memory, never given back (verified, code and
+     counter).**
+     - `upload_buffer_now` (stream/src/card.rs) makes a 64 MiB UPLOAD buffer, mapped, whenever no chunk
+       has room. Nothing removes one from `upload_chunks`: `reclaim` and `give_spares` give back texture
+       tiles, window and small-texture heaps, never upload chunks.
+     - Runs go back only through `retire`, popped from the front while `r.0 <= done && r.1.passed()`.
+       One staging run whose game lists have not passed holds every later run, of tiles and uploads
+       alike. That would make the chunks grow (inferred from the code, not measured).
+     - A shipped PC game stages through a ring a few frames deep and gives back what it no longer needs.
+     - The console holds none of it: the game's bytes are already where its card reads them.
+     - These are upload heaps, so they count in the shared segment, not the card's local budget. But they
+       are 11 GB of the machine's memory.
+     - The class: staging is sized by what is in flight. Free chunks go back, and a run waits only for its
+       own uses. Still so at orch 9946c32 (lane W's round 3i moved staging under its own lock; no chunk is
+       given back). That is lane stream's file, so I have not touched it; I can take it if you give it to me.
+  2. **stream's tile heaps: 5,760 MB, of which up to ~1,990 MB hold no live byte (upper bound,
+     inferred).**
+     - "1 static assets card copies" is 3,769 MB: stream's `on_card`, the byte lengths of texture levels
+       and window tiles on the card. Byte lengths, not tiles, so 64 KiB rounding is inside the 1,990.
+     - The window's part (verified counters, totals at 121.3 s): 33,223 window tiles given card memory,
+       8,069 back. That is 25,154 live = 1,572 MiB, inside both figures.
+     - Texture tile heaps made: 33 (64 MiB each, more for a large request). Small textures placed at
+       4 KiB: 27,229.
+     - The rest is free tiles inside heaps not wholly free, and the spare kept. Heaps go back only when
+       wholly free (`release_empty` keeps one), all spares only over budget (`give_spares`).
+     - To measure rather than bound it: a gauge of each `Runs`' `total() - free_now()` (texture tiles,
+       window, small) beside the heap sizes. That is in stream's wire.rs, where it reports
+       `set_streamed`; it is not done (stream's file).
+  3. **gfx: depth twins: 322 MB (verified, ledger).** The console reads its depth directly; this is
+     ours (twin.rs).
+  4. **Raw view twins (F13): no memory.** They are views over the same bytes (verified then).
+  5. **the driver's and runtime's own: 373 MB** ("card in no owner's figure": the pipelines and
+     runtime). This is the PC's cost of any game, not a scheme of ours.
+  6. **gfx: the view table's heap: 30 MB** (1,000,000 slots at the card's 32 bytes). This is the size of
+     the PC's limit, and small.
+  7. **Read-back buffers:**
+     - Ours in gfx (pass-time pages, progress words, stamps, present's read-back) are PC memory of a few
+       MB, diag or per frame.
+     - Stream's read-back (readback.rs) makes a buffer per read, sized by the request (Width: total). It
+       is not in the log, so its sizes are not known from run18.
+- **The game's own (not ours, D1):**
+  - the game's resources 4,317 MB: its targets at 3840x2160 (R32G8X24 63 MB x3, many 31 MB 4K targets)
+    and 2560x1440 (60 MB x2);
+  - stream: textures 351 MB; the game's textures made in place 140 MB; the write-only pool's card
+    ranges 279 MB.
+  - Their sizes follow the output the game was told. If that is meant to be 4K, they are Series X
+    content.
+- **What would bring us under the budget, ours only:** the tile-heap slack (up to ~2 GB, measured by
+  the gauge above) and the twins (322 MB). At most that takes 11,294 MB to ~9,000, under 9,166. That is
+  an upper bound until the slack is measured.
 
 ## F19. A104 settled: the classification counts' program wrote into the translator's LDS words; fixed in xlate (committed with f1aa121)
 - **F18's questions, from run17's watch lines (verified, run17.log lines 36821-36899):**

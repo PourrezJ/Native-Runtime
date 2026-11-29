@@ -16,8 +16,10 @@ for i in $(seq 60); do if [ ! -e "$F" ] && ! game; then break; fi; sleep 10; don
 # The game allocates 6 GB at boot and grows from there: with less than 24 GB of commit free the run is void
 # (gate3g: Windows refused the allocation and the game trapped). Wait up to 10 minutes, naming the largest.
 free() { powershell -NoProfile -Command "[int]((Get-CimInstance Win32_OperatingSystem).FreeVirtualMemory/1MB)" 2>/dev/null | tr -d '\r'; }
-for i in $(seq 60); do f=$(free); [ "${f:-0}" -ge 24 ] && break; [ $((i % 6)) = 1 ] && { echo "waiting for memory: ${f} GB commit free; largest:"; powershell -NoProfile -Command "Get-Process | Sort-Object PM -Descending | Select-Object -First 3 | ForEach-Object { '  {0} pid {1} {2:N0} MB' -f \$_.ProcessName, \$_.Id, (\$_.PM/1MB) }" 2>/dev/null | tr -d '\r'; }; sleep 10; done
-f=$(free); [ "${f:-0}" -ge 24 ] || { echo "not enough memory for a run: ${f} GB commit free"; exit 1; }
+# (run 20: Windows grows the page file as the game grows, 24 GB free reached 39.5 GB; with the staging fix the game
+# peaks lower, and the machine sits at 21 to 22 GB free tonight: the guard is 20.)
+for i in $(seq 60); do f=$(free); [ "${f:-0}" -ge 20 ] && break; [ $((i % 6)) = 1 ] && { echo "waiting for memory: ${f} GB commit free; largest:"; powershell -NoProfile -Command "Get-Process | Sort-Object PM -Descending | Select-Object -First 3 | ForEach-Object { '  {0} pid {1} {2:N0} MB' -f \$_.ProcessName, \$_.Id, (\$_.PM/1MB) }" 2>/dev/null | tr -d '\r'; }; sleep 10; done
+f=$(free); [ "${f:-0}" -ge 20 ] || { echo "not enough memory for a run: ${f} GB commit free"; exit 1; }
 echo "commit free at launch: ${f} GB"
 # The train first, the lock after: the train's card tests wait while CARD-RUN exists, so holding the
 # lock while waiting for the train made each wait for the other (gate4c lost five minutes to it).
@@ -41,6 +43,8 @@ gp=$!; sleep 6; wpid=$(tasklist 2>/dev/null | grep -i "victory-native-run" | awk
 # The owner's order (2026-11-28): the game runs at above-normal priority, never the launching shell's (a background shell is below normal).
 powershell -NoProfile -Command "Get-Process victory-native-run -ErrorAction SilentlyContinue | ForEach-Object { \$_.PriorityClass = 'AboveNormal' }; (Get-Process victory-native-run -ErrorAction SilentlyContinue | Select-Object -First 1).PriorityClass" 2>/dev/null | tr -d '' | sed 's/^/game priority: /'
 wait $gp; echo "run $run exit $? (process id $wpid)"
+# (run 19: the process vanished with the machine out of commit) what the machine has free once the game is gone.
+echo "commit free at exit: $(free) GB"; sleep 30; echo "commit free 30 s after exit: $(free) GB"
 sleep 2; "$PM" --terminate_existing_session --session_name "victory_$run" >/dev/null 2>&1; sleep 3
 rm -f "$F" "$P/TRAIN-PAUSE"
 prev=$(cat "$P/last-run.txt" 2>/dev/null); echo "$run" > "$P/last-run.txt"
