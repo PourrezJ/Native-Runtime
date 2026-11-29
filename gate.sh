@@ -16,5 +16,11 @@ for c in ${@:-gfx stream mem host xlate}; do
   r=$(grep -a "^test result:\|^error\|FAILED\|panicked" "$o" | grep -v "ok. 0 passed" | tr '\n' ' ' | cut -c1-200)
   case "$r" in *FAILED*|*error*|*panicked*|"") echo "$c: FAILED $r"; cp "$o" "$P/gate-$c-failed-$(date +%H%M%S).txt"; fail=1;; *) echo "$c: $r";; esac
 done
+# mem's two run-alone tests (w-r3o: a harness thread's stack can take the freed range during CreateHeap in a parallel suite).
+case " ${@:-mem} " in *" mem "*)
+  for t in an_allocation_while_the_fence_walks_does_not_take_the_piece the_card_reads_game_addresses_at_their_homes; do
+    cargo test --profile diag -p mem --offline -j 12 $t -- --ignored --test-threads=1 2>&1 | grep -aq "test result: ok. 1 passed" && echo "mem alone: $t ok" || { echo "mem alone: $t FAILED"; fail=1; }
+  done;;
+esac
 [ $fail = 0 ] && echo "GATE: pass at $(git log --oneline -1 | cut -c1-8)" || echo "GATE: FAIL (a regression: fix it before any push or run)"
 exit $fail
