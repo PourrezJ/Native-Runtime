@@ -1,9 +1,119 @@
-RING SIZE READY bfefa2a (F17 FIRST): the host ring has no fixed size. Host chunks grow down from the top of the heap while the persistent slots, twins and gfx's own (from the bottom) leave room, up to the game's 108, and free top chunks go back. Includes 00d8711 (strays) and 8f94f0b (watch test). WARNING: orch 8d96957 "wip lane3/i2-passes" has the new ring.rs with the OLD views.rs (GameTokens has no room()): it does not build alone; take bfefa2a. Branch lane3/i2-passes, orch 8d96957 merged; gfx suite ok three times on bfefa2a: 67 passed, 8 ignored. RETIRE READY 8f94f0b (F16 FIRST): host ring chunks come back by the game's own rule. Site gfx_chunk_retired reads each retired record's chunk, token and takes; the host chunk is given back once that token has completed on its queue's fence (-1: at once), and kept if the game takes the record again. No list holds, no 10 s wait, no time limit. NEEDS two things from you: W's three patch lines, and ONE sites line, fence_table, in a new gfx.sites.txt (F16) (branch lane3/i2-passes, orch 605448b merged; gfx suite ok three times on 8f94f0b: 65 passed, 8 ignored). WORD VIEWS READY 7706c29 (F15 FIRST): runs 11/13 [0xFC000000, 1, 1] = the light probes' counter read through an R8G8B8A8_UNORM view we made for a title structured view of 4-byte elements: a 0xFF byte became 1.0 = 0x3F800000, times N*N/32 = 8 (N = 16). Such views are now typed R32_UINT (VICTORY_WORD_VIEWS_UNORM=1 = old). Includes RING READY 2f0816b (F14) and the watch at 512 words (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 7706c29: 61 passed, 8 ignored). RING READY 2f0816b (F14 FIRST): the host view ring no longer folds two live game chunks onto one host chunk. A host chunk is given per game chunk at its first use and taken back only once no list that bound it is left recording or on the card. VICTORY_RING_FOLD=1 = the old fold (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 2f0816b: 61 passed, 8 ignored). Not proven to be run10's cause: the stopped chain's own chunk had no live partner in the traces; see F14. RUN9: HYPOTHESIS KILLED + TEST f74d0b8, WATCH WORKS (F13 FIRST). A typed title view and its raw twin cover the same bytes (code and a WARP test). The watch printed 96 lines in run9 (the log is binary: grep -a). Next run: watch the light-probe chain, keys in F13 (branch lane3/i2-passes, orch 15df64d merged; gfx suite ok three times on f74d0b8: 52 passed, 8 ignored). A1: WRITER FOUND + DIAG READY 8478556, NO FIX YET (F12 FIRST). The record writer and its formula are read, but which input is wrong is not proven from the log; the diag VICTORY_WATCH_PROGRAM prints the inputs at the stall (branch lane3/i2-passes, orch 2c248e5 merged; gfx suite ok three times on 8478556: 52 passed, 8 ignored). Run line in F12.
+A104 READY f1aa121 (F19 FIRST): a console program's LDS accesses are now bounded by its own allocation, never the translator's words after it. CS_CalcRasterClassificationListCounts (wave64, 3,300 bytes, rounded to 3,584) clears 4,096 bytes, and on our 32-lane host the last 512 landed in xlate's own wave64 exchange. XLATE CHANGE: the engine cache must be rebuilt (the source hash changes; x22 with lane I1's merge). Branch lane3/i2-passes, orch cac859b merged; gfx suite ok three times on f1aa121: 70 passed, 8 ignored; xlate lib on WARP: 404 passed, 10 ignored. A104: WRITER FOUND + DIAG READY a5bd351, NO FIX YET (F18 FIRST). The record writer is cascadeshadows_classify:CS_CopyShadowTileCounts (run16 pipeline 89): x = ceil(sum of a per-class count column x a factor), and 104's factor is 1.0. So 0x48AF2000 means the counts it summed held the float 358,656.0. Which input holds it is not in run16's log: one watch run, keys in F18 (watch lines now give a direct dispatch's group counts). Branch lane3/i2-passes, orch b50e2e3 merged; gfx suite ok three times on a5bd351: 67 passed, 8 ignored. RING SIZE READY bfefa2a (F17 FIRST): the host ring has no fixed size. Host chunks grow down from the top of the heap while the persistent slots, twins and gfx's own (from the bottom) leave room, up to the game's 108, and free top chunks go back. Includes 00d8711 (strays) and 8f94f0b (watch test). WARNING: orch 8d96957 "wip lane3/i2-passes" has the new ring.rs with the OLD views.rs (GameTokens has no room()): it does not build alone; take bfefa2a. Branch lane3/i2-passes, orch 8d96957 merged; gfx suite ok three times on bfefa2a: 67 passed, 8 ignored. RETIRE READY 8f94f0b (F16 FIRST): host ring chunks come back by the game's own rule. Site gfx_chunk_retired reads each retired record's chunk, token and takes; the host chunk is given back once that token has completed on its queue's fence (-1: at once), and kept if the game takes the record again. No list holds, no 10 s wait, no time limit. NEEDS two things from you: W's three patch lines, and ONE sites line, fence_table, in a new gfx.sites.txt (F16) (branch lane3/i2-passes, orch 605448b merged; gfx suite ok three times on 8f94f0b: 65 passed, 8 ignored). WORD VIEWS READY 7706c29 (F15 FIRST): runs 11/13 [0xFC000000, 1, 1] = the light probes' counter read through an R8G8B8A8_UNORM view we made for a title structured view of 4-byte elements: a 0xFF byte became 1.0 = 0x3F800000, times N*N/32 = 8 (N = 16). Such views are now typed R32_UINT (VICTORY_WORD_VIEWS_UNORM=1 = old). Includes RING READY 2f0816b (F14) and the watch at 512 words (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 7706c29: 61 passed, 8 ignored). RING READY 2f0816b (F14 FIRST): the host view ring no longer folds two live game chunks onto one host chunk. A host chunk is given per game chunk at its first use and taken back only once no list that bound it is left recording or on the card. VICTORY_RING_FOLD=1 = the old fold (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 2f0816b: 61 passed, 8 ignored). Not proven to be run10's cause: the stopped chain's own chunk had no live partner in the traces; see F14. RUN9: HYPOTHESIS KILLED + TEST f74d0b8, WATCH WORKS (F13 FIRST). A typed title view and its raw twin cover the same bytes (code and a WARP test). The watch printed 96 lines in run9 (the log is binary: grep -a). Next run: watch the light-probe chain, keys in F13 (branch lane3/i2-passes, orch 15df64d merged; gfx suite ok three times on f74d0b8: 52 passed, 8 ignored). A1: WRITER FOUND + DIAG READY 8478556, NO FIX YET (F12 FIRST). The record writer and its formula are read, but which input is wrong is not proven from the log; the diag VICTORY_WATCH_PROGRAM prints the inputs at the stall (branch lane3/i2-passes, orch 2c248e5 merged; gfx suite ok three times on 8478556: 52 passed, 8 ignored). Run line in F12.
 
 # Lane I2 round 3 hand-back (findings first, newest at the top)
 
 Branch `lane3/i2-passes` from `orch` 5710231. Nothing committed yet. Statements are marked verified (read
 here, with where) or inferred.
+
+## F19. A104 settled: the classification counts' program wrote into the translator's LDS words; fixed in xlate (committed with f1aa121)
+- **F18's questions, from run17's watch lines (verified, run17.log lines 36821-36899):**
+  - **Rows against groups: they agree.** 88 (run17 pipeline 90) ran `groups [15, 1, 1]`. Its constant
+    buffer (table 1 entry 3, shared with 89 as its table 1 entry 2) has word 1 = 0x3840 = 14,400 tiles
+    (160 x 90 in words 2 and 3), and ceil(14,400 / 1,024) = 15 rows.
+  - **Addresses: they agree.** 88's table 1 entry 2 and 89's table 1 entry 1 are both "Uav Structured
+    of 100" at **0x1fc91df540**, 1,500 bytes (15 rows of 25 words). 89's records (table 0 entry 61, Uav
+    Raw) are at 0x1fc2cdfc30, which is +0x4c4dfc30 of the argument buffer.
+    - So class c's record is at +0x4c4dfc30 + 32c: 103 reads class 0, 104 class 1, 111 class 7, and the
+      RT traces classes 18 to 21. F18's guessed base of +0x4c4dfc10 was off by one class.
+  - **Which row holds the float: the watch cannot say.** The words it printed for these card-written
+    buffers (counts, records) are all zero, even the records the card read as [x, 1, 1].
+    - These buffers are homed in card heaps ("write-only pool resources the card writes, homed in a
+      card heap"), so their title addresses hold the game's processor copy, not the card's bytes. The
+      watch shows card bytes only for buffers in PC memory.
+    - Lesson for the diag: a zero dump of a card-written buffer is not evidence.
+- **The cause (verified in code and listing; that it gave these floats: inferred):**
+  - 88 is a **wave64** program of 1,024 threads with `lds_byte_size: 3300`. xlate gives it the console
+    allocation in 512-byte granules: 7 x 512 = 3,584 bytes, 896 dwords.
+  - Because 88 reads lanes across halves (`v_mbcnt_lo/hi`, `s_bcnt1_i32_b64`, `s_ff1_i32_b64`) and the
+    host's waves are 32 lanes, **xlate appends words of its own after those 896**: `halves`, the cross-half
+    exchange (`2 x group / 64`), tickets and the group form (lower.rs: `s.lds_dwords += ...`).
+  - **88's thread 0 clears LDS dwords 0 to 1,023** (4 bases x 256). On the console the writes past
+    the 3,584-byte allocation are dropped. On ours they were inside the array, because xlate bounded LDS
+    accesses by the array's whole size (`l.s.lds_dwords`, which includes its own words), so **the clear
+    zeroed xlate's wave64 exchange**.
+  - Each wave's class count goes through that exchange (64-lane ballot and popcount made from two
+    32-lane waves), so counts come out as whatever the exchange then holds.
+  - That fits every fact: a different class each time, x as other data (floats), many good frames
+    first (timing between waves), and the same family in runs 7, 16 and 17.
+- **The fix (xlate, the class: every console program's LDS access):**
+  - `Shader::program_lds_dwords`, the program's own allocation, is set where a compute program's LDS
+    is sized (both compute branches), before the translator appends anything.
+  - The LDS address check (`dword` in lower.rs, used by every `ds_read*`/`ds_write*`/atomic/byte and
+    half form) compares against it. Places past it: a read gives 0, a write or an atomic is dropped,
+    as on the console.
+  - The translator's own words are now reached only by its own code. Mesh and legacy-geometry LDS are
+    unchanged: their arrays hold no translator words.
+  - Cost: none. The compare was already there; only its constant changes.
+- **Test (xlate, WARP and disassembly):** `a_wave64_programs_lds_accesses_never_reach_the_translators_words`:
+  - A wave64 program of 128 threads with `v_mbcnt` (so the translator keeps words: the array is 133
+    dwords) and 512 bytes of LDS, writing and reading inside and past its 128 dwords.
+  - Every LDS place of the program's accesses is a constant below 128, or a pick bounded by `icmp ult
+    ..., 128`.
+  - Mutation check: with the old bound, the test fails with "not the array's 133". Lane G's
+    `an_lds_access_past_the_programs_lds_reads_0_and_writes_nothing` still passes.
+- **Cache:** a translator change. The source hash in the marker changes, so the engine cache must be
+  rebuilt; lane I1's merge already needs x22.
+- **What the next run should show:** no garbage-size stop on 103/104/111 or the RT distant-shadow
+  traces (461-464 also read garbage x in run16, and ran on). If it comes back in this family, the
+  watch dumps will not show the card's bytes. Then I add a card-side read-back of the count rows to
+  the diag.
+
+## F18. Run16 (game list 135, pipeline 104 cascadeshadows_rendering:CS_ShadowRenderTiledMisc, [0x48AF2000, 1, 1]): the writer and its formula
+- **The chain (verified, run16.log line 59631 and the x21 index):**
+  - In signal 3979, game list 94 runs the raster classification, earlier in the same submission than
+    list 135: 92 CS_ShadowUnifiedClearRaster, 93 CS_ShadowTileClassify, 87 CS_ShadowTileBalanceRTCost,
+    **88 CS_CalcRasterClassificationListCounts**, **89 CS_CopyShadowTileCounts**, then 91
+    CS_WriteRasterClassificationResults.
+  - The RT variants (CalcRTClassificationListCounts, WriteRTClassificationResults) do not run: RT is off.
+  - Game list 135 then reads the records with 103 Tiled Cascades (+0x4c4dfc30, [0, 1, 1]) and 104
+    Tiled Misc (+0x4c4dfc50, the stop). Earlier it also reads them with the RT distant-shadow tiled
+    traces 461-464 (+0x4c4dfe70 to +0x4c4dfed0). Three of those were HUGE too and ran to their end:
+    [45839096], [1553955200] and [1263150208].
+  - Records are 32 bytes apart from a base at +0x4c4dfc10, one per class: 103 is class 1, 104 class 2,
+    and the RT traces classes 19 to 22.
+- **89 CopyShadowTileCounts (console listing 86479bd26f32e0b7427ba8b07fa6404c, read in full;
+  verified):** each thread is one class c.
+  - rows = (word 1 of its table-1 entry +0x40 constant buffer + 1023) >> 10.
+  - count = the sum over rows r of the raw word at row r, byte 4c of table-1 entry +0x20: an untyped
+    idxen+offen load, through the twin. As it adds, it writes the running prefix back in place.
+  - factor: 1.0, or a constant-buffer float for classes 18 to 24, chosen by bit 6 of word 0.
+  - **x = u32(ceil(float(count) x factor))**, stored at byte 32c of the persistent table's entry
+    +0x7a0. y and z are 1 from elsewhere. For class 2 the factor is 1.0, so **x is the integer count**.
+  - **0x48AF2000 as a count is 1,219,441,280, exactly the bits of 358,656.0f.** Run 7's 0x39550540 at
+    the same record is the bits of 0.000203f. So a count word held a float's bits.
+- **88 CalcRasterClassificationListCounts (console listing b433fb160fcd27faaf6410392df7bbc1; verified
+  as far as read):**
+  - It is wave64, 1,024 threads, with 3,300 bytes of LDS.
+  - Thread 0 zeroes LDS: 4 x 256 dwords, so 4,096 bytes against the 3,300 declared.
+  - For each of 25 classes, each wave takes a 64-lane ballot (`v_cmp_ne` into s[0:1]), counts it with
+    `s_bcnt1_i32_b64`, and its first lane (`s_ff1_i32_b64` against `v_mbcnt`) writes the count to LDS
+    dword class x 32 + wave.
+  - Thread 0 then sums the 16 waves per class, and each group stores one row of 25 counts as raw words
+    at table-1 entry +0x40, index = group.
+  - So 89's count rows are 88's rows. A float in a row means either a row 88 did not write (rows
+    beyond its groups, or bytes another view covers), or a wrong 88 result.
+- **Not shown by run16 (checked):**
+  - No contract or WENT ON line names 87-93 or 103-105.
+  - The traces do not reach these calls: each list keeps its last 256, and game list 94 is longer.
+  - These programs were not watched.
+- **The diag (committed with this):** watch lines now carry a direct dispatch's group counts. Run with
+  (x21 keys; the program keys are unchanged):
+
+      VICTORY_WATCH_PROGRAM=72adc02dfd7d784e2fc8e58d789b3dd3,d697dc71ca013349190230ca8553a6bf,05eebfcf064a379005c782334ea2a5e7,0d48bea1b0fd4482aa732c95451c964b,66c26c6cbf8787eef15c5926f0bd6f91
+
+  (88, 89, 93, 87, 104). What to read in the stall's "watched program" lines:
+  1. **89** "table 1 entry 2": word 1 (n). Rows = ceil(n / 1024).
+  2. **88** "groups [x, ...]": the rows 88 writes. **If x < rows, 89 sums rows 88 never wrote: stale
+     bytes, the floats.** Then the class is "a dispatch of fewer groups than the console's", and I look
+     at how that dispatch's size is made.
+  3. **89** "table 1 entry 1" against **88** "table 1 entry 2": the same address? Then 89's words:
+     rows of 25 (or the view's stride) counts. A float-looking word, and its row and class, says which.
+     If the addresses differ, the views do not meet (the class of F12).
+  4. **89** "table 0 entry 61" (+0x7a0): the records. Class 2's x is word 8 x 2 = word 16.
+  - If rows <= x and the addresses agree but a row holds floats, 88's own result is wrong (its wave64
+    ballot and LDS on our wave32 host). Then I take 88 through xlate's group-lanes check.
+- **No fix built:** none of the classes is shown yet. A guess at a fix here would be the "stopgap" the
+  rules forbid.
 
 ## F17. Run15's stop (54 of 54 host chunks live): the ring sized by the heap's room (committed 34b9a60, merge bfefa2a)
 - **(1) What run 15 shows (verified, run15.log totals lines; live = given at first use - given back):**

@@ -4,7 +4,7 @@
 # Gather mode by default (unwritten calls answered and gone past, the call listener on), PresentMon
 # recording every present to the screen, the run ledger compared with the run before.
 # Holds CARD-RUN and pauses the standing train for its length; never starts while another holds the card.
-P="/c/Claude/Victory 30FPS Playable/scratch/port"; N="/c/Claude/Victory 30FPS Playable/native"
+P="/c/Claude/Victory 30FPS Playable/scratch/port"; N="${TREE:-/c/Claude/Victory 30FPS Playable/native}"  # TREE=<a lane worktree>: a diagnosis run of that tree (the orchestrator only)
 L="/c/Claude/Victory 30FPS Playable/logs/native"; PM="/c/Claude/tools/presentmon/2.6.0/PresentMon-2.6.0-x64.exe"
 run="$1"; secs="${2:-420}"; shift; shift
 F="$P/CARD-RUN"

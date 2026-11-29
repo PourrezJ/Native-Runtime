@@ -5,7 +5,8 @@ Branch `lane3/i1-rt` (worktree `native-lanes\c-gfx`), from orch 56bf13e. Nothing
 | commit | what |
 |---|---|
 | `3170c43` | merge of `lane/f-rt` (11 commits orch lacked, below; two conflicts, both "keep both") |
-| (see Tests) | gfx: an acceleration-structure view keeps the structure's title address for the view-address words (it gave 0: every trace found nothing) |
+| `cb510a7` | gfx: an acceleration-structure view keeps the structure's title address for the view-address words (it gave 0: every trace found nothing) |
+| `a72cd7a` | merge of `orch` b50e2e3 (round 3e and lane I2/W/S applied); conflicts in lib.rs, tests.rs and verdict.rs, all "keep both"; `buffer_views_in_the_programs_form`'s doc comment, which round 3d's insert had left above another test, moved back |
 
 **Before the run, read these first:**
 1. **Set `VICTORY_NATIVE_RT=1` as well as leaving `VICTORY_RT_OFF` unset.**
@@ -66,7 +67,22 @@ Branch `lane3/i1-rt` (worktree `native-lanes\c-gfx`), from orch 56bf13e. Nothing
 - **gfx's half of the contract** (`engine.rs` user data `ViewAddress`) is `views::address(slot)`.
   - The kit has `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE = 11`, the same number as the PC.
   - Before this round slot 18 left 0 for it. So the redirect looked up key 0 for every ray.
-- The per-program check (census `use` lines of 28830a01…, pipeline 255): see the end.
+- **Per-program check** [verified on the program's own code]:
+  - 28830a01… is `indirect_light_probes:CS_Primary_GatherVBuffer_WithFar_cc76bb5a`: run 11's and run 13's stopped pass,
+    pipeline 255. Its console disassembly is scratch
+ativedxr92426e3e9142d8.txt; sites59.txt lists it with 8
+    `image_bvh64` sites.
+  - It loads table 1's entries 2 and 4 (`s_load_dwordx4 s[24:27], s[8:9], 0x40`; `s[56:59], s[8:9], 0x80`, with s8 =
+    user dword 5, table parameter 1).
+  - It forms `(dw0 & 0xffffff00) | (dw1 & 0xff) << 32`, adds 48 (the header's root pointer), reads the root through
+    memory, and walks with `image_bvh64_intersect_ray v[..], [...], s[0:3]`. Here s[0:3] is a constant descriptor,
+    base 0, so the node pointers are absolute.
+  - Its `.bind` has `user 13/15/20 1 Other(257) 16/32/48`: entries 2, 4 and 6 of table 1, the same entries.
+  - So in this program the view-address words **are** the top levels' title addresses.
+  - It is also the pass whose indirect dispatch had the garbage count in runs 11 and 13. That count is written by an
+    earlier pass, so this finding does not explain it.
+  - xlate's census `use` lines name only `mem global memory` for these reads (the BVH descriptor is not a table
+    descriptor to the census), so the disassembly is the proof.
 
 ## (2b) Who sets +8 (texture placed)? [verified by decompile, Ghidra 8089]
 
@@ -161,6 +177,13 @@ without a copy reads as a miss (R7's statement). A frame may get much slower, si
   entry, which slot 18 left 0.
 
 ## Tests
+
+At `a72cd7a` (`--profile diag --offline -j 6`, `VICTORY_WARP=1`, idle priority) [verified]:
+- gfx, three runs, each `ok. 68 passed; 0 failed; 8 ignored`;
+- host `ok. 34 passed`;
+- rt: all suites pass (warp.rs 5 of 5);
+- xlate `ok. 403 passed; 10 ignored` and `ok. 11 passed`.
+
 
 - New test `an_acceleration_structure_view_keeps_the_structures_title_address` (WARP):
   - slot 18 with view dimension 11 keeps `Location`;
