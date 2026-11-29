@@ -17,6 +17,8 @@ pub mod show;
 /// The combined vertex-and-primitive stage (lane B; lane D does not edit this folder).
 pub mod ngg;
 pub mod pack;
+/// A store record's register packet as Direct3D 12 state, and its proof against recorded pipelines.
+pub mod packet;
 pub mod psin;
 pub mod rootsig;
 pub mod sig;

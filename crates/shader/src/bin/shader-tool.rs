@@ -4,6 +4,8 @@
 //!   shader-tool lift <out>     lift every container, compile with DXC on all threads, report
 //!   shader-tool dis <key>      one container: stage, instructions (offset, words, name), layout bytes
 //!   shader-tool show <key or name> [out]  one program to read and change: name, parameters, HLSL or listing
+//!   shader-tool packet-check <store file> <out.txt> <run.pipelines.tsv>...  the store records' packets
+//!                              decoded and held against the recorded slot-86 streams (packet.rs)
 
 use shader::pack::{Exe, Pack, Sites};
 use shader::store::{self, Store};
@@ -27,6 +29,7 @@ fn main() {
         Some("fssm-dump") if args.len() >= 3 => fssm_dump(&args[2..]),
         Some("fssm-check") => fssm_check(),
         Some("rectgs") => rectgs(),
+        Some("packet-check") if args.len() >= 5 => packet_check(&args[2], &args[3], &args[4..]),
         // pick <layout> <container hash>...: the keys pipeline_keys gives the containers (from
         // the cache's containers folder) for an input layout "slot,offset,dxgi;..."
         Some("pick") if args.len() >= 4 => {
@@ -96,6 +99,49 @@ fn extract() -> Result<(), String> {
     host::log!("programs: {} code blobs, {} distinct containers written to {}", list.len(), keys.len(), progs.display());
     host::log!("by stage slot 0..6 and compute: {by_stage:?}");
     host::log!("layouts without a 0x43 hash record: {no_hash}");
+    Ok(())
+}
+
+/// The packet decode's proof (packet.rs): every graphics record of the store file (the extract's
+/// `entry<n>.bin`) whose programs name exactly one recorded slot-86 state, decoded and compared
+/// field by field; then each target's hardware surface beside the recorded Direct3D format, and,
+/// for the stream fields the packet's read parts do not give, the packet words that fix them.
+/// A record's programs are its filled stages' layout hashes (the fetch subroutine's slot left
+/// out: it has no container, X-700); a description's are its stages' container hashes.
+fn packet_check(store_file: &str, out: &str, lists: &[String]) -> Result<(), String> {
+    use shader::packet::{self, Description, Record};
+    let sites = Sites::load(&host::paths::sites_dir().join("shader.pack.txt"))?;
+    let data = std::fs::read(store_file).map_err(|e| format!("{store_file}: {e}"))?;
+    let s = Store::parse(&data, sites.get("store_magic")? as u32)?;
+    let hex = |h: [u8; 16]| h.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let (mut records, mut unhashed) = (Vec::new(), 0);
+    for g in &s.graphics {
+        let stages: Option<Vec<String>> = g.slots[..6].iter().filter(|x| x.0 != store::NONE).map(|&(_, l)| store::layout_hash(s.blob(l)).map(hex)).collect();
+        match stages {
+            Some(stages) => records.push(Record { id: g.hash, packet: s.blob(g.blobs[0]), stages }),
+            None => unhashed += 1,
+        }
+    }
+    let (mut descriptions, mut seen) = (Vec::new(), std::collections::HashSet::new());
+    for p in lists {
+        let t = std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
+        for l in t.lines().skip(1) {
+            // key, first pipeline, root key, stages (name:digest:hash;), input layout, stream (hex).
+            let c: Vec<&str> = l.split('\t').collect();
+            if c.len() < 6 || c[5].is_empty() || !seen.insert((c[3].to_string(), c[5].to_string())) {
+                continue;
+            }
+            let stages: Vec<String> = c[3].split(';').filter_map(|x| x.split(':').nth(2)).map(String::from).collect();
+            let stream: Option<Vec<u8>> = (0..c[5].len() / 2).map(|i| u8::from_str_radix(c[5].get(2 * i..2 * i + 2)?, 16).ok()).collect();
+            if let Some(stream) = stream {
+                descriptions.push(Description { stages, stream });
+            }
+        }
+    }
+    let mut text = format!("store: {} graphics records ({unhashed} with a stage whose layout has no hash, left out); {} distinct descriptions from {} lists\n", s.graphics.len(), descriptions.len(), lists.len());
+    text += &packet::report_text(&packet::check(&records, &descriptions), &packet::format_table(&records, &descriptions), &packet::find(&records, &descriptions));
+    std::fs::write(out, &text).map_err(|e| format!("{out}: {e}"))?;
+    host::log!("{}", text.lines().take(2).collect::<Vec<_>>().join("; "));
     Ok(())
 }
 
