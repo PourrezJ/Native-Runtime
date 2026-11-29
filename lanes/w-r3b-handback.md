@@ -1,6 +1,70 @@
 # Lane W, round 3b: hand-back (the read lock, the write-lock fillers, the debug layer, readable())
 
-## QUESTION FOR THE ORCHESTRATOR (task 1; tasks 2 to 4 are done, below)
+## ANSWER TO OPTION 2 (read from the exe after your reply): case (b), the brief's case
+The source is a **render target**, and the mode-1 lock is of **the render target itself**. There is no staging copy. **[V by decompiles, 8089]**
+
+**The source's flags:**
+- `FUN_141ec4860` makes it: `FUN_14501f4a0(desc, 0x3d, 0x100, 0x100, ..)` then `FUN_140cc24a0(0, 0, old, desc, .., 0, 2, 1, 0x100)`.
+- `FUN_140cc24a0` passes engine flags `(desc[0xd] & 0x10) << 3 | 0x100 | 0x28` = **0x128**, and its argument 7 (= 2) on as the memory kind.
+- The engine's flags become Direct3D's in `FUN_144ecc940`: `D3D12 flags = engine >> 5 & 7`. So 0x20 → ALLOW_RENDER_TARGET, 0x40 → ALLOW_DEPTH_STENCIL, 0x80 → ALLOW_UNORDERED_ACCESS. 0x128 gives **ALLOW_RENDER_TARGET**.
+- Also `FUN_140164db0` keeps a clear value only when `flags & 0x60`; that holds here, which agrees.
+
+**Object +0x10** (`FUN_140320090`):
+- It holds `(kind & 3) << 3 | (param & 3) | (0x13 & 0x3f) << 7`, keeping bits 0x8040. 0x13 << 7 = 0x980 is the texture kind, as X-704 reads it.
+- The kind here is 2 (`FUN_140cc24a0`'s argument 7), so `+0x10 & 0x18 = 0x10`.
+- `FUN_145bca600(pair, source)` makes the staging (`FUN_141dc93f0`) only when `+0x10 & 0x18 == 0`. So pair[1] stays null.
+- `FUN_1413a0840` then takes the "no staging" branch and **locks the source with mode 1**.
+- Its `FUN_1452dd400` copy does not run (it needs pair[1] non-null), so that copy is not the reader either.
+
+**The other caller, `FUN_143a07f30`:**
+- Its +0x3c8 / +0x3d0 / +0x3e0 are the same {source, staging, .., flag at +0x18} structure as the ring's b8 / c0 / .. / d0 (`FUN_145bca600` and `FUN_145bca290` handle both). **[V for the layout; I that the source there is made the same way: its maker, a `FUN_145bca600` caller (`FUN_145780c90`, `FUN_145bca590`, `FUN_145cd5220`), was not read]**
+- **Who re-arms +0x3e0:** `FUN_143a08b00`, its only caller being `FUN_143a07f30`.
+  - It first records rendering into the source on the context's list (state words at +0x12520 and beyond).
+  - Then it sets `+0x3e0 = 1` (0x143a08f29), copies to the staging if there is one, and clears it (0x143a09035).
+  - `FUN_143a07f30` calls it when +0x3b9 is set, right before its own copy-and-lock. So this lock follows a render recorded in the same frame and not yet submitted. **[V]**
+- **Who re-arms the ring's flag:** only the initialiser `FUN_143550490` writes `DAT_1495890d0` and `DAT_1495890f0` by name (`xscan --grep 1495890d0h`: one store each). An indexed write cannot be ruled out statically. It does not matter here: with no staging, the flag only gates the copy. **[V for the direct stores]**
+
+**What the game expects of the bytes:**
+- The lock comes in the same frame as a render recorded and not submitted, with no fence on the path, so the game reads what the card finished earlier.
+- The console's Map waits on nothing (`D3d12Resource_Map`).
+- So the bytes promised are those of rendering the card has completed, bounded by the game's own frame pacing (X-705: the frame end waits on the older of two frame tokens). **[I: the pacing is the only order there is]**
+
+**Why no run has shown it:** across 31 logs no mode-1 card-written map was logged. These two readers have not run in the scenes reached, which stop at the door. **[V for the logs; I for the reason]**
+
+## The form I would build, with lane S's `layouts::submitted`
+The read lock of a card-written texture is copied on **a direct queue of stream's own**:
+1. **On our queue, Wait for the last submission that touched the texture** (its queue's fence and value), not for the whole direct queue.
+   - gfx does not record this per texture yet. `layouts::fixup` has `done = (fence, value)` per list in submission order, which is the place to keep it.
+   - A pub fn is needed, e.g. `gfx::texture_last_use(res) -> Option<(ID3D12Fence, u64, layout)>`: the fence and value, and the layout `layouts::submitted` gives after it.
+2. **Barriers:** from that layout to COPY_SOURCE, the copy, and back to the same layout.
+   - Our queue is of the direct type, so every direct-queue layout can be named (lane S: `legal`).
+   - The layout is the one at that point in submission order, which is what the debug layer checks (lane S's measured rule).
+3. **Signal our fence; the processor waits for it with no time limit.**
+   - The wait is bounded by design by the writer's own submission and our copy, not by work submitted after.
+   - Until the copy is done, the game's next lists that use the texture must wait for our fence: `gfx::wait_before_next_submits(fence, value)`, as stream's copies do. A texture in use on two queues needs the second use ordered after the first.
+4. **The over-wait left:** if the writer's own submission never finishes (lanes1's 9251), the read waits with it, where the console would read half-written memory. A legal Direct3D read of a texture cannot overlap its writer, so this is the least the PC allows. **[I]**
+- **Citations:** the Direct3D sentences for this form (layouts across queues, a fence ordering between queues) are not yet fetched; I fetch them when I build it. **[not done]**
+- **What I need from you:** the gfx pub fn in step 1, or your leave to add it in gfx, which is not my lane.
+
+## Run 6's error 921: can stream release a resource a recorded present list names?
+**No, as far as stream's own releases go.** **[I, reasons below]**
+
+**What stream releases:**
+- `drop_texture` → `let_go`, which goes through `gfx::release_after_recorded` and the card's `dropped` list until the copy queue passes. That is only streamed textures stream made.
+- The read-back and write-back kits replace only their own readback and upload buffers. A read-back waits for its copy first, and a write kit is reused only past its fence.
+- None of these is a game surface. A present names the game's surface (a render target) and the swap chain's back buffer.
+
+**One gap in gfx, by reading:**
+- `present.rs` `show` runs the present copy list with a bare `q.ExecuteCommandLists` on the game's queue, and signals only the presenter's own fence (`pr.fence`).
+- `release_later` holds objects for open lists and for queues whose gfx fence (`p.signalled`) has not passed. A present list is neither, so anything released after it is submitted is not held for it.
+- So if the surface (or any object it names) is released by the game after a present and before the copy runs, the release is not held back. That matches "a resource deleted before the list ran". The fix is in gfx: hold releases for the presenter's fence too, or signal the queue's own fence after the present copy. **[I: not tested]**
+
+## Merge
+`orch` 21510a6 is merged at `8a0dd65`. gfx 50 passed ×3, stream 71 passed, app builds. **[V]**
+
+`orch` is now at 470110a (lane S round 3b: "gfx's and stream's own texture moves through the layout model"). It is not merged here, and it may touch `readback.rs`'s barriers. I merge it when you say, or you apply over it.
+
+## THE EARLIER QUESTION (answered with option 2; kept for the record)
 **No run has had a read lock (mode 1) of a card-written texture, and the brief's form is not built.**
 - The two mode-1 callers can lock a card texture directly. Whether that texture is card-written (its flags) is not read.
 - The Direct3D half has an obstacle I cannot get past from stream (below).

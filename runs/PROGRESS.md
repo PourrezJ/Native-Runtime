@@ -17,6 +17,8 @@ A counted run is one made after the last run's failure list was closed. Diagnosi
 | run 4 (lanes4) | diagnosis | 8ffc4a9 | present 5,424, the door; stuck pass located (pipeline 191, an indirect dispatch) | 0 | - | - | row A1 of run 1's list |
 | run 5 | diagnosis | 79a0973 | present 4,509, the door; the stuck job's arguments read (not a record its writer wrote) | 0 | 428 (regressions: 1334 x96 from the layout fix-up lists, 1047 x335 from the orchestrator's instrument) | - | fixes of lanes W, I1, S in |
 | run 6 | diagnosis | 21510a6 | present 3,993, the door; the old stuck job is GONE (compute pipelines were built from the wrong program); new stop: a particle dispatch of 33.5 million groups, device hung | 0 | 1334 x352 (lane S's regression, not yet fixed), 921 x1 | - | row A3 |
+| run 7 | diagnosis | 470110a | present 4,218, the door; stop in another compute dispatch with a garbage count (pipeline 104, [0x39550540, 1, 1]): the same class as run 6 (views read wrong) | 0 | 1334 x5,880, 725 x110: REGRESSION from lane S's layout model, REVERTED (4622301) | - | - |
+| run 8 | COUNTED (run 2) | 7c0bd22 | present 4,261, the door; the card reaches mark 155 of 203 of the first world frame's list (run 4: mark 6 of 140) and stops in a ray-tracing resolve job with a garbage count | 0 | 72 (1047 x62, 1334 x8, 1417 x2) | 24 of 75 | runsun8-failures.md |
 
 ## Checks
 - (none yet: the first check is due after counted run 3)

@@ -1,9 +1,186 @@
-F8 FIRST (orchestrator's X-724 message): F1/F4/T1 re-read under slot 67's one-row offset; no fix built for 191's arguments (held until run 6). DONE bbd41ba (lane3/i2-passes = orch c65d1bd merged + one commit, 50f39bd: the compute hostile test's rule; gfx suite ok three times on bbd41ba, 49 passed, 7 ignored; compute hostile test ok). F5/F5b are already in orch (c65d1bd moved them to pooled per-record buffers; my passes.rs now equals orch). Next run: VICTORY_PASS_TIMES=1 VICTORY_INDIRECT_LOG=1, read the "last/earlier indirect call begun by the card" lines of list 103 (186, 183, 189) and game list 62 (215, 191); then F7 (no clear or fill is ever called in lanes4; slots 37/45/80/148 never called) and T2 (the 386-program WARP run).
+TWINS READY 9b0cc94 (F11 FIRST: structured title views raw in their own host slot, twins given back; branch lane3/i2-passes, orch 4622301 merged; gfx suite ok three times on 9b0cc94: 50 passed, 8 ignored).
 
 # Lane I2 round 3 hand-back (findings first, newest at the top)
 
 Branch `lane3/i2-passes` from `orch` 5710231. Nothing committed yet. Statements are marked verified (read
 here, with where) or inferred.
+
+## F11. The host view heap: structured views need no twin slot; twins are given back (committed 9b0cc94)
+- **Why it ran out (verified, run7.log counters, largest values):** "host slots given to raw twins" 432,722
+  plus "game view slots given a host slot" 124,907 = 557,629, against the 557,632 host slots below the
+  ring (ring = host slots [557,632, 1,000,000), 442,368 = 54 chunks of 8,192). A twin was given per host
+  slot at the first non-raw buffer view there and kept for life. So over a run nearly every ring host
+  slot got one, and the twins and persistent slots shared one counter that never gave anything back.
+  Then "no host slot left for a raw twin" (68,509) and "the last slot shared" (38,451).
+- **(1) Proof from xlate that nothing reads a structured view in structured form (verified, read in
+  crates/xlate/src/emit/lower.rs):**
+  - `buffer()`: an untyped idxen access with a used-resource stride of 4 or more (a multiple of 4)
+    becomes a raw byte access before any handle is made. The heap-picked ones (`slot_stride`) do too.
+    So loads (`rawBufferLoad`), stores (`rawBufferStore`) and atomics (`atomicBinOp` /
+    `atomicCompareExchange` on a RWByteAddressBuffer, byte offset in coordinate 0) all take
+    `handle(.., (11 | u, 0))`. `raw_twin` gives raw handles the twin's index (index | 2^21 through the
+    slot table's twin run), and `Shader::op` adds the remainder (t244) for opcodes 139/140/78/79.
+  - The three `(12 | u, stride)` StructuredBuffer handles (load, store, atomic) are reached only when
+    that conversion did not happen. With a used entry it always happens; without one, stride = 0 and
+    the path returns "a structured buffer of unknown stride". So they are dead. The fourth (a size
+    query nothing reads) is dropped.
+  - **What reads a buffer slot's own view: typed accesses only** (kind 10 `bufferLoad`/`bufferStore`:
+    `buffer_load/store_format_*` and `tbuffer_load_format_*` by index, and the typed size query).
+    Image instructions use texture kinds 1-7 only. Byte and 16-bit accesses go raw. Scalar loads go
+    raw through the twin. Constant buffers read per lane go raw through the twin (port 5).
+  - "expected Structured of 4, found typed of 4" readers: an untyped idxen reader with stride 4 on a
+    typed title view. It reads bytes i x 4 through the twin, the typed view's raw twin, so it reads the
+    typed elements' bytes. Correct for 32-bit formats; the contract now accepts it.
+- **The fix (gfx, lib.rs, four view makers: slots 18 and 19, the at-address slots 70 and 71):**
+  `structured_on_host_raw(format, stride, raw)` is true for a title view that `title_buffer_form` makes
+  structured (a stride that is not its format's size; typed where they agree, so typed views are not
+  touched). Such a view goes down the raw path the off-line views already took: its own host view is
+  the raw view of its bytes, its remainder is set, and it has no twin (the twin run points at its own
+  slot). It costs no extra slot. Counter: "engine-run structured buffer views made raw in their own
+  host slot". `VICTORY_STRUCTURED_TWINS=1` brings the old form back for a bisect.
+- **(2) Typed title views** keep their typed view (typed readers) and a raw twin (raw readers). gfx
+  cannot tell at view time whether any program will read a slot raw, so every typed buffer view gets a
+  twin. How many in run7: **not in the log**. Twins were not counted by kind, and the facts table is not
+  written out. The next run tells it directly: with this change "host slots given to raw twins" counts
+  typed views' twins only, and "raw twin host slots given back" counts the returns. Whether they fit:
+  live twins are now at most the slots holding a typed buffer view at once, not every slot that ever
+  held one. With give-back and the 124,907 persistent slots, the 432,722 slots below the ring are left
+  for them. Inferred to fit unless typed buffer views fill more than about 430k slots at one time.
+- **(3) No more "last slot shared", by giving back what is dead (views.rs):** a host slot's twin is
+  given back when the slot gets a view that needs none (raw, structured, texture, null). The spare
+  list stamps each with the present it was freed at, and `take_slot` hands one out again only
+  `SPARE_AFTER` = 3 presents later: the X-715 rule, a ring chunk is reused once its last submission's
+  fence passed, about two frames. Both new twins and new persistent game slots take spares before the
+  counter. What counts as live: a game slot outside the ring (persistent: the game may read it any
+  time; never given back), a ring host slot (fixed, folded), and a twin while its slot's view is a
+  typed buffer view. Not given back yet: persistent game slots whose view the game overwrote with a
+  null or texture view (they stay live: the game may read them). The stop remains as a named stop
+  should live slots really exceed the cap.
+- **(4) The card's view heap above 1,000,000:** the 3080 itself answers OPTIONS19
+  MaxViewDescriptorHeapSize = **1,000,000** (run7.log: "the card allows a view heap of 1000000 slots
+  (OPTIONS19 answered)"). gfx honours what the card says. The probe of what the driver really makes is
+  an ignored card test:
+
+      cargo test --profile diag -p gfx --offline --lib -- card_view_heap_sizes --ignored --nocapture
+
+  with `VICTORY_CARD=1` set in the environment. It prints OPTIONS19's answer and "made"/"refused" for
+  1,000,000; 1,048,576; 1,310,720; 1,500,000 and 2,097,152 slots on adapter 0. If the driver makes more
+  than it says, `host_slots_on` would have to trust a probe over OPTIONS19 (today: OPTIONS19 when
+  answered).
+- **Tests (WARP, gfx suite):** `buffer_views_in_the_programs_form`, rewritten for the new form:
+  - structured slots 0, 3, 4 and 5 have twin = own slot and no twin facts; the typed slot 1 keeps its
+    twin;
+  - a 28-byte structured UAV at byte 28 (remainder 12, the run6 bounds form) is read by element (word
+    22 at element 2 + 4 bytes, word 7 at element 0) and written and read back (0xABCD at element 3),
+    through its own slot as bytes, the way the translated programs address it;
+  - a typed view's twin is given back when a structured view replaces it, not taken within 3 presents,
+    and taken (the same host slot) 3 presents later;
+  - the contract checks: [0, 0, 1].
+  - `card_view_heap_sizes` (ignored, card).
+- **Lines changed in gfx:** lib.rs (`structured_on_host_raw` plus the four makers' `if engine::on()`
+  lines), views.rs (`spare`, `take_slot`, `give_back`, the twin's give-back in `twin()`,
+  `host_slot`'s take), engine/contract.rs (`form_ok` for Raw and Structured), tests.rs (the test above
+  and the card probe). No xlate change, so no cache bump: the translated programs are the same.
+- Not done: option (2)'s writer-input diag from F10 (not cheap: it needs the writers' table views at a
+  HUGE call). Run 8's counters will say whether the particle stop survives the heap fix.
+
+## F10. A held: the translator already reads structured views through the raw twin, and run6 shows no stride mismatch
+- **F9's mechanism was wrong for structured reads (corrected, verified):** xlate's `buffer()` lowering
+  (emit/lower.rs, "A structured buffer by its used-resource entry's stride: raw bytes too") already turns
+  every untyped idxen access (loads, stores, and buffer_atomic_* -> `atomicBinOp`/`atomicCompareExchange`
+  on a RWByteAddressBuffer, byte offset in coordinate 0) into a raw access at i x stride + offset. It goes
+  through the slot's **raw twin** (`raw_twin`: index | 2^21, through the slot table's remap), and the
+  twin's **remainder** (t244) is added in `Shader::op` for opcodes 139/140/78/79. 1627's translated DXIL
+  shows it: `createHandleFromHeap` of the twin as ByteAddressBuffer, address `mul i32 %i, 8` + 4 +
+  remainder. So "engine-run buffer views made raw (... the program reads them wrong)" (27,373) concerns the
+  TITLE's own view, which only typed readers (format_*) read. The structured readers of the particle chain
+  never read the title view. F9's link from that counter to run6 does not hold.
+- **What A would still change: the stride source** (census constant `u.stride` -> the slot table's
+  per-slot stride at run time, which gfx already writes for every buffer view: engine.rs `slot_facts`,
+  STRIDES run, bits 0-29, game-slot indexed; xlate already reads it for heap-picked views, `slot_stride`).
+  That matters only where a title view's stride differs from the program's.
+- **run6 says no such case** (verified, run6.log, the contract check, 5,850 pipeline binding sets
+  checked): all 83 "a buffer entry of another form than the program's" lines are "expected Raw, found
+  structured of N" (a raw reader on a structured view: the twin serves it) or "expected Structured of 4,
+  found typed of 4" (same bytes). **Not one is "structured of X, found structured of Y"**, and none names
+  pipelines 1623-1628 or 116/119. So in run6 the census stride equals the title stride wherever checked,
+  and A's stride change reads the same bytes in the particle chain. A typed R32 view on the twin also
+  reads the same 4 bytes a title R32 view does (its line is 4 bytes, `title_first`). **A would not
+  remove the 0x02000001 record.** (A remains the console's semantics and harmless; it is not this stop.)
+- What is left (inferred): the bad count comes from data, not addressing. Writers whose count could be
+  0x80000001..0x80000040 (giving x = 0x02000001): (a) Visibility's min(end - start, cap) with end, start
+  and cap per system: end (structured 4, +0x20) and start (typed +0x140) are written by the update and
+  emit passes, and cap (typed +0xc0) is written by InitFrame only when a flag bit is set (else left
+  alone); (b) 1627's append count (structured 8, byte 4). A system slot whose words were never written
+  this frame holds whatever is there: InitFrame's 0x80000001 bounds sentinel lies in the same family's
+  buffers.
+  The decisive data is Visibility's and 1627's per-system inputs for the stuck system, which neither the
+  ring nor the census holds: their own dispatches are direct, and GBV checks descriptors, not data.
+- **The decision back to you:** (1) build A anyway as the console's semantics (2-3 hours; it will not
+  fix run6), or (2) I build a diag that, at the first DrawBatch indirect call whose words are HUGE, copies
+  64 bytes around each of the writers' per-system inputs (Visibility's +0x20/+0x140/+0xc0, 1627's +0x0,
+  by the views the pass's tables hold), or (3) you read the exe for how the game seeds the per-system
+  count words (the console's GpuParticle init code: a processor write, or a pass we skip). I recommend (2)
+  plus (3) in parallel.
+
+- **921 (run6, x1, "present copy 2" referenced a deleted resource), one paragraph (present.rs read in
+  full, inferred cause):** it fires once, at present 3994, the hang. `show()` records the copy from the
+  game's surface with `typed::<ID3D12Resource>(surface)`, a borrowed pointer with no reference held, then
+  executes in the same call. "Deleted prior to executing" therefore means the surface (or a still's
+  read-back buffer handed to `stills::give`) was freed by another thread between Reset and
+  ExecuteCommandLists. That fits the device hang: the game's own trap at +0x2474606 and the teardown
+  release the game's surfaces while the present thread is inside `show`. The deferred path
+  (`in_order`, which carries the surface as a bare usize across threads, the same hole wider) did not run
+  in run6 (0 deferred presents). The fix is one line: hold a reference for the duration (`let res =
+  typed::<ID3D12Resource>(surface).clone()` in `present_now`, and the same before `in_order`). It is
+  harmless when nothing races. Not built: it is after the hang, so not a cause.
+
+## F9. run6's stop: DrawBatch's record [0x02000001, 1, 1] = a bounds sentinel read as a particle count
+- The chain (run6 game list 520, compute queue, run6.pipeline-uses.tsv + x20 index.tsv, verified):
+  1623 InitFrameCompute, 1624 EmitCounts_AddCountsFromAppend, 1625 UpdateParticles (15 indirect), 1626
+  Visibility, 1627 Emit_AppendGenerateIndirectDispatchArgs, 119 UpdateTotalParticleCount, 116
+  Emit_Static_Sphere (7 indirect), **1628 DrawBatch (15 indirect; the card is in call 24 of 55)**.
+- How the record writers make x. Read in full from the kit listings, verified:
+  - 1627 (55 instructions): for EVERY thread i (no bound), x = (count[i] + 63) >> 6, y = z = 1, stored
+    raw at table +0x20 + 32 i. count[i] = dword at byte 4 of element i of table +0x0 (bind: structured,
+    stride 8).
+  - 1623 InitFrame: per system i < N, records x = (cnt[i] + 63) >> 6 at +0x40 + 32 i, cnt from typed
+    +0xc0. It also **seeds each system's bounds record (stride 28, at +0x80) with 0x7FFFFFFF x 3 (min)
+    and 0x80000001 x 3 (max)**, which UpdateParticles' buffer_atomic_smin/smax then narrow.
+  - 1626 Visibility: per system, count = min(end > start ? end - start : 0, cap) (end: +0x20 structured 4,
+    start: +0x140 typed, cap: +0xc0 typed), LDS-budgeted, x = (count + 63) >> 6 at +0xe0 + 32 i.
+- **0x02000001 = (0x80000001 + 63) >> 6 exactly**: the count read was InitFrame's bounds "max" sentinel
+  (a system with no particles keeps it). A count of -1 would give x = 0, so this is not an underflow.
+  No writer computes such a count from its own inputs. So a count read landed on a bounds word (stride
+  28 struct, offsets 12-20): a view pointing at the wrong bytes. Inferred, by arithmetic.
+- **The class (verified, run6.log counter; code lib.rs ~2100 and `title_first` ~4304):**
+  "gfx: engine-run buffer views made raw (their start off their element's line in the real buffer: the
+  program reads them wrong)" = **27,373 in run6**. A title structured (or typed) view whose byte offset in
+  its real buffer is not a multiple of its stride cannot be a D3D12 structured view (FirstElement counts
+  whole elements). gfx then binds a RAW view at that slot (with a remainder), but the translated program
+  still reads the slot as a StructuredBuffer (index i, offset) and lands on other bytes. The particle
+  buffers have strides 28, 12, 8, 96, 164 and 1420. In the 2,200 MiB pool (PC memory, one buffer) their
+  offsets are rarely multiples of 28 or 12, so this chain is squarely in the class. It fits a sentinel
+  word being read as a count. Inferred link; the counter and the code path are verified.
+- Fix forms, by class (both cover all 27,373, not the particle chain only):
+  - **A, in the translator (xlate)**: read every structured view through its raw twin. Address =
+    remainder + i x stride + offset, with the stride the title's view carries (the console's code takes
+    it from the descriptor too), passed per slot as gfx passes the remainder now. Typed views of R32
+    formats the same way; other typed formats stay on the title view, whose line is the format's size
+    (`title_first`: offset % element size), almost always met.
+    Cost: a few ALU per load. It matches the console's own addressing exactly.
+  - **B, in gfx**: make the structured view legal by giving it its own resource. A placed buffer in
+    the pool's opened heap at a 64 KiB-aligned base A where (offset - A) % stride == 0. One exists within
+    m x 64 KiB before the offset, for stride = 2^a x m with m odd (65,536 is invertible mod odd m), e.g.
+    448 KiB for 28. Cached per (stride, residue). Costs: aliasing placed resources (barriers on the
+    pool's resource do not cover them; it needs null UAV barriers), and it holds only with the pool in
+    PC memory as an opened heap.
+- Test (to write with the chosen form): on WARP, a stride-28 structured UAV at byte offset 28 x k + 12
+  of a buffer, a program writing then reading element i through it. It must read the element and not
+  the raw view's bytes; today's path reads the wrong bytes.
+- **Decision needed:** A is the translator's lowering of structured loads (another lane's code; I can do it
+  if you assign it), B is gfx (mine, but with the aliasing cost). I recommend A: it is the console's own
+  addressing, has no new resources, and removes the 27,373 wrong reads in every pass.
 
 ## F8. F1, F4 and T1 under X-724 (slot 67 built each compute pipeline from the NEXT store program)
 Method: the program the game meant at pipeline N = the stage-7 (cs) row of `run\native-cache-x20\shader\index.tsv`
