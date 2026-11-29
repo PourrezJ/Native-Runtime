@@ -1,29 +1,194 @@
-RUN10 LEAD (INFERRED, PROOF IN PROGRESS, F14 FIRST): the host VIEW RING folds 108 game chunks onto 54 host chunks (game chunk k = host chunk k mod 54); run10 counts 7157 host chunks taken by another game chunk within two presents (105 at present 4259, 1012 at 4262, 4530 at 4266, 7157 at 4267; first at present 4256, the first in-world present; run8 158, run9 12923). Lists in flight then read the other chunk's views: a counter view reads other data. RUN9: HYPOTHESIS KILLED + TEST f74d0b8, WATCH WORKS (F13 FIRST). A typed title view and its raw twin cover the same bytes (code and a WARP test). The watch printed 96 lines in run9 (the log is binary: grep -a). Next run: watch the light-probe chain, keys in F13 (branch lane3/i2-passes, orch 15df64d merged; gfx suite ok three times on f74d0b8: 52 passed, 8 ignored). A1: WRITER FOUND + DIAG READY 8478556, NO FIX YET (F12 FIRST). The record writer and its formula are read, but which input is wrong is not proven from the log; the diag VICTORY_WATCH_PROGRAM prints the inputs at the stall (branch lane3/i2-passes, orch 2c248e5 merged; gfx suite ok three times on 8478556: 52 passed, 8 ignored). Run line in F12.
+WORD VIEWS READY 7706c29 (F15 FIRST): runs 11/13 [0xFC000000, 1, 1] = the light probes' counter read through an R8G8B8A8_UNORM view we made for a title structured view of 4-byte elements: a 0xFF byte became 1.0 = 0x3F800000, times N*N/32 = 8 (N = 16). Such views are now typed R32_UINT (VICTORY_WORD_VIEWS_UNORM=1 = old). Includes RING READY 2f0816b (F14) and the watch at 512 words (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 7706c29: 61 passed, 8 ignored). RING READY 2f0816b (F14 FIRST): the host view ring no longer folds two live game chunks onto one host chunk. A host chunk is given per game chunk at its first use and taken back only once no list that bound it is left recording or on the card. VICTORY_RING_FOLD=1 = the old fold (branch lane3/i2-passes, orch a4821c3 merged; gfx suite ok three times on 2f0816b: 61 passed, 8 ignored). Not proven to be run10's cause: the stopped chain's own chunk had no live partner in the traces; see F14. RUN9: HYPOTHESIS KILLED + TEST f74d0b8, WATCH WORKS (F13 FIRST). A typed title view and its raw twin cover the same bytes (code and a WARP test). The watch printed 96 lines in run9 (the log is binary: grep -a). Next run: watch the light-probe chain, keys in F13 (branch lane3/i2-passes, orch 15df64d merged; gfx suite ok three times on f74d0b8: 52 passed, 8 ignored). A1: WRITER FOUND + DIAG READY 8478556, NO FIX YET (F12 FIRST). The record writer and its formula are read, but which input is wrong is not proven from the log; the diag VICTORY_WATCH_PROGRAM prints the inputs at the stall (branch lane3/i2-passes, orch 2c248e5 merged; gfx suite ok three times on 8478556: 52 passed, 8 ignored). Run line in F12.
 
 # Lane I2 round 3 hand-back (findings first, newest at the top)
 
 Branch `lane3/i2-passes` from `orch` 5710231. Nothing committed yet. Statements are marked verified (read
 here, with where) or inferred.
 
-## F14. Run10 (game list 80, pipeline 587 shadowmask:CS_TraceShadowRays_Checkerboard, [0xBE9A1A9A, 1, 1]): first lead
-- **The writer runs right before the reader, in the same recording (verified, run10.log trace and the
-  console listing 26e6ddb2...):** game list 80 = 579 GenerateShadowMasks_HairOnly, 581
-  GenerateShadowMasks_Checkerboard_NoHair, **583 SetShadowMaskIndirectArgs (1x1x1)**, 587
-  TraceShadowRays (ExecuteIndirect), 583 again, 584 DenoiseShadowMaskLDSPacked (ExecuteIndirect), 923.
-  583 writes only x: **x = (typed element 4 of its table entry 0) / d**, d = 1 or 2 from a cbuffer flag
-  (dword 0x88 of the persistent table's entry at +0x1640). y and z are not written. So a float-looking
-  x means 583's input view read other data, either a counter overwritten or a view pointing elsewhere.
-- **Lead (inferred, being proven from the stall traces now): our host view ring aliases live chunks.**
+## F15. Runs 11/13 (pipeline 255 light probes' GatherVBuffer, [0xFC000000, 1, 1]): a structured view of words made RGBA8_UNORM; fixed (committed 3758a71, watch 7706c29)
+- **(1) The programs (verified, x20 shader\index.tsv; run11.log line 58512, run13.log likewise):**
+  - Pipeline 255 = 28830a0114adcf5aeaf0133efc45bd9f, indirect_light_probes:CS_Primary_GatherVBuffer_WithFar.
+  - Its record's writer is **CS_Primary_GenerateArgs** (0abc99875cae058372e4ef51ce818e71: run11
+    pipeline 252, run13 248). Cut list 213 runs 248 GenerateSchedulerDispatchArgs, 251 Schedule (2
+    indirect calls, both [0, 1, 1]), 252 GenerateArgs, then 255.
+  - GenerateArgs (console listing ee2bb6234a5e660d014d0c88ecd0b34a.lst, 1 thread, read in full) has
+    K = (N x N) >> 5. N is `s_buffer_load_dword` byte **0x588** of the first table's entry +0x280 (entry
+    20, a constant buffer). It reads typed elements 4, 5, 7 and 10 (`buffer_load_format_x`) of the second
+    table's entry 0 (the counters). It writes its record block at the second table's entry 1:
+
+    | Offset | Value | Read by |
+    |---|---|---|
+    | 0 | K x e5 | **GatherVBuffer, +0x4b43fd00** |
+    | 224 | K x e4 | GatherCopy, +0x4b43fde0 (run9's stop) |
+    | 256 | K x e7 | |
+    | 96 | e5 | |
+    | 384 | (e7 + 31) >> 5 | |
+    | 288 | (e5 + 31) >> 5 | |
+    | 320 | (e10 + 31) >> 5 | |
+
+    y and z are always 1. So the record block's base is +0x4b43fd00, and run 5's and run 9's stops were
+    the same writer.
+- **(2) The constant buffer and the "no remainder slot" row (verified, logs):**
+  - Run10's watch (GenerateArgs watched) names entry 20 as title address 0x2633bf00, 2,044 bytes, so
+    byte 0x588 lies inside it. That entry is in the persistent table (a game view-table slot), so it has
+    a remainder slot.
+  - The counters are entry 0 of the ring table: 88 bytes, 22 typed elements, and in run10 elements 4, 5,
+    7 and 10 were 0.
+  - runs 11 and 13 have **no** contract or WENT ON line on GenerateArgs, Schedule or
+    GenerateSchedulerDispatchArgs. On 255 there are only the three BVH-root words (RT off, as F12).
+  - So **lane I1's "no remainder slot" row is not this one** (inferred from the slot being inside the
+    table, and no such line names these programs).
+- **The arithmetic (inferred, exact):** search every N < 65,536 and every counter as a u32, a whole
+  float, or an 8-bit normalised value. The only small, natural answer to K x c = 0xFC000000 is **N =
+  16 (K = 8) with c = 0x3F800000 = 1.0**, which is unorm8(0xFF). N = 32768 with 126 needs a garbage N
+  (script scratch r3\nk.py).
+- **Where a 1.0 comes from (verified in code and on WARP):**
+  - Every engine buffer-view maker (slots 18/19, 70/71) took `title_buffer_form(pc_format(Format),
+    stride)`. `pc_format(UNKNOWN)` is the null view's R8G8B8A8_UNORM stand-in, and its 4 bytes equal a
+    stride of 4. So **a title structured view of 4-byte elements was made typed RGBA8_UNORM**.
+  - Raw readers (through the twin) were right. A typed reader (`buffer_load_format_x` becomes kind-10
+    `bufferLoad` on the slot's own view) got each element's low byte normalised as a float.
+  - On WARP, the old form reads word 7 as **0x3CE0E0E1 = 7/255**. A counter whose low byte is 0xFF reads
+    1.0, and 8 x 1.0's bits = 0xFC000000.
+  - The console reads a structured element whole: a structured descriptor's element is a 32-bit word
+    (inferred from the GFX10 buffer descriptor). Counts with a low byte of 0 read 0.0 = 0, so for many
+    frames the probes silently gathered nothing.
+  - Not proven that this counter's view is UNKNOWN/stride 4: the log does not name the title's view
+    format. The fix's counter and the next run's stop tell.
+- **(4) Fix (lib.rs, `buffer_format` at the 8 calls of the four makers):** a title buffer view with format
+  UNKNOWN and stride 4 is typed **R32_UINT**: the word whole, and a raw twin as every typed view has.
+  - Other strides stay structured (F11: raw in their own slot). Formats the title names stay its own.
+  - Counter: "title structured buffer views of 4-byte elements made typed R32_UINT".
+  - `VICTORY_WORD_VIEWS_UNORM=1` brings the old stand-in back. No xlate change, no cache bump.
+- **Test (WARP):** slot 12 of `buffer_views_in_the_programs_form` is a structured view of 4-byte
+  elements from byte 8, read with a typed load. Element 5 = word 7 = **7**. With
+  `VICTORY_WORD_VIEWS_UNORM=1` the same test fails with 0x3CE0E0E1 (proof that it can fail).
+- **(3) Watch for the next run (widened to 512 words an entry, 7706c29):**
+
+      VICTORY_WATCH_PROGRAM=0abc99875cae058372e4ef51ce818e71,bf2fb1b07e277c4044effbf401eec1b7,58436eebb10ae53d744b6ed2c3f5703a,28830a0114adcf5aeaf0133efc45bd9f
+
+  Read GenerateArgs' "table 0 entry 20" word **354** (N; expect 16 = 0x10) and "table 1 entry 0" words 4,
+  5, 7 and 10 (the counters). If the stop is gone, the word-view counter above 0 says the fix hit.
+- **The ring (orchestrator's second message):** done in F14 as RING READY 2f0816b, which is included
+  here.
+  - The design is per chunk, not per slot. A game chunk gets a host chunk at its first write or bind,
+    and a host chunk is taken back only once no list that bound it is recording or on the card. That
+    hold is our own completion, not the game's token.
+  - `engine.rs table_value` still hands the shader the game's byte offset, and the slot table remaps
+    per slot. `host_table`/`table_start` need contiguity only within one table, and tables stay inside
+    one chunk.
+  - Live chunks at the stops: at least 19 to 23 of 54. Past 54 live, a take waits for the card up to
+    10 s, then a named stop takes the fold's chunk. It never hangs; counters are in F14.
+  - The chunk logic is tested on WARP (`views::ring::tests`). The folded wiring runs first on the card.
+
+## F14. Run10 (game list 80, pipeline 587 shadowmask:CS_TraceShadowRays_Checkerboard, [0xBE9A1A9A, 1, 1]): the host view ring aliased live chunks; fixed (committed 2f0816b)
+- **(2) The writer runs right before the reader, in the same recording (verified: run10.log line
+  58815, "signal 8658: list game list 80 ran pipelines 579, 581, 583, 587 (1 indirect), 583, 584 (1
+  indirect), 923"; console listing 26e6ddb25c6d348678f236cecd7a6212.lst):**
+  - Game list 80 runs 579 GenerateShadowMasks_HairOnly (320x180), 581
+    GenerateShadowMasks_Checkerboard_NoHair (320x180), **583 SetShadowMaskIndirectArgs (1x1x1)**, then
+    587 TraceShadowRays (ExecuteIndirect). Then 583 again, 584 DenoiseShadowMaskLDSPacked
+    (ExecuteIndirect) and 923.
+  - 583 writes only x: **x = (typed element 4 of its table entry 0) / d**. d is 1 or 2 from a cbuffer
+    flag (dword 0x88 of the persistent table's entry at +0x1640). y and z are not written. With s6 != 0
+    it also copies element 5 to its entry 1.
+  - So a float-looking x means **583's input read other data**: the counter's bytes overwritten, or
+    the counter's view pointing elsewhere. The record is not stale: 583 rewrites x in the same
+    recording.
+  - The table handles come from the call trace of list object 0x22764dc1090 (line 48633). A trace is
+    the list's latest recording, printed the same under every signal that names the list (8658,
+    8661, 8667, 8671). So its handles are the pass's tables but not pinned to 8658's recording.
+  - The call trace does not record barriers or console flushes (only binds, draws, dispatches and
+    indirects), so the log cannot show a barrier between 581/583/587. Lane W's side.
+- **(1) Where the bytes live (verified as far as the log goes):**
+  - The record (+0x1a889fd0 of the argument buffer) is in the custom heap with processor pages
+    (run10.indirect.tsv, site +0x248cbc1: the pool in PC memory).
+  - 583's tables are in the **game's view ring**: parameter 1 at game slots 894,633-894,710, game
+    ring chunk 65. Parameter 0 is persistent (slot 328,264).
+  - The table entry naming the counter lives in host ring chunk 11 (65 mod 54 under the fold). The
+    counter's own address is not in the log: 583 was not watched. Watch key for the next run:
+    7334bda151abb113e80b8be963675504 (583); 579 ee48bcb1aac85b7a51a61c237a4e104b, 581
+    b690dcdb564a9e2589e317b5f33c6962.
+- **The class found: our host view ring put two live game chunks in one host chunk (verified).**
   - views.rs `set_view_ring`: the game ring is 108 chunks of 8,192 slots and the host ring 54 (the
-    3080's 1,000,000 slots). Game chunk k = host chunk k mod 54, on the stated assumption that the chunks
-    in flight never share one.
-  - `RING_REUSED_SOON` counts a host chunk taken by another game chunk within two presents: **7157 in
-    run10** (all in the 12 world presents), 12923 in run9, 158 in run8. That is about 50 owner flips
-    per host chunk per present: both game chunks of a pair are written in the same present. A list in
-    flight then reads the other chunk's views (and twins), so any table entry can name another
-    buffer. That gives a different job each run, after a few good frames.
-  - Not game memory: the game recycles its own chunks on its fence (X-715). The fold is ours.
-- Proof (the stall traces' table handles against handles 54 chunks apart) and the fix follow below.
+    3080's 1,000,000). Game chunk k was host chunk k mod 54, on the assumption that the game takes
+    its chunks in ring order.
+  - **The game does not** (X-249, verified in the ledger): it pops its chunks from a free list,
+    taking one marked free or whose fence has completed. Any two chunks can be live at once.
+  - **At every stop, a pair 54 apart was bound by lists the card had not finished** (stall traces'
+    table handles, the first stall report of each run, script in scratch r3\pairs.py):
+    - run10: (18, 72) and (50, 104). Chunk 50 is bound in the stopped signal 8658 (a graphics list,
+      pipelines 1951-2003); 104 in 8661 onwards.
+    - run9: (6, 60).
+    - run8: (23, 77).
+    - Live game chunks at a stop: at least 19 to 23, well under 54. This is a lower bound: traces keep
+      a list's last 256 calls and leave out lists still recording. The wait counter below is the
+      real check of the capacity.
+  - The fold's own counter, "host ring chunks taken by another game chunk within two presents": run8
+    158, run9 12,923, run10 7,157 (105 at present 4259, 1,012 at 4262, 4,530 at 4266, 7,157 at 4267;
+    the first at present 4256, the first in-world present).
+  - What it does: a list in flight reads the other chunk's views (and its twins' remainders and
+    facts). So a table entry can name another buffer, a different pass each run, after a few good
+    frames. That is the run 8-10 shape.
+  - **Not proven for run10's own stop:** chunk 65's partner (11) is bound by no list in the traces,
+    and in run8 the stopped chain's chunks 25-27 have no partner either. Two things the traces cannot
+    show: lists still recording (not in the stall report), and calls past each list's last 256. So
+    this is a real fault at every stop, and the likely cause, not a proven one.
+- **The fix (views/ring.rs new; views.rs; lib.rs call sites):**
+  - In a folded ring, a game ring chunk gets a host chunk at its first use (write or bind) and keeps
+    it. Its 8,192 slot-table entries are written then, under the take lock.
+  - Every table bind (`list_compute_table`, `list_graphics_table`: `views::bound`) holds its host
+    chunk on the game list. The hold is a `Held` in the list's held vector, so it goes when the
+    list's submission completes, or when the list is reset without one. A reset (`views::list_reset`)
+    makes the next recording hold anew.
+  - A host chunk goes to another game chunk only when no hold is left (least recently used first).
+    The game chunk that lost it is marked. A later bind of it before a write is counted and logged:
+    "tables bound in a game ring chunk whose host chunk was taken since its views were written".
+  - With every host chunk held, a take waits for the card (drain, 0.5 ms steps, up to 10 s). Then
+    comes a named stop, and it takes the old fold's chunk. It never hangs.
+  - `VICTORY_RING_FOLD=1` brings the fixed fold back for a bisect.
+  - A bind re-checks after its hold that the chunk is still its game chunk's. If another thread took
+    it in between, the hold goes and the chunk the game chunk has now is held.
+  - A lost chunk stays lost until written. A bind's lookup gives it a chunk but does not clear the
+    mark, so the lost-bind count can fire (test).
+  - Cost: two atomic loads a slot lookup. A bind takes a hold the first time a recording binds a
+    host chunk.
+- **This wiring first runs on the card.** The WARP harness's ring fits its heap whole, so the slot-table
+  fill at a take, the holds and the reset hook run only in a folded ring. Proof that they ran: in the
+  next run, "host ring chunk holds taken by lists" is above 0 and about equal to "holds let go" (less
+  what is still in flight), and the log line "view ring host chunks given per game chunk at its first
+  use" appears.
+- **What the next run should show:**
+  - Counters "host ring chunks given to a game ring chunk at its first use" (about the number of
+    live chunks, then more as the game cycles its 108), "taken from a game chunk no list in flight
+    bound", and "takes that waited for the card" (expected 0).
+  - The old "taken by another game chunk within two presents" now counts only takes of a chunk used
+    within two presents. Those are free by the holds, so they are no longer a fault.
+  - No "whose host chunk was taken since its views were written" lines. That counter can fire: its
+    test shows a bind of a lost chunk leaves it lost.
+  - If the stop is gone, this was it. If it stays at 587, watch 583/579/581 (keys above) and read the
+    counter's words.
+- **Known limits (inferred):**
+  - A list executed again without a reset (2,309 a run, one a present) holds only through its first
+    execution's completion. The second execution is ordered after it on the same queue.
+  - A table address the card reads from memory and not from a bind (none known in the engine path)
+    takes no hold.
+- **(3) Fences from my side:**
+  - The 8,343 "list resets while their last run is on the card" are legal in D3D12: a list can be
+    reset right after its submission with another allocator. Only allocators are fenced. So they are
+    no sign of an early fence.
+  - The game's ring chunks are retired on queue tokens read through fence slot 8 (lane W's 1a). With
+    the fix, our host chunks no longer depend on those tokens: they wait for our own completion of
+    every list that bound them.
+  - Whether slot 8's value can reach a token early is sched.rs's question (lane W).
+- **Tests (WARP):** `views::ring::tests`:
+  - `live_game_chunks_never_share_a_host_chunk`
+  - `a_host_chunk_is_taken_only_once_no_list_holds_it`
+  - `a_reset_list_holds_again`
+  - `a_take_waits_for_the_card_when_every_chunk_is_held`
+
+  The WARP harness's ring fits its heap whole (no fold), so the gfx tests run the identity path
+  unchanged.
 
 ## F13. Run9: the typed view and its twin cover the same bytes; the watch works; the next keys
 - **(1) "No watched program line" (verified, run9.log):** the lines are there: **96** "watched program"

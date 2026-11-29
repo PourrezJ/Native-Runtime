@@ -1,11 +1,14 @@
 # Lane W, round 3d: hand-back (the fences and values the game recycles memory and orders passes on)
 
 **Result:**
-- I found no case where ours lets a reader pass early on a fence or a cell. No code is changed.
-- Branch `lane3/w-fences` (from `orch` a4821c3) has no commits; there is nothing to apply.
+- **In ours (sched.rs, the queue signal, fence slots 8, 9 and 12, the ring) there is no case of a reader passing early.** No code is changed.
+- Branch `lane3/w-fences` (from `orch` a4821c3) has no commits; there is nothing to apply. No suites were run, since nothing changed.
 - Each fence and value below is checked from both halves: what the exe does, and what ours does.
 - An independent check on runs 8, 9 and 10 rules out the cell form: every slot-72 value of those runs is in their logs (§2).
-- **The record shape points elsewhere** (§4). In every run the bad record's y and z are sane and only x is wrong. So the record is written by its producer each time, from an input that holds other data.
+- **Still open on the game's side (not settled this round):**
+  1. **The submit thread's body.** The consumer of the game's submit ring (`DAT_1475df2a8`) is not found by xrefs: it reaches the ring through a pointer. Ours does not depend on it: the game's lists and its Signal go to the real queue in the order the game calls them, inside those calls, as the console's in-order queue takes them (§2 row 1).
+  2. **The allocator of the bad record's buffer.** The dispatch site +0x248cbc1 is in `FUN_14248ca90`, the engine context's indirect dispatch. It reads its arguments from a game buffer object the caller passes (`param_2`: resource at +0x20, offset at +0x14 when flags +0x10 & 0x2040), not from a processor ring. Which allocator owns that buffer, and what it waits for before reuse, depends on the pass that calls it (583/587 in run 10). Not traced this round.
+- **The record shape (§3) has two readings.** In every run only x is wrong; y and z are 1, 1 (8, 41 and 6 in run 8). Lane I2's census reads this site's records at record time as [0, 1, 1]: a record left from an earlier frame has that shape too. So the record is either written by its producer from a bad input, or its word 0 alone was written over in reused memory. Open item 2 is what tells them apart.
 
 No game run, nothing pushed. The exe was read through GhidraMCP on 8089 (force_decompile, get_xrefs_to).
 
@@ -29,6 +32,13 @@ Each statement is marked **[V]** (verified) or **[I]** (inferred).
   - `FUN_1401f6130` retires the chunks with that queue's token (`FUN_144dacec0(byte, wrapper+0x28)`, then `FUN_141f75eb0`).
   - **[V for the shapes; I that the submit thread's job is ExecuteCommandLists then slot 16 Signal(wrapper[2], value): that thread's body is not decompiled this round]**
 - **What the game needs of us:** the queue fence that slot 8 reads must not reach the token before the card has finished every list of that flush.
+- **The queue table** `[0x1468929d0]`, by queue byte, is read by `FUN_144dad000`, `FUN_144dace90` and `FUN_144fb0a50`.
+  - A null entry means "done at once" or token −1.
+  - Entries 1 to 4 are written once in device setup `FUN_142478440` (+0x2478918 … +0x24789b1): one queue wrapper each, made from the queues at [0x1475e7038..0x1475e7050], each step int3-checked. Entry 0 is a static wrapper. `FUN_14248b570` clears them at shutdown.
+  - So no queue's entry is null after a setup that passed. **[V: disassembly and xrefs]**
+- **ExecuteCommandLists2X** (queue slot 35): the kit's arguments 4 and 5, which ours drops, are `D3D12XBOX_FRAME_PIPELINE_TOKEN Token` and `D3D12XBOX_EXECUTE_COMMAND_LIST_FLAGS Flags` (NONE, NO_SWITCH_BUFFER 1, CHAIN_SEGMENTS 2).
+  - None of them signals or waits. **[V: d3d12_xs.h, 21515 and 21673]**
+  - The kit's Signal2X (bottom- and top-of-pipe sync parameters) is a queue slot ours does not answer. **[I that the game never calls it: no stop for it is known; not checked this round]**
 
 ### 1b. The pass cells (X-721, the flags-0 slot 72 and slot 74)
 - **Take:** `FUN_1415de070`, called from `FUN_1415ddfa0`, which makes the object.
@@ -77,6 +87,11 @@ Each statement is marked **[V]** (verified) or **[I]** (inferred).
 - About 25 cells a frame, each its own slot.
 - So this form did not occur in any of the three stalls. **[V: counts from the logs]**
 
+**Also from run 10's counters:**
+- 275 queue waits on cells against 308 cell signals by queues: the pass-cell waits became queue waits.
+- 4,301 waits already true at submit against 4,267 presents: about one a present, which is the frame gate's wait.
+- **[V: counts; I that the 4,301 are the gate's]**
+
 If it is wanted anyway, the console's form is a hook after `FUN_1415de070` in `FUN_1415ddfa0` (obj+0x50 is the cell): a new fence for that cell at 0. I did not build it; it is not needed by these runs.
 
 ## 3. The stall reports, read
@@ -99,12 +114,16 @@ If it is wanted anyway, the console's form is a hook after `FUN_1415de070` in `F
 **Run 8:**
 - Pipeline 384, call 110 of 190, at +0x59c70e80: **[134215680, 8, 1]**, plus calls 109 and 104 with x 134215680 (0x07FFF000) and y 41 and 6.
 
-**Read:** x is wrong while y and z are what the producer writes. So the record is written each time by its producer (583 in run 10 is a 1×1×1 dispatch right before it), from an input that holds other data. Run 8's 0x07FFF000 is 0xFFFE0000 >> 5, a negative count divided into groups. Run 10's x is a float. **[I]**
+**Read, two ways:**
+- **(a) The producer computes x from a bad input.** 583 in run 10 is a 1×1×1 dispatch right before the read. Run 8's 0x07FFF000 is 0xFFFE0000 >> 5, a negative count divided into groups.
+- **(b) Only word 0 was written over.** Run 10's x is a float, which fits other data landing on the record's first word, and y, z = 1, 1 would be left from an earlier frame (the census reads [0, 1, 1] at record time).
+- Which one it is needs the record buffer's owner (open item 2) or the watch in §4. **[I]**
 
 ## 4. Where this points (not my lane's code)
+Reading (b) points at the owner of the record's buffer and what it waits for before reuse (open item 2). Reading (a) points here:
 - The producer reads a count or a value that the 320×180 passes before it (579, 581 in run 10) write or should have cleared.
 - Those are in **the same list**, on one queue. No fence or cell orders them: barriers do.
-- The stall trace does not log barriers: of 17,000 traced calls none is a slot 26 or 146.
+- The stall trace does not log barriers: `trace::What` has no barrier kind, and of 17,000 traced calls none is a slot 26 or 146. **[V]**
 - So whether the game's barriers between 581 → 583 → 587 reached the PC list is not in these logs.
   - gfx passes enhanced buffer barriers through as given (ty 2, `list_enhanced_barriers`).
   - The kit has SYNC_EXECUTE_INDIRECT/ACCESS_INDIRECT_ARGUMENT for the last step.
@@ -117,5 +136,6 @@ If it is wanted anyway, the console's form is a hook after `FUN_1415de070` in `F
 
 ## Files read
 - ours: `gfx/src/sched.rs` (all), `gfx/src/lib.rs` (submit, queue_signal, fence slots 8, 9 and 12, slot 72 and slot 74, enhanced barriers), `mem/src/ring.rs`, `gfx/src/indirect.rs`, `gfx/src/states.rs` (head).
-- exe: `FUN_144dad000`, `FUN_142474880`, `FUN_144dad040`, `FUN_144dad090`, `FUN_144dacec0`, `FUN_144dace90`, `FUN_1401f6130`, `FUN_1450bb280`, `FUN_1401f6330`, `FUN_1415de070`, `FUN_1415ddfa0`, `FUN_1424892d0`, `FUN_1424892b0`, `FUN_1424957a0`.
+- kit: d3d12_xs.h (ExecuteCommandLists2X, Signal2X, the execute flags).
+- exe: `FUN_14248ca90` (the dispatch site), `FUN_142478440` (+0x24788b6…+0x24789e9), `FUN_145eb1e50`, `FUN_144fb0a50`, `FUN_145eb2a00`, `FUN_1450bb250`, `FUN_145335cc0`, `FUN_144dad000`, `FUN_142474880`, `FUN_144dad040`, `FUN_144dad090`, `FUN_144dacec0`, `FUN_144dace90`, `FUN_1401f6130`, `FUN_1450bb280`, `FUN_1401f6330`, `FUN_1415de070`, `FUN_1415ddfa0`, `FUN_1424892d0`, `FUN_1424892b0`, `FUN_1424957a0`.
 - logs: `run10.log` (stall at lines 41557–60291), `run9.log`, `run8.log`, `run9.indirect.tsv`.
