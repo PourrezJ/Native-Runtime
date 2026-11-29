@@ -648,7 +648,7 @@ fn stage(device: &ID3D12Device, staging: &SharedStaging, orphans: &Orphans, len:
 /// texture in any format of the same size: gfx::castable_formats).
 fn make_committed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
     let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    let cast = gfx::castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
+    let cast = gfx::card_castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
     let d1 = D3D12_RESOURCE_DESC1 {
         Dimension: desc.Dimension, Alignment: desc.Alignment, Width: desc.Width, Height: desc.Height, DepthOrArraySize: desc.DepthOrArraySize, MipLevels: desc.MipLevels,
         Format: desc.Format, SampleDesc: desc.SampleDesc, Layout: desc.Layout, Flags: desc.Flags, ..Default::default()
@@ -662,7 +662,7 @@ fn make_committed(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> windows:
 
 fn make_reserved(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> windows::core::Result<ID3D12Resource> {
     let d = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..*desc };
-    let cast = gfx::castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
+    let cast = gfx::card_castable_formats(desc.Format, desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0);
     let dev: ID3D12Device12 = device.cast()?;
     let mut r: Option<ID3D12Resource> = None;
     unsafe { dev.CreateReservedResource2(&d, D3D12_BARRIER_LAYOUT_COMMON, None, None, (!cast.is_empty()).then_some(&cast[..]), &mut r)? };
@@ -1362,7 +1362,7 @@ impl D3dCard {
                 self.small_tiles.take(units, 1)?
             }
         };
-        let cast = gfx::castable_formats(d.Format, false);
+        let cast = gfx::card_castable_formats(d.Format, false);
         let d1 = D3D12_RESOURCE_DESC1 { Dimension: d.Dimension, Alignment: 4096, Width: d.Width, Height: d.Height, DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels, Format: d.Format, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags, ..Default::default() };
         let made = (|| -> windows::core::Result<ID3D12Resource> {
             let dev: ID3D12Device10 = self.device.cast()?;

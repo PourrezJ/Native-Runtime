@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 static FITTED: host::Counter = host::Counter::new("gfx: output sizes the game chose fitted to VICTORY_OUTPUT's lines (its display option at start, its output size at an apply)");
+static SECOND: host::Counter = host::Counter::new("gfx: the settings' second size fitted with the display option (VICTORY_OUTPUT: the front end drawn at the output's size)");
 static SCALED: host::Counter = host::Counter::new("gfx: render scale words set to keep the render at the game's own output's size (VICTORY_OUTPUT)");
 
 /// The game's own scale word (2/3), as the site's instruction writes it.
@@ -92,7 +93,28 @@ pub(crate) unsafe extern "system" fn option(block: usize, settings: usize, _: us
     unsafe {
         *((settings + 0x13c) as *mut u8) = *((block + 0x1e8) as *const u8);
         let (pw, ph) = ((block + 0x204) as *mut u32, (block + 0x208) as *mut u32);
+        // `VICTORY_RATE=<frames a second>` (off unless set): the block's rate word, 30 at start.
+        // Seen in runs only, not read in the exe: at 60 the game sets a frame interval of
+        // 16,667 us (slot 78) where it sets 33,333 at 30.
+        if let Some(n) = std::env::var("VICTORY_RATE").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| (1..=240).contains(n)) {
+            let p = (block + 0x210) as *mut u32;
+            host::log!("gfx: output: the display option's rate word {} set to {n} (VICTORY_RATE)", *p);
+            *p = n;
+        }
+        let was = (*pw, *ph);
         (*pw, *ph) = fitted(*pw, *ph, "display option");
+        // The settings hold a second size, at start the block's own (3840x2160 beside an output
+        // of 1920x1080 in the default settings): the front end is drawn at output x output /
+        // that size, so left at the block's it shrinks the picture twice (a 1080-line output
+        // showed 960x540 in its corner, a 1440-line one 1707x960). It follows the fit.
+        // (exe: X-727's function; what else reads this size is not read: seen in runs only.)
+        let (sw, sh) = ((settings + 0x134) as *mut u32, (settings + 0x138) as *mut u32);
+        if (*sw, *sh) == was && was != (*pw, *ph) {
+            (*sw, *sh) = (*pw, *ph);
+            if SECOND.hit() <= 4 {
+                host::log!("gfx: output: the settings' second size {}x{} fitted too", was.0, was.1);
+            }
+        }
     }
 }
 
@@ -236,10 +258,16 @@ mod tests {
         let word = |v: &[u8], at: usize| u32::from_le_bytes(v[at..at + 4].try_into().unwrap());
         unsafe { option(b, s, 0, 0) };
         assert_eq!((settings[0x13c], word(&block, 0x204), word(&block, 0x208)), (0x5a, 3840, 2160), "off: the site's byte copy only");
+        // The settings' second size as the start has it: the block's own.
+        settings[0x134..0x138].copy_from_slice(&3840u32.to_le_bytes());
+        settings[0x138..0x13c].copy_from_slice(&2160u32.to_le_bytes());
+        unsafe { option(b, s, 0, 0) };
+        assert_eq!((word(&settings, 0x134), word(&settings, 0x138)), (3840, 2160), "off: the second size as it was");
         TEST_SWITCH.with(|t| t.set((1440, false)));
         settings[0x13c] = 0;
         unsafe { option(b, s, 0, 0) };
         assert_eq!((settings[0x13c], word(&block, 0x204), word(&block, 0x208)), (0x5a, 2560, 1440));
+        assert_eq!((word(&settings, 0x134), word(&settings, 0x138)), (2560, 1440), "the second size follows the fit: the front end fills the output");
         // The output size's writer, reached as the host's jump reaches it: the site's export.
         let mut out = [0u32; 2];
         TEST_SIZE_AT.with(|t| t.set(out.as_mut_ptr() as usize));

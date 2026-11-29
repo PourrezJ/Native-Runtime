@@ -550,10 +550,30 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
                 let s = crate::state();
                 (s.pages.section_handle(sec)?, s.pages.section_pages(sec)?)
             };
-            let r = opened(|h| &mut h.sections, sec, || unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) }, pages * crate::PAGE as u64, &dev)?;
+            let r = opened(|h| &mut h.sections, sec, || section_heap(&dev, handle), pages * crate::PAGE as u64, &dev)?;
             Some(at(&r, off, left as u64, pc_class(va)))
         }
     }
+}
+
+static OWN_VIEWS: host::Counter = host::Counter::new("mem: page sections opened for the card through a view of ours kept mapped (Wine: its Direct3D 12 unmaps its own view after the open)");
+
+/// A page section as a heap. On Windows the section itself is opened. Under Wine the Direct3D 12
+/// made on Vulkan opens it by mapping a view, importing that address and unmapping the view at
+/// once: the card's memory is then an unmapped range and the first list that reads it is refused
+/// by the kernel (the device is lost). There a view of ours is mapped, kept for the life of the
+/// process, and opened by its address.
+fn section_heap(dev: &ID3D12Device3, handle: windows::Win32::Foundation::HANDLE) -> windows::core::Result<ID3D12Heap> {
+    if !host::on_wine() {
+        return unsafe { dev.OpenExistingHeapFromFileMapping::<ID3D12Heap>(handle) };
+    }
+    use windows::Win32::System::Memory::{MapViewOfFile, FILE_MAP_ALL_ACCESS};
+    let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, 0) };
+    if view.Value.is_null() {
+        return Err(windows::core::Error::from_thread());
+    }
+    OWN_VIEWS.hit();
+    unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(view.Value) }
 }
 
 static TEXTURE_UNDER_BUFFER: host::Counter = host::Counter::new("mem: buffers asked at an address inside a texture's home (answered with the memory under it, not the texture)");

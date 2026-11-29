@@ -70,7 +70,10 @@ pub(crate) unsafe extern "system" fn enumerate_voices(_this: usize, ctx: *mut c_
     let voices = on_winrt(|| {
         let all = SpeechSynthesizer::AllVoices()?;
         let mut v = Vec::new();
-        for x in &all {
+        // By index, not by the view's iterator: the iterator form unwraps a query for
+        // IIterable, which a view that only counts and gets (Wine's) refuses, a panic.
+        for i in 0..all.Size()? {
+            let x = all.GetAt(i)?;
             v.push((text(x.Description()), text(x.DisplayName()), x.Gender().map_or(0, |g| g.0 as u32), text(x.Id()), text(x.Language())));
         }
         Ok(v)
@@ -132,8 +135,13 @@ fn synthesize(voice: Option<String>, input: String, ssml: bool) -> windows::core
     on_winrt(move || {
         let s = SpeechSynthesizer::new()?;
         if let Some(id) = voice {
-            if let Some(v) = (&SpeechSynthesizer::AllVoices()?).into_iter().find(|v| v.Id().is_ok_and(|x| x.to_string() == id)) {
-                s.SetVoice(&v)?;
+            let all = SpeechSynthesizer::AllVoices()?;
+            for i in 0..all.Size()? {
+                let v = all.GetAt(i)?;
+                if v.Id().is_ok_and(|x| x.to_string() == id) {
+                    s.SetVoice(&v)?;
+                    break;
+                }
             }
         }
         let h = HSTRING::from(input);

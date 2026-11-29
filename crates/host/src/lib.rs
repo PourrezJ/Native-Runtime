@@ -175,6 +175,17 @@ macro_rules! stop {
     }};
 }
 
+/// Whether Windows here is Wine (or Proton): its ntdll exports `wine_get_version`. Asked where a
+/// Direct3D 12 made on Vulkan (vkd3d-proton) needs another call than Windows' own for one thing.
+pub fn on_wine() -> bool {
+    use pe::{GetModuleHandleA, GetProcAddress};
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| unsafe {
+        let m = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+        m != 0 && GetProcAddress(m, b"wine_get_version\0".as_ptr()) != 0
+    })
+}
+
 /// Whether a stop ends the run (`VICTORY_STRICT=1`).
 pub fn strict() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

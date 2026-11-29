@@ -2972,6 +2972,28 @@ mod caps {
         s
     }
 
+    static UNKNOWN: Mutex<Vec<(i32, bool)>> = Mutex::new(Vec::new());
+    static CASTS_DROPPED: host::Counter = host::Counter::new("gfx: formats this card does not know, left out of every castable list (named once each in the log)");
+
+    /// Whether the card knows `f` at all: its format-support question is answered. A Direct3D 12
+    /// made on Vulkan (vkd3d-proton under Wine or Proton) refuses a whole description whose
+    /// castable list names a format it has none for (the XR-bias format). No device yet: yes.
+    pub(super) fn known(f: DXGI_FORMAT) -> bool {
+        let mut g = UNKNOWN.lock().unwrap();
+        if let Some(&(_, k)) = g.iter().find(|(x, _)| *x == f.0) {
+            return k;
+        }
+        let Some(d) = device() else { return true };
+        let mut q = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: f, ..Default::default() };
+        let k = unsafe { d.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &mut q as *mut _ as *mut c_void, std::mem::size_of_val(&q) as u32) }.is_ok();
+        g.push((f.0, k));
+        if !k {
+            CASTS_DROPPED.hit();
+            host::log!("gfx: format {} is not known to this card: left out of every castable list", f.0);
+        }
+        k
+    }
+
     /// Whether the card lets `f` itself have any of `need` (unknown: yes).
     pub(super) fn own(f: DXGI_FORMAT, need: i32) -> bool {
         support1(f) & need != 0
@@ -7085,7 +7107,13 @@ fn casts(d: &D3D12_RESOURCE_DESC1) -> Vec<windows::Win32::Graphics::Dxgi::Common
     if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         return Vec::new();
     }
-    castable_formats(d.Format, d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0)
+    card_castable_formats(d.Format, d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0)
+}
+/// The castable list as it is handed to the card (gfx's own calls and stream's): the size
+/// class's formats the card knows. `castable_formats` stays the class itself, for asking
+/// whether a view's format belongs.
+pub fn card_castable_formats(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, depth: bool) -> Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> {
+    castable_formats(format, depth).into_iter().filter(|&f| caps::known(f)).collect()
 }
 fn cast_ptr(c: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT]) -> *const windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
     if c.is_empty() { std::ptr::null() } else { c.as_ptr() }
