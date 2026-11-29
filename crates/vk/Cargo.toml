@@ -1,0 +1,9 @@
+[package]
+name = "vk"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+# The card through Vulkan: the native Linux back end's first brick (this fork's own direction).
+[dependencies]
+ash = "0.38"

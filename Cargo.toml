@@ -1,12 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/host", "crates/sys", "crates/mem", "crates/gfx", "crates/shader", "crates/rt", "crates/stream", "crates/app", "crates/xlate"]
+members = ["crates/host", "crates/sys", "crates/mem", "crates/gfx", "crates/shader", "crates/rt", "crates/stream", "crates/app", "crates/xlate", "crates/vk"]
 
 [workspace.package]
 edition = "2021"
 publish = false
 
 # The whole allowed third-party list. Ask the orchestrator before adding to it.
+# (This fork, branch linux-native: `ash`, the Vulkan bindings, is added for crates/vk alone.)
 [workspace.dependencies]
 windows = "0.62.2"
 host = { path = "crates/host" }
