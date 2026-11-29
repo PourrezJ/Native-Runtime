@@ -10,9 +10,10 @@
 //! put on it; and what stands behind an object on the card: the process's Vulkan card behind
 //! a device and an adapter, a heap's memory, a buffer or a texture in it (`card.rs`), a
 //! descriptor heap's records (`descriptors.rs`), a fence, a queue's thread, an allocator's
-//! pool and a list's recording (`work.rs`), a swap chain's window surface (`swap.rs`). Root
-//! signatures, pipelines, command signatures, query heaps, pipeline libraries and outputs are
-//! records only: nothing makes one yet.
+//! pool and a list's recording (`work.rs`), a swap chain's window surface (`swap.rs`), a root
+//! signature's description (`roots.rs`), a command signature's (`signatures.rs`), a query heap's
+//! Vulkan query pool (`queries.rs`), a blob's bytes. Pipelines, pipeline libraries and outputs
+//! are records only: nothing makes one yet.
 
 use crate::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT};
 use crate::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_HEAP_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_QUERY_HEAP_DESC, D3D12_RESOURCE_DESC, ID3D12Device};
@@ -37,9 +38,10 @@ pub(crate) enum Kind {
     /// A descriptor heap, as described at its creation, and its slots' records.
     DescriptorHeap { device: ID3D12Device, desc: D3D12_DESCRIPTOR_HEAP_DESC, slots: crate::descriptors::Slots },
     Fence { device: ID3D12Device, fence: crate::work::Fence },
-    /// A root signature and a pipeline state: nothing makes either yet (CreateRootSignature and
-    /// CreateGraphicsPipelineState are not written over Vulkan), so they hold only their device.
-    RootSignature { device: ID3D12Device },
+    /// A root signature: what its serialized bytes say (`crate::roots`), and those bytes.
+    RootSignature { device: ID3D12Device, signature: crate::roots::Signature, bytes: Box<[u8]> },
+    /// A pipeline state: nothing makes one yet (no program can run over Vulkan), so it holds
+    /// only its device.
     PipelineState { device: ID3D12Device },
     /// A command queue, as described at its creation, and the thread that runs its calls
     /// (None: a record made by this crate's tests).
@@ -49,9 +51,11 @@ pub(crate) enum Kind {
     /// crate's tests).
     CommandAllocator { device: ID3D12Device, list_type: D3D12_COMMAND_LIST_TYPE, pool: crate::work::Allocator },
     CommandList { device: ID3D12Device, list_type: D3D12_COMMAND_LIST_TYPE, list: Option<crate::work::List> },
-    CommandSignature { device: ID3D12Device },
-    /// A query heap, as described at its creation.
-    QueryHeap { device: ID3D12Device, desc: D3D12_QUERY_HEAP_DESC },
+    /// A command signature, as described and checked at its creation (`crate::signatures`).
+    CommandSignature { device: ID3D12Device, signature: crate::signatures::Signature },
+    /// A query heap, as described at its creation, and its Vulkan query pool (None: a record
+    /// made by this crate's tests).
+    QueryHeap { device: ID3D12Device, desc: D3D12_QUERY_HEAP_DESC, pool: Option<crate::queries::Pool> },
     PipelineLibrary { device: ID3D12Device },
     Factory,
     /// An adapter: the process's card, and the events registered on it for a change of the
@@ -63,6 +67,11 @@ pub(crate) enum Kind {
     /// The audio endpoint enumerator (`IMMDeviceEnumerator`): it holds nothing, since no
     /// endpoint is known to it yet (sound output is not written for Linux).
     AudioEndpoints,
+    /// A block of bytes a serializer made (`ID3DBlob`).
+    Blob { bytes: crate::Win32::Graphics::Direct3D::Bytes },
+    /// The readers of a serialized root signature: the 1.0 one and the versioned one.
+    RootSignatureReader { reader: crate::roots::Reader },
+    VersionedRootSignatureReader { reader: crate::roots::Reader },
 }
 
 /// What is kept on an object under an identifier (SetPrivateData, SetPrivateDataInterface).
@@ -117,9 +126,9 @@ impl Object {
     /// The device a child object was made by; None for a device itself and for DXGI's objects.
     pub(crate) fn device(&self) -> Option<&ID3D12Device> {
         match &self.kind {
-            Kind::Heap { device, .. } | Kind::Resource { device, .. } | Kind::DescriptorHeap { device, .. } | Kind::Fence { device, .. } | Kind::RootSignature { device } | Kind::PipelineState { device } => Some(device),
-            Kind::CommandQueue { device, .. } | Kind::CommandAllocator { device, .. } | Kind::CommandList { device, .. } | Kind::CommandSignature { device } | Kind::QueryHeap { device, .. } | Kind::PipelineLibrary { device } => Some(device),
-            Kind::Device { .. } | Kind::Factory | Kind::Adapter { .. } | Kind::Output | Kind::SwapChain { .. } | Kind::AudioEndpoints => None,
+            Kind::Heap { device, .. } | Kind::Resource { device, .. } | Kind::DescriptorHeap { device, .. } | Kind::Fence { device, .. } | Kind::RootSignature { device, .. } | Kind::PipelineState { device } => Some(device),
+            Kind::CommandQueue { device, .. } | Kind::CommandAllocator { device, .. } | Kind::CommandList { device, .. } | Kind::CommandSignature { device, .. } | Kind::QueryHeap { device, .. } | Kind::PipelineLibrary { device } => Some(device),
+            Kind::Device { .. } | Kind::Factory | Kind::Adapter { .. } | Kind::Output | Kind::SwapChain { .. } | Kind::AudioEndpoints | Kind::Blob { .. } | Kind::RootSignatureReader { .. } | Kind::VersionedRootSignatureReader { .. } => None,
         }
     }
 
@@ -189,6 +198,9 @@ impl std::fmt::Debug for Object {
             Kind::Output => "output",
             Kind::SwapChain { .. } => "swap chain",
             Kind::AudioEndpoints => "audio endpoint enumerator",
+            Kind::Blob { .. } => "blob",
+            Kind::RootSignatureReader { .. } => "root signature deserializer",
+            Kind::VersionedRootSignatureReader { .. } => "versioned root signature deserializer",
         };
         match self.name() {
             name if name.is_empty() => write!(f, "{kind} at {:p}", self),
@@ -283,7 +295,7 @@ unsafe extern "system" fn query_interface(this: *mut c_void, iid: *const GUID, o
     let iid = unsafe { *iid };
     let known = iid == IUnknown::IID || {
         use crate::Win32::{Graphics::{Direct3D12, Dxgi}, Media::Audio};
-        Direct3D12::ANSWERS.iter().chain(Direct3D12::ANSWERS_MORE).chain(Dxgi::ANSWERS).chain(Dxgi::ANSWERS_MORE).chain(Audio::ANSWERS)
+        Direct3D12::ANSWERS.iter().chain(Direct3D12::ANSWERS_MORE).chain(Direct3D12::ANSWERS_READERS).chain(crate::Win32::Graphics::Direct3D::ANSWERS).chain(Dxgi::ANSWERS).chain(Dxgi::ANSWERS_MORE).chain(Audio::ANSWERS)
     }
     .any(|(i, answers)| *i == iid && answers(&object.kind));
     unsafe {
@@ -299,7 +311,7 @@ unsafe extern "system" fn query_interface(this: *mut c_void, iid: *const GUID, o
 }
 /// AddRef: one more reference; the answer is the count after it (a figure for diagnosis, as
 /// COM says: another thread may have changed it already).
-unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+pub(crate) unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
     unsafe {
         Arc::increment_strong_count(this as *const Object);
         let a = std::mem::ManuallyDrop::new(Arc::from_raw(this as *const Object));
@@ -308,13 +320,48 @@ unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
 }
 /// Release: one reference given back; the answer is the count left, and at 0 the object is
 /// destroyed (its private references given back, its children's hold on their device let go).
-unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+pub(crate) unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     unsafe {
         let a = Arc::from_raw(this as *const Object);
         let left = Arc::strong_count(&a) as u32 - 1;
         drop(a);
         left
     }
+}
+
+/// The root's three functions in Windows' own calling convention, for the tables of the
+/// objects that code built for Windows calls itself (a blob and a root-signature reader, handed
+/// to the game): on Linux the other tables' "system" convention is this system's, which is not
+/// the one that code calls with. (Rust code reaches these objects by their methods, and
+/// `IUnknown`'s count of one of ours goes straight to `add_ref` and `release`.)
+#[repr(C)]
+#[doc(hidden)]
+pub struct IUnknown_Vtbl_Windows {
+    pub QueryInterface: unsafe extern "win64" fn(this: *mut c_void, iid: *const GUID, interface: *mut *mut c_void) -> HRESULT,
+    pub AddRef: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+    pub Release: unsafe extern "win64" fn(this: *mut c_void) -> u32,
+}
+impl IUnknown_Vtbl_Windows {
+    pub(crate) const OURS: Self = Self {
+        QueryInterface: {
+            unsafe extern "win64" fn f(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+                unsafe { query_interface(this, iid, out) }
+            }
+            f
+        },
+        AddRef: {
+            unsafe extern "win64" fn f(this: *mut c_void) -> u32 {
+                unsafe { add_ref(this) }
+            }
+            f
+        },
+        Release: {
+            unsafe extern "win64" fn f(this: *mut c_void) -> u32 {
+                unsafe { release(this) }
+            }
+            f
+        },
+    };
 }
 
 /// The table of an object whose interfaces have no slot of their own spelled here (DXGI's

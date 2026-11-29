@@ -317,6 +317,55 @@ pub unsafe extern "win64" fn GetFileAttributesExW(path: *const u16, level: u32, 
         Err(e) => failed(e, Some(&p), 0),
     }
 }
+/// Microsoft's `struct _stat64`: device (u32), inode (u16), mode (u16), links, user, group (i16
+/// each), the device again (u32 at 16), the size (i64 at 24) and three times (seconds since 1970:
+/// access, change of the contents, creation). 56 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Stat64 {
+    pub dev: u32,
+    pub ino: u16,
+    pub mode: u16,
+    pub nlink: i16,
+    pub uid: i16,
+    pub gid: i16,
+    pub rdev: u32,
+    pub size: i64,
+    pub atime: i64,
+    pub mtime: i64,
+    pub ctime: i64,
+}
+const _: () = assert!(std::mem::size_of::<Stat64>() == 56 && std::mem::offset_of!(Stat64, rdev) == 16 && std::mem::offset_of!(Stat64, size) == 24);
+
+/// `_wstat64`: what Microsoft's library says of a file or folder, the path found as the other
+/// calls here find it (`locate`). As that library fills it: the mode is a folder's or a file's,
+/// readable, writable unless read-only, executable for a folder and for a name ending .exe,
+/// .com, .bat or .cmd, the user's bits copied to the group's and the others'; one link; no
+/// user, group or inode (Windows has none to give); the device the file is on; the size; the
+/// times in seconds. -1 with errno ENOENT (2) for a path that names nothing, EINVAL (22) for no
+/// path or no place for the answer.
+#[no_mangle]
+pub unsafe extern "win64" fn _wstat64(path: *const u16, out: *mut Stat64) -> i32 {
+    const ENOENT: i32 = 2;
+    if path.is_null() || out.is_null() {
+        crate::crt::ERRNO.with(|e| e.set(crate::crt::EINVAL));
+        return -1;
+    }
+    let asked = unsafe { crate::wide(path) };
+    let Ok(m) = std::fs::metadata(locate(&asked)) else {
+        crate::crt::ERRNO.with(|e| e.set(ENOENT));
+        return -1;
+    };
+    let lower = asked.to_lowercase();
+    let exec = m.is_dir() || [".exe", ".com", ".bat", ".cmd"].iter().any(|x| lower.ends_with(x));
+    let mut mode: u16 = if m.is_dir() { 0x4000 } else { 0x8000 } | 0x0100 | if m.permissions().readonly() { 0 } else { 0x0080 } | if exec { 0x0040 } else { 0 };
+    mode |= (mode & 0o700) >> 3 | (mode & 0o700) >> 6;
+    let secs = |t: std::io::Result<SystemTime>| t.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+    let created = m.created().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(m.ctime(), |d| d.as_secs() as i64);
+    unsafe { *out = Stat64 { dev: m.dev() as u32, ino: 0, mode, nlink: 1, uid: 0, gid: 0, rdev: m.dev() as u32, size: m.len() as i64, atime: secs(m.accessed()), mtime: secs(m.modified()), ctime: created } };
+    0
+}
+
 /// Only "read only" can be set here; the other attributes have no counterpart and are accepted.
 #[no_mangle]
 pub unsafe extern "win64" fn SetFileAttributesW(path: *const u16, attrs: u32) -> i32 {
@@ -541,6 +590,12 @@ mod tests {
             let mut a = [0u32; 9];
             assert_eq!((GetFileAttributesExW(w(&format!("{d}\\DATA.bin")).as_ptr(), 0, &mut a), a[8]), (1, 11));
             assert!(a[6] > 0x01d0_0000, "a write time of this century");
+            let mut st = Stat64::default();
+            assert_eq!(_wstat64(w(&format!("{d}\\data.BIN")).as_ptr(), &mut st), 0);
+            assert_eq!((st.mode, st.size, st.nlink), (0x81b6, 11, 1), "a file, read and written by all, 11 bytes");
+            assert!(st.mtime > 1_700_000_000);
+            assert_eq!((_wstat64(w(&d).as_ptr(), &mut st), st.mode & 0xf000, st.mode & 0o111), (0, 0x4000, 0o111), "a folder, executable");
+            assert_eq!((_wstat64(w(&format!("{d}\\none")).as_ptr(), &mut st), crate::crt::ERRNO.with(|e| e.get())), (-1, 2));
             assert_eq!((GetFileAttributesW(w(&format!("{d}\\none")).as_ptr()), crate::process::GetLastError()), (INVALID_ATTRIBUTES, 2));
             assert_eq!((GetFileAttributesW(w(&format!("{d}\\no\\none")).as_ptr()), crate::process::GetLastError()), (INVALID_ATTRIBUTES, ERROR_PATH_NOT_FOUND));
             // A listing by pattern, in name order.

@@ -45,12 +45,19 @@ pub fn written() -> &'static [(&'static str, usize)] {
             ("WaitForMultipleObjects", f::WaitForMultipleObjects as *const () as usize),
             ("CreateThread", f::CreateThread as *const () as usize),
             ("ResumeThread", f::ResumeThread as *const () as usize),
+            ("SuspendThread", crate::suspend::SuspendThread as *const () as usize),
+            ("GetThreadContext", crate::suspend::GetThreadContext as *const () as usize),
+            ("CreateToolhelp32Snapshot", f::CreateToolhelp32Snapshot as *const () as usize),
+            ("Thread32First", f::Thread32First as *const () as usize),
+            ("Thread32Next", f::Thread32Next as *const () as usize),
             ("GetExitCodeThread", f::GetExitCodeThread as *const () as usize),
             ("GetThreadId", f::GetThreadId as *const () as usize),
             ("GetProcessTimes", p::GetProcessTimes as *const () as usize),
             ("ReleaseSemaphore", f::ReleaseSemaphore as *const () as usize),
             ("RtlAddFunctionTable", crate::unwind::RtlAddFunctionTable as *const () as usize),
             ("RtlLookupFunctionEntry", crate::unwind::RtlLookupFunctionEntry as *const () as usize),
+            ("RtlVirtualUnwind", crate::unwind::RtlVirtualUnwind as *const () as usize),
+            ("RtlCaptureContext", crate::unwind::RtlCaptureContext as *const () as usize),
             ("InitializeCriticalSection", crate::sync::InitializeCriticalSection as *const () as usize),
             ("InitializeCriticalSectionAndSpinCount", crate::sync::InitializeCriticalSectionAndSpinCount as *const () as usize),
             ("InitializeCriticalSectionEx", crate::sync::InitializeCriticalSectionEx as *const () as usize),
@@ -130,6 +137,13 @@ pub fn written() -> &'static [(&'static str, usize)] {
             ("CoUninitialize", crate::com::CoUninitialize as *const () as usize),
             ("CoTaskMemAlloc", crate::com::CoTaskMemAlloc as *const () as usize),
             ("CoTaskMemFree", crate::com::CoTaskMemFree as *const () as usize),
+            ("CoCreateInstance", crate::com::CoCreateInstance as *const () as usize),
+            ("CoCreateGuid", crate::com::CoCreateGuid as *const () as usize),
+            ("StringFromGUID2", crate::com::StringFromGUID2 as *const () as usize),
+            ("BCryptOpenAlgorithmProvider", crate::system::BCryptOpenAlgorithmProvider as *const () as usize),
+            ("BCryptGenRandom", crate::system::BCryptGenRandom as *const () as usize),
+            ("BCryptCloseAlgorithmProvider", crate::system::BCryptCloseAlgorithmProvider as *const () as usize),
+            ("_wstat64", crate::fs::_wstat64 as *const () as usize),
             ("LoadLibraryW", LoadLibraryW as *const () as usize),
             ("MultiByteToWideChar", crate::text::MultiByteToWideChar as *const () as usize),
             ("WideCharToMultiByte", crate::text::WideCharToMultiByte as *const () as usize),
@@ -142,6 +156,7 @@ pub fn written() -> &'static [(&'static str, usize)] {
             ("LoadLibraryExA", LoadLibraryExA as *const () as usize),
             ("GetModuleHandleW", GetModuleHandleW as *const () as usize),
             ("GetModuleHandleA", GetModuleHandleA as *const () as usize),
+            ("GetModuleHandleExW", GetModuleHandleExW as *const () as usize),
             ("GetProcAddress", GetProcAddress as *const () as usize),
             ("FreeLibrary", FreeLibrary as *const () as usize),
             ("ReadProcessMemory", p::ReadProcessMemory as *const () as usize),
@@ -212,6 +227,28 @@ pub unsafe extern "win64" fn GetModuleHandleW(name: *const u16) -> usize {
 pub unsafe extern "win64" fn GetModuleHandleA(name: *const u8) -> usize {
     if name.is_null() { SELF } else { handle(&unsafe { crate::narrow(name) }) }
 }
+/// GetModuleHandleExW: by name, as GetModuleHandleW (null: the program itself); with
+/// GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4), the library holding an address. A library here
+/// is a name with no memory of its own (this module's text), and the images `host` maps are
+/// named by `host` itself: so no address is in a library of this crate's, and the answer to an
+/// address is Windows' own for one that no module holds: 0, ERROR_MOD_NOT_FOUND, `out` null.
+/// The pin and reference-count flags change nothing (a library here is never unloaded).
+#[no_mangle]
+pub unsafe extern "win64" fn GetModuleHandleExW(flags: u32, name: *const u16, out: *mut usize) -> i32 {
+    const FROM_ADDRESS: u32 = 4;
+    if out.is_null() {
+        crate::fail(crate::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if flags & FROM_ADDRESS != 0 {
+        unsafe { *out = 0 };
+        crate::fail(ERROR_MOD_NOT_FOUND);
+        return 0;
+    }
+    unsafe { *out = GetModuleHandleW(name) };
+    1
+}
+
 #[no_mangle]
 pub unsafe extern "win64" fn FreeLibrary(module: usize) -> i32 {
     is_ours(module) as i32
@@ -254,6 +291,10 @@ mod tests {
             assert_eq!(GetProcAddress(0x1_4000_0000, c"VirtualAlloc".as_ptr() as _), 0, "an image host mapped is not ours");
             assert_eq!((FreeLibrary(k), FreeLibrary(4)), (1, 0));
             assert_eq!(GetModuleHandleW(std::ptr::null()), SELF);
+            // The extended form: by name the same handle; by address none (a library here has no memory).
+            let mut m = 1usize;
+            assert_eq!((GetModuleHandleExW(2, w.as_ptr(), &mut m), m), (1, k));
+            assert_eq!((GetModuleHandleExW(6, GetProcAddress as *const u16, &mut m), m, crate::process::GetLastError()), (0, 0, ERROR_MOD_NOT_FOUND));
         }
     }
     #[test]

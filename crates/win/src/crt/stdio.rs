@@ -336,6 +336,23 @@ unsafe extern "win64" fn vswprintf_s(_options: u64, buf: *mut u16, room: usize, 
     unsafe { into_checked(&text, buf, room) }
 }
 /// At most `max` characters; `max` of all ones cuts to the room and answers -1 when it cut.
+unsafe extern "win64" fn vsnprintf_s(_options: u64, buf: *mut u8, room: usize, max: usize, fmt: *const u8, _locale: usize, args: *const u64) -> i32 {
+    let text = bytes(unsafe { format(&narrow_fmt(fmt), &mut Args(args), false) });
+    if buf.is_null() || room == 0 {
+        ERRNO.with(|e| e.set(EINVAL));
+        return -1;
+    }
+    if text.len() <= max.min(room - 1) {
+        return unsafe { into_checked(&text, buf, room) };
+    }
+    if max == usize::MAX || max < room {
+        let n = max.min(room - 1);
+        unsafe { into_checked(&text[..n], buf, room) };
+        return -1;
+    }
+    unsafe { into_checked(&text, buf, room) }
+}
+/// As `vsnprintf_s`, of wide characters.
 unsafe extern "win64" fn vsnwprintf_s(_options: u64, buf: *mut u16, room: usize, max: usize, fmt: *const u16, _locale: usize, args: *const u64) -> i32 {
     let text = unsafe { format(&wide_fmt(fmt), &mut Args(args), true) };
     if buf.is_null() || room == 0 {
@@ -496,7 +513,7 @@ pub(super) fn written() -> Vec<(&'static str, usize)> {
         "fgetpos" = fgetpos, "fsetpos" = fsetpos, "setvbuf" = setvbuf, "_get_stream_buffer_pointers" = get_stream_buffer_pointers,
         "_lock_file" = lock_file, "_unlock_file" = unlock_file, "__p__commode" = p_commode, "_set_fmode" = set_fmode,
         "__stdio_common_vsprintf" = vsprintf, "__stdio_common_vsprintf_s" = vsprintf_s, "__stdio_common_vswprintf" = vswprintf,
-        "__stdio_common_vswprintf_s" = vswprintf_s, "__stdio_common_vsnwprintf_s" = vsnwprintf_s, "__stdio_common_vfprintf" = vfprintf,
+        "__stdio_common_vswprintf_s" = vswprintf_s, "__stdio_common_vsnwprintf_s" = vsnwprintf_s, "__stdio_common_vsnprintf_s" = vsnprintf_s, "__stdio_common_vfprintf" = vfprintf,
         "__stdio_common_vfwprintf" = vfwprintf, "__stdio_common_vsscanf" = vsscanf, "__stdio_common_vswscanf" = vswscanf,
         "__pctype_func" = pctype_func, "___lc_codepage_func" = lc_codepage_func, "___lc_collate_cp_func" = lc_codepage_func,
         "___mb_cur_max_func" = mb_cur_max_func, "___lc_locale_name_func" = lc_locale_name_func, "setlocale" = setlocale,

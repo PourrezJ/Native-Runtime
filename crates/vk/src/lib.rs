@@ -61,6 +61,9 @@ pub struct Card {
     surface: Option<(ash::khr::surface::Instance, ash::khr::xlib_surface::Instance)>,
     /// VK_KHR_swapchain, when the card has it (and surfaces can be made): pictures can be shown.
     swapchain: Option<ash::khr::swapchain::Device>,
+    /// VK_EXT_calibrated_timestamps, when the card has it with the device's and the monotonic
+    /// clock's domains: the two clocks read at one moment (`calibrated`).
+    calibration: Option<ash::ext::calibrated_timestamps::Device>,
     /// Bytes allocated through `allocate_type` and `import_host` and not yet given to `free`,
     /// by heap: what `budget` says is in use on a card that cannot say it itself.
     in_use: [AtomicU64; vk::MAX_MEMORY_HEAPS],
@@ -123,6 +126,18 @@ pub struct Facts {
     pub max_set_samplers: u32,
     /// The largest anisotropy a sampler may ask (maxSamplerAnisotropy).
     pub max_sampler_anisotropy: f32,
+    /// Timestamps: how many of a timestamp's bits the queue writes (its family's
+    /// timestampValidBits; 0: the queue keeps none), and the nanoseconds one tick is
+    /// (timestampPeriod).
+    pub timestamp_bits: u32,
+    pub timestamp_period: f32,
+    /// Occlusion queries that count samples exactly (occlusionQueryPrecise; enabled on the
+    /// device when true). Without it a query may only say whether any sample passed.
+    pub occlusion_query_precise: bool,
+    /// The card's timestamps can be read together with the processor's monotonic clock
+    /// (VK_EXT_calibrated_timestamps, with both the device and CLOCK_MONOTONIC domains;
+    /// enabled on the device when true).
+    pub calibrated_timestamps: bool,
 }
 
 /// A window's swap chain: the pictures the system shows, their format and size, and whether
@@ -220,6 +235,12 @@ impl Card {
         let placed_named = has(ash::khr::map_memory2::NAME) && has(ash::ext::map_memory_placed::NAME);
         let (mesh_named, host_named) = (has(ash::ext::mesh_shader::NAME), has(ash::ext::external_memory_host::NAME));
         let (accel_named, pipeline_named, query_named) = (has(ash::khr::acceleration_structure::NAME), has(ash::khr::ray_tracing_pipeline::NAME), has(ash::khr::ray_query::NAME));
+        // The card's clock and the processor's monotonic one read together: the extension, and
+        // both domains among those it calibrates.
+        let calibrated_named = has(ash::ext::calibrated_timestamps::NAME) && {
+            let domains = unsafe { ash::ext::calibrated_timestamps::Instance::new(&entry, &instance).get_physical_device_calibrateable_time_domains(physical) }.unwrap_or_default();
+            domains.contains(&vk::TimeDomainEXT::DEVICE) && domains.contains(&vk::TimeDomainEXT::CLOCK_MONOTONIC)
+        };
 
         // What the card can do: each structure is asked only where the card knows it (its
         // version, or the extension that defines it).
@@ -322,20 +343,25 @@ impl Card {
             max_set_storage_buffers: p12.max_descriptor_set_update_after_bind_storage_buffers,
             max_set_samplers: p12.max_descriptor_set_update_after_bind_samplers,
             max_sampler_anisotropy: props.limits.max_sampler_anisotropy,
+            timestamp_bits: families[family as usize].timestamp_valid_bits,
+            timestamp_period: props.limits.timestamp_period,
+            occlusion_query_precise: on(core.occlusion_query_precise),
+            calibrated_timestamps: calibrated_named,
         };
 
         // What is turned on: placed mappings (with the unmap that leaves the range reserved),
         // buffers' card addresses, the heaps' budget and the import of processor memory, each
         // where the card has it; BC-compressed pictures (a picture of such a format cannot be
-        // made without the feature on); and the swap chain. Nothing else yet: no call that
-        // would use more is written.
+        // made without the feature on); exact occlusion counts and the calibrated clocks, for
+        // Direct3D's queries; and the swap chain. Nothing else yet: no call that would use
+        // more is written.
         let placed = placed_named && on(placed_has.memory_map_placed) && on(placed_has.memory_unmap_reserve);
         let budget = has(ash::ext::memory_budget::NAME);
         let mut names = Vec::new();
         let mut placed_features = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default().memory_map_placed(true).memory_unmap_reserve(true);
         let mut on12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0])];
-        let features = vk::PhysicalDeviceFeatures::default().texture_compression_bc(on(facts.core.texture_compression_bc));
+        let features = vk::PhysicalDeviceFeatures::default().texture_compression_bc(on(facts.core.texture_compression_bc)).occlusion_query_precise(facts.occlusion_query_precise);
         let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&features);
         let swapchain_named = surface_named && has(ash::khr::swapchain::NAME);
         if swapchain_named {
@@ -354,6 +380,9 @@ impl Card {
         if host_named {
             names.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
+        if calibrated_named {
+            names.push(ash::ext::calibrated_timestamps::NAME.as_ptr());
+        }
         let info = info.enabled_extension_names(&names);
         let device = said("the device", unsafe { instance.create_device(physical, &info, None) })?;
         let queue = unsafe { device.get_device_queue(family, 0) };
@@ -363,7 +392,8 @@ impl Card {
         let host = host_named.then(|| (ash::ext::external_memory_host::Device::new(&instance, &device), host_props.min_imported_host_pointer_alignment.max(1)));
         let surface = surface_named.then(|| (ash::khr::surface::Instance::new(&entry, &instance), ash::khr::xlib_surface::Instance::new(&entry, &instance)));
         let swapchain = swapchain_named.then(|| ash::khr::swapchain::Device::new(&instance, &device));
-        let mut card = Card { surface, swapchain, queue_lock: std::sync::Mutex::new(()), _entry: entry, instance, physical, device, queue, family, memory, name: cards[i].0.clone(), placed, placed_alignment, facts, host, budget, buffer_types: 0, in_use: Default::default() };
+        let calibration = calibrated_named.then(|| ash::ext::calibrated_timestamps::Device::new(&instance, &device));
+        let mut card = Card { surface, swapchain, calibration, queue_lock: std::sync::Mutex::new(()), _entry: entry, instance, physical, device, queue, family, memory, name: cards[i].0.clone(), placed, placed_alignment, facts, host, budget, buffer_types: 0, in_use: Default::default() };
         // The memory types a buffer of ours may live in: asked once, of a buffer of one page.
         let (probe, needs) = card.buffer(4096, false)?;
         unsafe { card.device.destroy_buffer(probe, None) };
@@ -753,6 +783,19 @@ impl Card {
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(Shown::OutOfDate),
             Err(e) => Err(format!("vk: the present: {e:?}")),
         }
+    }
+
+    /// The card's clock and the processor's monotonic clock (CLOCK_MONOTONIC) read at one
+    /// moment: (card ticks, as `vkCmdWriteTimestamp` writes them; nanoseconds of the monotonic
+    /// clock; how far apart the two reads may be, in nanoseconds). An error when the card cannot
+    /// calibrate the two (VK_EXT_calibrated_timestamps with both domains).
+    pub fn calibrated(&self) -> Res<(u64, u64, u64)> {
+        let Some(c) = &self.calibration else {
+            return Err(format!("vk: {} cannot read its clock together with the monotonic clock (VK_EXT_calibrated_timestamps with the device and CLOCK_MONOTONIC domains)", self.name));
+        };
+        let info = [vk::CalibratedTimestampInfoEXT::default().time_domain(vk::TimeDomainEXT::DEVICE), vk::CalibratedTimestampInfoEXT::default().time_domain(vk::TimeDomainEXT::CLOCK_MONOTONIC)];
+        let (t, deviation) = said("the calibrated clocks", unsafe { c.get_calibrated_timestamps(&info) })?;
+        Ok((t[0], t[1], deviation))
     }
 
     /// Record with `record`, submit, and wait until the card is done.

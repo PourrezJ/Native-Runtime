@@ -16,13 +16,14 @@ extern "C" {
     fn _exit(code: i32) -> !;
 }
 
-/// `struct sigaction` on x86-64 Linux: the handler, the flags, the restorer, the mask.
+/// The C library's `struct sigaction` on x86-64 Linux: the handler, the mask of signals held
+/// while it runs, the flags, the restorer.
 #[repr(C)]
 struct Action {
     handler: usize,
+    mask: [u64; 16],
     flags: u64,
     restorer: usize,
-    mask: [u64; 16],
 }
 const SA_SIGINFO: u64 = 4;
 const SA_ONSTACK: u64 = 0x0800_0000;
@@ -42,6 +43,59 @@ pub fn place(at: usize) -> String {
     }
 }
 
+/// The fault's first line, built in a buffer on the stack: "FAULT signal <n> at <rip> touching
+/// <address> rsp <rsp> thread <id>", numbers in hexadecimal but the signal and the thread.
+unsafe fn first_line(signal: i32, rip: usize, touched: usize, rsp: usize) {
+    let mut buf = [0u8; 160];
+    let mut n = 0;
+    let mut put = |s: &[u8]| {
+        for &b in s {
+            if n < buf.len() {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+    };
+    let hex = |v: usize| {
+        let mut d = [0u8; 18];
+        d[0] = b'0';
+        d[1] = b'x';
+        for i in 0..16 {
+            let x = (v >> (60 - 4 * i)) & 15;
+            d[2 + i] = if x < 10 { b'0' + x as u8 } else { b'a' + x as u8 - 10 };
+        }
+        d
+    };
+    let dec = |v: u64| {
+        let mut d = [b' '; 20];
+        let mut v = v;
+        let mut i = 20;
+        loop {
+            i -= 1;
+            d[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        (d, i)
+    };
+    put(b"FAULT signal ");
+    let (d, i) = dec(signal as u64);
+    put(&d[i..]);
+    put(b" at ");
+    put(&hex(rip));
+    put(b" touching ");
+    put(&hex(touched));
+    put(b" rsp ");
+    put(&hex(rsp));
+    put(b" thread ");
+    let (d, i) = dec(unsafe { crate::process::GetCurrentThreadId() } as u64);
+    put(&d[i..]);
+    put(b"\n");
+    unsafe { write(2, buf.as_ptr() as *const c_void, n) };
+}
+
 /// The addresses on a stack that lie in registered functions: the callers, most recent first,
 /// with whatever stale return addresses the frames still hold (no unwind data is applied).
 pub fn callers(stack: &[usize], most: usize) -> Vec<usize> {
@@ -58,6 +112,10 @@ unsafe extern "C" fn caught(signal: i32, info: *const [usize; 4], context: *cons
     // rax, rcx, rsp, rip.
     let r = unsafe { &(&(*context))[5..] };
     let (rsp, rip) = (r[15], r[16]);
+    // First a line made with no allocation and no lock (the report below allocates, and a fault
+    // on an exhausted stack or in the allocator would lose it): the signal, the place, the
+    // address touched, the stack pointer and the thread.
+    unsafe { first_line(signal, rip, (&(*info))[2], rsp) };
     let what = SIGNALS.iter().find(|s| s.0 == signal).map_or("a fault", |s| s.1);
     let mut text = format!("FAULT {what} (signal {signal}) at {}", place(rip));
     if matches!(signal, 7 | 11) {
@@ -114,9 +172,15 @@ pub fn install() {
     }
     enter_thread();
     for (signal, _) in SIGNALS {
-        let a = Action { handler: caught as *const c_void as usize, flags: SA_SIGINFO | SA_ONSTACK | SA_NODEFER, restorer: 0, mask: [0; 16] };
-        unsafe { sigaction(signal, &a, std::ptr::null_mut()) };
+        unsafe { on_signal(signal, caught as *const c_void as usize, SA_SIGINFO | SA_ONSTACK | SA_NODEFER) };
     }
+}
+
+/// `handler` (taking the signal, its information and the interrupted context) installed for
+/// `signal` with `flags`, no other signal held while it runs.
+pub(crate) unsafe fn on_signal(signal: i32, handler: usize, flags: u64) {
+    let a = Action { handler, mask: [0; 16], flags, restorer: 0 };
+    unsafe { sigaction(signal, &a, std::ptr::null_mut()) };
 }
 
 /// A stack for the calling thread's fault handler (64 KiB, kept for the thread's life).

@@ -447,14 +447,26 @@ impl IUnknown {
 }
 
 impl Clone for IUnknown {
+    /// One more reference: for one of this crate's objects straight to its count (some of its
+    /// tables are in Windows' calling convention, `object::IUnknown_Vtbl_Windows`), else
+    /// through the object's own table.
     fn clone(&self) -> Self {
-        unsafe { (Self::table(self.0).AddRef)(self.0.as_ptr()) };
+        if self.ours().is_some() {
+            unsafe { crate::object::add_ref(self.0.as_ptr()) };
+        } else {
+            unsafe { (Self::table(self.0).AddRef)(self.0.as_ptr()) };
+        }
         Self(self.0)
     }
 }
 impl Drop for IUnknown {
+    /// The reference given back, as `clone` takes one.
     fn drop(&mut self) {
-        unsafe { (Self::table(self.0).Release)(self.0.as_ptr()) };
+        if self.ours().is_some() {
+            unsafe { crate::object::release(self.0.as_ptr()) };
+        } else {
+            unsafe { (Self::table(self.0).Release)(self.0.as_ptr()) };
+        }
     }
 }
 impl PartialEq for IUnknown {

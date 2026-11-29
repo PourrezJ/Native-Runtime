@@ -820,6 +820,18 @@ fn settle() {
     pump();
 }
 
+/// DWM_E_COMPOSITIONDISABLED: Windows' answer where no desktop compositor runs.
+const DWM_E_COMPOSITIONDISABLED: i32 = 0x8026_3001u32 as i32;
+
+/// DwmGetCompositionTimingInfo: the desktop compositor's timing (its refresh period, its last
+/// vertical blank, the frames it composed). A Windows window here is an X11 window, and X11 has
+/// no compositor that gives such timing to a client: the answer is Windows' own where no
+/// compositor runs, DWM_E_COMPOSITIONDISABLED, and the caller's record is left as it was.
+#[no_mangle]
+pub unsafe extern "win64" fn DwmGetCompositionTimingInfo(_hwnd: isize, _info: *mut u8) -> i32 {
+    DWM_E_COMPOSITIONDISABLED
+}
+
 /// The functions written here, by their Windows names (`modules::written`).
 pub(crate) fn written() -> Vec<(&'static str, usize)> {
     vec![
@@ -843,6 +855,7 @@ pub(crate) fn written() -> Vec<(&'static str, usize)> {
         ("GetWindowThreadProcessId", GetWindowThreadProcessId as *const () as usize),
         ("EnumWindows", EnumWindows as *const () as usize),
         ("SystemParametersInfoW", SystemParametersInfoW as *const () as usize),
+        ("DwmGetCompositionTimingInfo", DwmGetCompositionTimingInfo as *const () as usize),
     ]
 }
 
@@ -850,6 +863,13 @@ pub(crate) fn written() -> Vec<(&'static str, usize)> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+
+    #[test]
+    fn no_compositor_gives_its_timing() {
+        let mut info = [7u8; 300];
+        assert_eq!(unsafe { DwmGetCompositionTimingInfo(0, info.as_mut_ptr()) }, DWM_E_COMPOSITIONDISABLED);
+        assert!(info.iter().all(|&b| b == 7), "the record is left as it was");
+    }
 
     /// A WNDCLASSEXA for `name` with `proc`, as a program fills one.
     fn class_ex(name: &std::ffi::CStr, proc: Proc) -> [u8; 80] {

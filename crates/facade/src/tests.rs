@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 mod graphics;
+mod state;
 
 const PAGE: usize = 0x1000;
 const LINE: usize = 0x1_0000;
@@ -823,8 +824,8 @@ fn direct3d_objects_keep_their_records_and_say_what_is_not_yet_written() {
         let desc = D3D12_HEAP_DESC { SizeInBytes: 64 << 20, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() }, Alignment: 0x1_0000, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS };
         let buffer = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 64 << 20, Height: 1, DepthOrArraySize: 1, MipLevels: 1, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
         let mut no_res: Option<ID3D12Resource> = None;
-        let e = dev.CreateQueryHeap::<ID3D12QueryHeap>(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 8, NodeMask: 0 }, &mut None).unwrap_err();
-        assert_eq!((e.code(), e.to_string()), (E_NOTIMPL, "ID3D12Device::CreateQueryHeap is not yet written over Vulkan (0x80004001)".to_string()));
+        let e = dev.CreateQueryHeap::<ID3D12QueryHeap>(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE(2), Count: 8, NodeMask: 0 }, &mut None).unwrap_err();
+        assert_eq!((e.code(), e.to_string()), (E_NOTIMPL, "ID3D12Device::CreateQueryHeap of pipeline statistics is not yet written over Vulkan (0x80004001)".to_string()));
         // A derived interface has its bases' methods (the device's, on an ID3D12Device3).
         assert_eq!((dev3.GetAdapterLuid(), dev3.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)), (dev.GetAdapterLuid(), 64));
 
@@ -1157,7 +1158,7 @@ fn a_com_pointer_is_taken_as_iunknown_only() {
 }
 
 #[test]
-fn root_signatures_pipelines_and_the_shader_compiler_are_not_written_and_say_so() {
+fn root_signatures_are_written_and_pipelines_and_the_shader_compiler_say_why_they_are_not() {
     use crate::Win32::Graphics::Direct3D::Dxc::*;
     use crate::Win32::Graphics::Direct3D::ID3DBlob;
     use crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1172,20 +1173,21 @@ fn root_signatures_pipelines_and_the_shader_compiler_are_not_written_and_say_so(
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 1, pParameters: &param, NumStaticSamplers: 0, pStaticSamplers: std::ptr::null(), Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED } },
         };
         assert_eq!((desc.Version.0, desc.Anonymous.Desc_1_1.Flags.0), (2, 2049));
-        // The serializer is not written: no blob, and the error names it.
+        // The serializer writes it (tests::state reads its bytes); no error blob for a good one.
         let (mut blob, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
-        let e = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut errors)).unwrap_err();
-        assert_eq!((e.code(), e.message()), (E_NOTIMPL, "D3D12SerializeVersionedRootSignature is not yet written for Linux".to_string()));
-        assert!(blob.is_none() && errors.is_none());
-        // Nor are root signatures and pipelines over Vulkan.
+        D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut errors)).unwrap();
+        assert!(blob.is_some() && errors.is_none());
+        let bytes = std::slice::from_raw_parts(blob.as_ref().unwrap().GetBufferPointer() as *const u8, blob.as_ref().unwrap().GetBufferSize());
+        assert!(dev.CreateRootSignature::<ID3D12RootSignature>(0, bytes).is_ok());
+        // No bytes are no root signature; pipelines say why none can be made.
         let e = dev.CreateRootSignature::<ID3D12RootSignature>(0, &[]).unwrap_err();
-        assert_eq!((e.code(), e.message()), (E_NOTIMPL, "ID3D12Device::CreateRootSignature is not yet written over Vulkan".to_string()));
+        assert_eq!(e.code(), E_INVALIDARG);
         let mut p = D3D12_GRAPHICS_PIPELINE_STATE_DESC { SampleMask: u32::MAX, RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() }, PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, NumRenderTargets: 1, ..Default::default() };
         p.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         p.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xf;
         assert!(p.pRootSignature.is_none() && p.VS.pShaderBytecode.is_null(), "an empty description names no root signature and no program");
         let e = dev.CreateGraphicsPipelineState::<ID3D12PipelineState>(&p).unwrap_err();
-        assert_eq!((e.code(), e.message()), (E_NOTIMPL, "ID3D12Device::CreateGraphicsPipelineState is not yet written over Vulkan".to_string()));
+        assert_eq!((e.code(), e.message()), (E_NOTIMPL, "ID3D12Device::CreateGraphicsPipelineState: the program's DXIL has no SPIR-V form yet (this port converts no program for Vulkan), so no pipeline can be made".to_string()));
         // No debug layer: none is given, and a device has no message queue, as with the layer off.
         let mut debug: Option<ID3D12Debug> = None;
         assert_eq!(D3D12GetDebugInterface(&mut debug).unwrap_err().code(), E_NOTIMPL);
@@ -1315,18 +1317,20 @@ fn queues_and_lists_keep_what_they_were_made_with_and_what_is_not_yet_written_sa
         assert_eq!(dev.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, None::<&ID3D12CommandAllocator>, None::<&ID3D12PipelineState>).unwrap_err().code(), E_INVALIDARG, "no allocator");
         assert_eq!(dev.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None::<&ID3D12PipelineState>).unwrap_err().code(), E_INVALIDARG, "an allocator for another type of list");
         assert_eq!(queue.Signal(None::<&ID3D12Fence>, 1).unwrap_err().code(), E_INVALIDARG);
-        // Draws, dispatches, pipelines and queries are not yet written: the calls with no
-        // result do nothing (and say so once on the error stream), the makers say E_NOTIMPL
-        // by name, by method and through the tables.
+        // Draws and dispatches are not yet written: the calls do nothing (and say so once on the
+        // error stream), by method and through the tables. Queries' and command signatures'
+        // makers are written (tests::state): a signature of no arguments is none Direct3D makes.
         let v = list.vtable();
         (v.DrawInstanced)(list.as_raw(), 3, 1, 0, 0);
         list.Dispatch(1, 1, 1);
         list.SetDescriptorHeaps(&[]);
-        assert_eq!(queue.GetTimestampFrequency().unwrap_err().message(), "ID3D12CommandQueue::GetTimestampFrequency is not yet written over Vulkan");
         let mut frequency = 7u64;
-        assert_eq!(((queue.vtable().GetTimestampFrequency)(queue.as_raw(), &mut frequency), frequency), (E_NOTIMPL, 7));
+        match queue.GetTimestampFrequency() {
+            Ok(f) => assert_eq!(((queue.vtable().GetTimestampFrequency)(queue.as_raw(), &mut frequency), frequency), (S_OK, f)),
+            Err(e) => assert_eq!(((queue.vtable().GetTimestampFrequency)(queue.as_raw(), &mut frequency), frequency), (e.code(), 7)),
+        }
         let mut signature = std::ptr::null_mut();
-        assert_eq!(((dev.vtable().CreateCommandSignature)(dev.as_raw(), &D3D12_COMMAND_SIGNATURE_DESC::default(), std::ptr::null_mut(), &ID3D12CommandSignature::IID, &mut signature), signature), (E_NOTIMPL, std::ptr::null_mut()));
+        assert_eq!(((dev.vtable().CreateCommandSignature)(dev.as_raw(), &D3D12_COMMAND_SIGNATURE_DESC::default(), std::ptr::null_mut(), &ID3D12CommandSignature::IID, &mut signature), signature), (E_INVALIDARG, std::ptr::null_mut()));
         // A record of a list (only this crate's tests make one) records nothing, and says so.
         let record = ID3D12GraphicsCommandList::made(&dev, D3D12_COMMAND_LIST_TYPE_COPY);
         assert_eq!(record.Close().unwrap_err().message(), "ID3D12GraphicsCommandList::Close of a list that records nothing is not yet written over Vulkan");
@@ -1334,10 +1338,10 @@ fn queues_and_lists_keep_what_they_were_made_with_and_what_is_not_yet_written_sa
         list.Close().unwrap();
         let res = ID3D12Resource::made(&dev, D3D12_RESOURCE_DESC::default(), D3D12_HEAP_PROPERTIES::default(), D3D12_HEAP_FLAG_NONE);
         assert_eq!((res.vtable().GetGPUVirtualAddress)(res.as_raw()), 0);
-        // The readers of a serialized root signature are not written for Linux.
+        // A reader of a serialized root signature refuses bytes that are none, and gives nothing.
         let mut reader = std::ptr::null_mut();
         let e = D3D12CreateVersionedRootSignatureDeserializer([0u8; 4].as_ptr() as _, 4, &ID3D12VersionedRootSignatureDeserializer::IID, &mut reader).unwrap_err();
-        assert_eq!((e.code(), e.message(), reader), (E_NOTIMPL, "D3D12CreateVersionedRootSignatureDeserializer is not yet written for Linux".to_string(), std::ptr::null_mut()));
+        assert_eq!((e.code(), reader), (E_INVALIDARG, std::ptr::null_mut()));
         assert_eq!(dev.cast::<ID3D12DeviceRemovedExtendedData>().unwrap_err().code(), E_NOINTERFACE);
     }
 }

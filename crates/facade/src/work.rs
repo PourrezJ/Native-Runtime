@@ -36,9 +36,15 @@
 //! refinement, not a fault. A depth-stencil picture's two planes move together here (Vulkan
 //! moves them apart only with separateDepthStencilLayouts, which is not turned on).
 //!
-//! NOT YET WRITTEN, each said where it would be: bundles; draws, dispatches, pipelines, root
-//! signatures, queries (their list calls do nothing and say so once); a clear of rectangles
-//! of a view rather than the whole of it; a copy whose buffer rows are not whole texels.
+//! A list's state calls (descriptor heaps, root signatures and arguments, the pipeline,
+//! viewports, scissors, input assembly, targets, blend factor, stencil reference, depth bounds,
+//! shading rate, markers) are kept in the list as given (`State`): nothing reads them yet, since what would
+//! (draws and dispatches) needs pipelines. Queries are recorded over Vulkan query pools
+//! (`crate::queries`).
+//!
+//! NOT YET WRITTEN, each said where it would be: bundles; draws, dispatches, pipelines (their
+//! list calls do nothing and say so once); a clear of rectangles of a view rather than the
+//! whole of it; a copy whose buffer rows are not whole texels.
 
 use crate::core::{Error, Result};
 use crate::formats::Numbers;
@@ -567,12 +573,115 @@ struct Recording {
     allocator: Option<ID3D12CommandAllocator>,
     cb: raw::CommandBuffer,
     open: bool,
+    /// What the list's state calls set since its creation or last reset.
+    bound: State,
 }
 
 /// A command list: what it records goes into a command buffer of its allocator.
 pub(crate) struct List {
     card: Arc<vk::Card>,
     state: Mutex<Recording>,
+}
+
+/// A root argument as a list's root setters give it, by parameter index.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Arg {
+    /// A descriptor table: the GPU handle of its first slot.
+    Table(u64),
+    /// 32-bit constants, from the parameter's first value (values never set read 0).
+    Constants(Vec<u32>),
+    /// A root view (constant buffer, shader resource or unordered access): the card address.
+    View(u64),
+}
+
+/// One pipeline kind's (graphics or compute) root signature and the arguments set for it.
+#[derive(Clone, Default)]
+pub(crate) struct Bindings {
+    pub root: Option<ID3D12RootSignature>,
+    /// By root parameter index; None where nothing was set.
+    pub args: Vec<Option<Arg>>,
+}
+
+impl Bindings {
+    /// A root signature set: one other than the last one leaves no argument set, as in
+    /// Direct3D, where a new root signature's arguments are all undefined until set.
+    fn root(&mut self, root: Option<ID3D12RootSignature>) {
+        if self.root != root {
+            self.args.clear();
+        }
+        self.root = root;
+    }
+    fn arg(&mut self, index: u32, arg: Arg) {
+        let i = index as usize;
+        if self.args.len() <= i {
+            self.args.resize(i + 1, None);
+        }
+        self.args[i] = Some(arg);
+    }
+    /// `values` written from 32-bit value `offset` of constants parameter `index`.
+    fn constants(&mut self, index: u32, offset: u32, values: &[u32]) {
+        let i = index as usize;
+        if self.args.len() <= i {
+            self.args.resize(i + 1, None);
+        }
+        if !matches!(self.args[i], Some(Arg::Constants(_))) {
+            self.args[i] = Some(Arg::Constants(Vec::new()));
+        }
+        if let Some(Arg::Constants(c)) = &mut self.args[i] {
+            let end = offset as usize + values.len();
+            if c.len() < end {
+                c.resize(end, 0);
+            }
+            c[offset as usize..end].copy_from_slice(values);
+        }
+    }
+}
+
+/// How many viewports and scissor rectangles, render targets and vertex buffers a list may set
+/// (Direct3D's D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE,
+/// D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT).
+const VIEWPORTS: usize = 16;
+const TARGETS: usize = 8;
+const VERTEX_SLOTS: usize = 32;
+
+/// What a list's state calls set: kept as given, for what records draws and dispatches once
+/// pipelines exist over Vulkan. None of it reaches Vulkan yet, and none of it needs to: nothing
+/// that reads it can be recorded (no pipeline can be made). A value never set is None (or
+/// empty), not Direct3D's default, which this list does not claim to know for each.
+#[derive(Clone, Default)]
+pub(crate) struct State {
+    /// SetDescriptorHeaps: the shader-visible heaps, as given.
+    pub heaps: Vec<ID3D12DescriptorHeap>,
+    pub graphics: Bindings,
+    pub compute: Bindings,
+    /// SetPipelineState (and Reset's initial pipeline).
+    pub pipeline: Option<ID3D12PipelineState>,
+    pub viewports: Vec<D3D12_VIEWPORT>,
+    pub scissors: Vec<RECT>,
+    pub topology: Option<crate::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY>,
+    /// IASetIndexBuffer (None: none set, or unbound with a null view).
+    pub index_buffer: Option<D3D12_INDEX_BUFFER_VIEW>,
+    pub vertex_buffers: [Option<D3D12_VERTEX_BUFFER_VIEW>; VERTEX_SLOTS],
+    /// OMSetRenderTargets: the records of the views named, as they were at the call (Direct3D
+    /// reads a target's descriptor when the call is made); None for a handle that held none.
+    pub targets: Vec<Option<crate::descriptors::Slot>>,
+    pub depth: Option<crate::descriptors::Slot>,
+    pub blend_factor: Option<[f32; 4]>,
+    pub stencil_ref: Option<u32>,
+    pub depth_bounds: Option<(f32, f32)>,
+    /// RSSetShadingRate: the base rate and the two combiners (None: the combiners not given,
+    /// which Direct3D reads as passing the base rate through).
+    pub shading_rate: Option<(D3D12_SHADING_RATE, Option<[D3D12_SHADING_RATE_COMBINER; 2]>)>,
+    /// PIX's markers: the events begun and not yet ended (their data, as given), the last
+    /// marker set, and how many markers and events the list was given.
+    pub events: Vec<Vec<u8>>,
+    pub marker: Vec<u8>,
+    pub markers: u64,
+}
+
+/// A marker's or an event's data as given: (metadata, data, size).
+unsafe fn marker_bytes(data: *const std::ffi::c_void, size: u32) -> Vec<u8> {
+    if data.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(data as *const u8, size as usize) }.to_vec() }
 }
 
 /// The allocator behind its interface.
@@ -584,11 +693,143 @@ fn pool_of(a: &ID3D12CommandAllocator) -> Result<&Allocator> {
 }
 
 impl List {
-    /// A list, open and recording with `allocator`, as Direct3D makes one.
-    pub(crate) fn new(allocator: ID3D12CommandAllocator) -> Result<List> {
+    /// A list, open and recording with `allocator`, as Direct3D makes one, with `initial` as
+    /// its pipeline.
+    pub(crate) fn new(allocator: ID3D12CommandAllocator, initial: Option<ID3D12PipelineState>) -> Result<List> {
         let card = engine()?.card.clone();
         let cb = pool_of(&allocator)?.begin()?;
-        Ok(List { card, state: Mutex::new(Recording { allocator: Some(allocator), cb, open: true }) })
+        Ok(List { card, state: Mutex::new(Recording { allocator: Some(allocator), cb, open: true, bound: State { pipeline: initial, ..Default::default() } }) })
+    }
+
+    /// What the list's state calls have set (a copy). Read by this crate's tests until draws
+    /// and dispatches are written.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn bound(&self) -> State {
+        locked(&self.state).bound.clone()
+    }
+
+    /// `set` applied to the list's state while it is open; a closed list takes no call (as
+    /// Direct3D drops a call to a closed list).
+    fn set(&self, set: impl FnOnce(&mut State)) {
+        let mut r = locked(&self.state);
+        if r.open {
+            set(&mut r.bound);
+        }
+    }
+
+    /// SetDescriptorHeaps: the heaps kept as given.
+    pub(crate) fn set_heaps(&self, heaps: &[Option<ID3D12DescriptorHeap>]) {
+        self.set(|s| s.heaps = heaps.iter().flatten().cloned().collect());
+    }
+    /// SetGraphicsRootSignature and SetComputeRootSignature.
+    pub(crate) fn set_root(&self, compute: bool, root: Option<ID3D12RootSignature>) {
+        self.set(|s| if compute { s.compute.root(root) } else { s.graphics.root(root) });
+    }
+    /// The root setters but the constants: a table's handle or a root view's address at `index`.
+    pub(crate) fn set_arg(&self, compute: bool, index: u32, arg: Arg) {
+        self.set(|s| if compute { s.compute.arg(index, arg) } else { s.graphics.arg(index, arg) });
+    }
+    /// SetGraphicsRoot32BitConstant(s) and SetComputeRoot32BitConstant(s).
+    pub(crate) fn set_constants(&self, compute: bool, index: u32, offset: u32, values: &[u32]) {
+        self.set(|s| if compute { s.compute.constants(index, offset, values) } else { s.graphics.constants(index, offset, values) });
+    }
+    /// SetPipelineState.
+    pub(crate) fn set_pipeline(&self, pipeline: Option<ID3D12PipelineState>) {
+        self.set(|s| s.pipeline = pipeline);
+    }
+    /// RSSetViewports: at most Direct3D's 16; more are left out, and said.
+    pub(crate) fn set_viewports(&self, viewports: &[D3D12_VIEWPORT]) {
+        if viewports.len() > VIEWPORTS {
+            eprintln!("facade: RSSetViewports was given {} viewports, more than Direct3D's {VIEWPORTS}: the call is left out", viewports.len());
+            return;
+        }
+        self.set(|s| s.viewports = viewports.to_vec());
+    }
+    /// RSSetScissorRects: at most Direct3D's 16; more are left out, and said.
+    pub(crate) fn set_scissors(&self, rects: &[RECT]) {
+        if rects.len() > VIEWPORTS {
+            eprintln!("facade: RSSetScissorRects was given {} rectangles, more than Direct3D's {VIEWPORTS}: the call is left out", rects.len());
+            return;
+        }
+        self.set(|s| s.scissors = rects.to_vec());
+    }
+    /// IASetPrimitiveTopology.
+    pub(crate) fn set_topology(&self, topology: crate::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY) {
+        self.set(|s| s.topology = Some(topology));
+    }
+    /// IASetIndexBuffer (None: unbound).
+    pub(crate) fn set_index_buffer(&self, view: Option<D3D12_INDEX_BUFFER_VIEW>) {
+        self.set(|s| s.index_buffer = view);
+    }
+    /// IASetVertexBuffers: `views` at slots from `start` (None for the slots unbound with no
+    /// views given); slots past Direct3D's 32 leave the call out, and are said.
+    pub(crate) fn set_vertex_buffers(&self, start: u32, count: u32, views: Option<&[D3D12_VERTEX_BUFFER_VIEW]>) {
+        let end = start as usize + count as usize;
+        if end > VERTEX_SLOTS {
+            eprintln!("facade: IASetVertexBuffers names slots {start}..{end}, past Direct3D's {VERTEX_SLOTS}: the call is left out");
+            return;
+        }
+        self.set(|s| {
+            for (i, slot) in s.vertex_buffers[start as usize..end].iter_mut().enumerate() {
+                *slot = views.map(|v| v[i]);
+            }
+        });
+    }
+    /// OMSetRenderTargets: each target's record read now (Direct3D reads a target's descriptor
+    /// at the call), from the handles given or, with `single`, from the range starting at the
+    /// first; the depth-stencil view's likewise. More than Direct3D's 8 targets leave the call
+    /// out, and are said.
+    pub(crate) fn set_targets(&self, count: u32, handles: *const D3D12_CPU_DESCRIPTOR_HANDLE, single: bool, depth: Option<D3D12_CPU_DESCRIPTOR_HANDLE>) {
+        if count as usize > TARGETS {
+            return eprintln!("facade: OMSetRenderTargets was given {count} targets, more than Direct3D's {TARGETS}: the call is left out");
+        }
+        let handle = |i: usize| -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+            if handles.is_null() {
+                None
+            } else if single {
+                Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: unsafe { (*handles).ptr } + i * crate::descriptors::STEP })
+            } else {
+                Some(unsafe { *handles.add(i) })
+            }
+        };
+        let targets = (0..count as usize).map(|i| handle(i).and_then(crate::descriptors::read)).collect();
+        let depth = depth.and_then(crate::descriptors::read);
+        self.set(|s| {
+            s.targets = targets;
+            s.depth = depth;
+        });
+    }
+    pub(crate) fn set_blend_factor(&self, factor: Option<[f32; 4]>) {
+        self.set(|s| s.blend_factor = factor);
+    }
+    pub(crate) fn set_stencil_ref(&self, value: u32) {
+        self.set(|s| s.stencil_ref = Some(value));
+    }
+    pub(crate) fn set_depth_bounds(&self, min: f32, max: f32) {
+        self.set(|s| s.depth_bounds = Some((min, max)));
+    }
+    pub(crate) fn set_shading_rate(&self, rate: D3D12_SHADING_RATE, combiners: Option<[D3D12_SHADING_RATE_COMBINER; 2]>) {
+        self.set(|s| s.shading_rate = Some((rate, combiners)));
+    }
+    /// SetMarker, BeginEvent and EndEvent: PIX's markers, kept (`State::events`).
+    pub(crate) unsafe fn marker(&self, data: *const std::ffi::c_void, size: u32) {
+        let bytes = unsafe { marker_bytes(data, size) };
+        self.set(|s| {
+            s.marker = bytes;
+            s.markers += 1;
+        });
+    }
+    pub(crate) unsafe fn begin_event(&self, data: *const std::ffi::c_void, size: u32) {
+        let bytes = unsafe { marker_bytes(data, size) };
+        self.set(|s| {
+            s.events.push(bytes);
+            s.markers += 1;
+        });
+    }
+    pub(crate) fn end_event(&self) {
+        self.set(|s| {
+            s.events.pop();
+        });
     }
 
     /// Close: the recording ends. E_FAIL for a list already closed.
@@ -609,7 +850,7 @@ impl List {
     /// Reset: the list records anew, into a fresh command buffer of `allocator`. E_FAIL for
     /// a list that is still open. What it recorded before stays in its old command buffer,
     /// which the card may still be given or be running.
-    pub(crate) fn reset(&self, allocator: ID3D12CommandAllocator) -> Result<()> {
+    pub(crate) fn reset(&self, allocator: ID3D12CommandAllocator, initial: Option<ID3D12PipelineState>) -> Result<()> {
         let mut r = locked(&self.state);
         if r.open {
             return Err(Error::new(E_FAIL, "ID3D12GraphicsCommandList::Reset: the list is still open"));
@@ -617,11 +858,13 @@ impl List {
         r.cb = pool_of(&allocator)?.begin()?;
         r.allocator = Some(allocator);
         r.open = true;
+        // A list starts its recording anew with nothing set, as Direct3D's does, but the pipeline given.
+        r.bound = State { pipeline: initial, ..Default::default() };
         Ok(())
     }
 
     /// The open list's command buffer given to `record`; a closed list records nothing.
-    fn record(&self, record: impl FnOnce(&vk::Card, raw::CommandBuffer)) {
+    pub(crate) fn record(&self, record: impl FnOnce(&vk::Card, raw::CommandBuffer)) {
         let r = locked(&self.state);
         if r.open {
             record(&self.card, r.cb);

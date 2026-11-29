@@ -7,18 +7,18 @@ use crate::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use std::mem::ManuallyDrop;
 
 /// A queue, an allocator, an open list and a fence: what records and runs a test's commands.
-struct Rig {
-    dev: ID3D12Device,
-    queue: ID3D12CommandQueue,
-    allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
-    fence: ID3D12Fence,
-    event: HANDLE,
-    signalled: u64,
+pub(super) struct Rig {
+    pub(super) dev: ID3D12Device,
+    pub(super) queue: ID3D12CommandQueue,
+    pub(super) allocator: ID3D12CommandAllocator,
+    pub(super) list: ID3D12GraphicsCommandList,
+    pub(super) fence: ID3D12Fence,
+    pub(super) event: HANDLE,
+    pub(super) signalled: u64,
 }
 
 impl Rig {
-    unsafe fn new(dev: &ID3D12Device) -> Rig {
+    pub(super) unsafe fn new(dev: &ID3D12Device) -> Rig {
         unsafe {
             let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
             let allocator: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
@@ -29,7 +29,7 @@ impl Rig {
 
     /// What the list recorded is executed and waited for through the fence; the list then
     /// records anew.
-    unsafe fn run(&mut self) {
+    pub(super) unsafe fn run(&mut self) {
         unsafe {
             self.list.Close().unwrap();
             self.queue.ExecuteCommandLists(&[Some(self.list.cast().unwrap())]);
@@ -100,19 +100,19 @@ unsafe fn placed(buffer: &ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FO
 }
 
 /// A two-dimensional texture's description.
-fn texture_of(width: u64, height: u32, layers: u16, levels: u16, format: i32, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+pub(super) fn texture_of(width: u64, height: u32, layers: u16, levels: u16, format: i32, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: width, Height: height, DepthOrArraySize: layers, MipLevels: levels, Format: DXGI_FORMAT(format), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: flags, ..Default::default() }
 }
 
 /// A texture with memory of its own in a default heap, in `state`.
-unsafe fn texture(dev: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+pub(super) unsafe fn texture(dev: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
     let mut r: Option<ID3D12Resource> = None;
     unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut r) }.unwrap();
     r.unwrap()
 }
 
 /// A descriptor heap that is not shader-visible, and its first handle.
-unsafe fn heap_of(dev: &ID3D12Device, ty: D3D12_DESCRIPTOR_HEAP_TYPE, slots: u32) -> (ID3D12DescriptorHeap, D3D12_CPU_DESCRIPTOR_HANDLE) {
+pub(super) unsafe fn heap_of(dev: &ID3D12Device, ty: D3D12_DESCRIPTOR_HEAP_TYPE, slots: u32) -> (ID3D12DescriptorHeap, D3D12_CPU_DESCRIPTOR_HANDLE) {
     let heap: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: ty, NumDescriptors: slots, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 }) }.unwrap();
     let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
     (heap, start)
@@ -683,5 +683,94 @@ fn a_swap_chain_shows_a_cleared_buffer_on_a_window_or_says_why_it_cannot() {
         drop(swap);
         assert_eq!(win::window::DestroyWindow(hwnd.0 as isize), 1);
         assert_eq!(GetWindowLongW(hwnd, GWL_STYLE), 0);
+    }
+}
+
+#[test]
+fn a_hundred_frames_are_cleared_and_presented_each_after_its_frame_latency_wait() {
+    use crate::Win32::UI::WindowsAndMessaging::*;
+    unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
+    unsafe {
+        let dev = device();
+        let mut rig = Rig::new(&dev);
+        let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let class = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: w!("facade-test-hundred-frames"), ..Default::default() };
+        RegisterClassW(&class);
+        let hwnd = match CreateWindowExW(WINDOW_EX_STYLE(0), w!("facade-test-hundred-frames"), w!("facade hundred frames"), WS_OVERLAPPEDWINDOW, 0, 0, 160, 120, None, None, None, None) {
+            Ok(h) => {
+                // Shown, as a game's window is (a surface of a window never mapped shows nothing).
+                win::window::ShowWindow(h.0 as isize, 5);
+                h
+            }
+            Err(_) => {
+                println!("skipped: no window can be made here ({})", win::window::display_available().unwrap_err());
+                return;
+            }
+        };
+        if !dev.card().shows() {
+            println!("skipped: {} cannot show on a window", dev.card().name());
+            win::window::DestroyWindow(hwnd.0 as isize);
+            return;
+        }
+        let desc = DXGI_SWAP_CHAIN_DESC1 { Width: 64, Height: 48, Format: DXGI_FORMAT(RGBA8), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 3, Scaling: DXGI_SCALING_STRETCH, SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD, AlphaMode: Common::DXGI_ALPHA_MODE_IGNORE, Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32, ..Default::default() };
+        let swap: IDXGISwapChain3 = factory.CreateSwapChainForHwnd(&rig.queue, hwnd, &desc, None, None).unwrap().cast().unwrap();
+        let waitable = swap.GetFrameLatencyWaitableObject();
+        let (_views, views) = heap_of(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+        let chain = match &swap.0.kind {
+            crate::object::Kind::SwapChain { chain } => chain,
+            _ => unreachable!(),
+        };
+        let started = std::time::Instant::now();
+        for frame in 0..100u32 {
+            // The frame starts only once the last one was handed over, and takes that one turn.
+            assert_eq!(WaitForSingleObject(waitable, 5000), WAIT_OBJECT_0, "frame {frame} may start");
+            assert_eq!(WaitForSingleObject(waitable, 0), WAIT_TIMEOUT, "frame {frame}: one frame in flight at most");
+            let index = swap.GetCurrentBackBufferIndex();
+            assert_eq!(index, frame % 3);
+            let back: ID3D12Resource = swap.GetBuffer(index).unwrap();
+            dev.CreateRenderTargetView(&back, None, views);
+            let level = (frame * 2 + 1) as f32 / 255.0;
+            rig.list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            rig.list.ClearRenderTargetView(views, &[level, 0.0, 1.0 - level, 1.0], None);
+            rig.list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
+            rig.list.Close().unwrap();
+            rig.queue.ExecuteCommandLists(&[Some(rig.list.cast().unwrap())]);
+            if frame == 99 {
+                chain.capture_next();
+            }
+            // Shown without waiting for the display's refresh: the loop's pace is the card's.
+            assert_eq!(swap.Present(0, DXGI_PRESENT(0)), S_OK);
+            assert_eq!(swap.GetLastPresentCount().unwrap(), frame + 1);
+            rig.signalled += 1;
+            rig.queue.Signal(&rig.fence, rig.signalled).unwrap();
+            rig.fence.SetEventOnCompletion(rig.signalled, rig.event).unwrap();
+            assert_eq!(WaitForSingleObject(rig.event, 30_000), WAIT_OBJECT_0);
+            rig.allocator.Reset().unwrap();
+            rig.list.Reset(&rig.allocator, None).unwrap();
+        }
+        let took = started.elapsed();
+        println!("100 frames on {} in {took:?} ({:.0} a second)", dev.card().name(), 100.0 / took.as_secs_f64());
+        // The last frame's picture as it was handed over: frame 99's colour everywhere.
+        match chain.captured() {
+            Some(c) => {
+                let want = [199u8, 0, 56];
+                let want = if matches!(c.format, vk::ash::vk::Format::B8G8R8A8_UNORM | vk::ash::vk::Format::B8G8R8A8_SRGB) { [want[2], want[1], want[0]] } else { want };
+                assert!(c.bytes.chunks_exact(4).all(|p| p[..3] == want), "{:?}", &c.bytes[..4]);
+            }
+            None => println!("the window's surface on {} gives no picture to read back: the frames were shown, not checked", dev.card().name()),
+        }
+        // A few frames in refresh order (sync interval 1), timed: the display's own pace (the
+        // first ones fill the chain's pictures and come at once).
+        let started = std::time::Instant::now();
+        for _ in 0..3 {
+            assert_eq!(WaitForSingleObject(waitable, 5000), WAIT_OBJECT_0);
+            assert_eq!(swap.Present(1, DXGI_PRESENT(0)), S_OK);
+        }
+        println!("3 frames in refresh order in {:?}", started.elapsed());
+        dev.GetDeviceRemovedReason().unwrap();
+        drop(swap);
+        assert_eq!(win::window::DestroyWindow(hwnd.0 as isize), 1);
     }
 }

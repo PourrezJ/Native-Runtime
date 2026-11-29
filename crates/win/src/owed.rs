@@ -18,18 +18,16 @@ macro_rules! owed {
 owed! {
     AddVectoredExceptionHandler BeginPaint CreateCompatibleBitmap CreateCompatibleDC 
     CreateFontW 
-    CreateSolidBrush CreateToolhelp32Snapshot
+    CreateSolidBrush
     DeleteDC DeleteObject
-    DisableThreadLibraryCalls DrawTextW DwmGetCompositionTimingInfo EndPaint
+    DisableThreadLibraryCalls DrawTextW EndPaint
     FillRect GetDC
     GetDIBits 
-    GetMessageW GetModuleFileNameA GetModuleFileNameW GetModuleHandleExW
-    GetStockObject GetThreadContext InvalidateRect NtQueryInformationThread 
+    GetMessageW GetModuleFileNameA GetModuleFileNameW
+    GetStockObject InvalidateRect NtQueryInformationThread 
     PrintWindow     RegCloseKey RegOpenKeyW RegQueryValueExW ReleaseDC
-    RtlCaptureContext 
-    RtlPcToFileHeader RtlVirtualUnwind SelectObject SetBkMode
+    RtlPcToFileHeader SelectObject SetBkMode
     SetLayeredWindowAttributes 
-    SetTextColor SetUnhandledExceptionFilter SuspendThread Thread32First Thread32Next 
-    _wstat64 
+    SetTextColor SetUnhandledExceptionFilter 
     RaiseException
 }

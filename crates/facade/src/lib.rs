@@ -14,12 +14,16 @@
 //!   textures, their sizes, mappings and card addresses, processor memory given to the card
 //!   (`card.rs`, with the table of formats in `formats.rs`); descriptor heaps and the views
 //!   written into them (`descriptors.rs`); fences, command queues, allocators and lists as
-//!   far as barriers, copies and clears (`work.rs`); a swap chain on a window (`swap.rs`).
-//!   Bookkeeping is written too (casts, counts, descriptions, names, private data). Every
-//!   other call that needs the card (draws, dispatches, pipelines, root signatures, command
-//!   signatures, queries, reserved resources, ray tracing) is "not yet written over Vulkan":
-//!   E_NOTIMPL by name, or, where Direct3D gives no result, nothing done and said once on
-//!   the error stream, by method and by table slot alike.
+//!   far as barriers, copies and clears, with the state a list's calls set kept in it
+//!   (`work.rs`); timestamp and occlusion queries over Vulkan query pools, and the card's
+//!   clock read with the processor's (`queries.rs`); root signatures written down, read back
+//!   and kept as Direct3D's own bytes say (`roots.rs`); command signatures checked and kept
+//!   (`signatures.rs`); a swap chain on a window (`swap.rs`). Bookkeeping is written too
+//!   (casts, counts, descriptions, names, private data, blobs). A pipeline is refused with
+//!   its reason (its programs are DXIL, and none is turned into SPIR-V yet). Every other call
+//!   that needs the card (draws, dispatches, indirect execution, reserved resources, ray
+//!   tracing) is "not yet written over Vulkan": E_NOTIMPL by name, or, where Direct3D gives no
+//!   result, nothing done and said once on the error stream, by method and by table slot alike.
 //! - Sound output (WASAPI), sound decoding (Media Foundation) and speech (WinRT): not yet
 //!   written for Linux. Each answers what Windows itself answers where the device or the
 //!   component is missing (no audio endpoint, no decoder, no voice, class not registered), so the
@@ -29,10 +33,10 @@
 //!   top-level X11 window there), as far as the runtime's crates name them.
 //! - Waitable timers and thread priorities: not yet written for Linux; each call answers as
 //!   Windows does where the call fails.
-//! - The shader tools (the DXC compiler and validator, Direct3D's root-signature serializer and
-//!   debug layer): not written for Linux. Their libraries are files of Windows code, which
-//!   `LoadLibraryW` does not find, as on a Windows machine without them; their interfaces
-//!   exist as names only.
+//! - The shader tools (the DXC compiler and validator, Direct3D's debug layer): not written for
+//!   Linux. Their libraries are files of Windows code, which `LoadLibraryW` does not find, as
+//!   on a Windows machine without them; their interfaces exist as names only. (Direct3D's
+//!   root-signature serializer and deserializers are written: `roots.rs`.)
 //!
 //! - Not Microsoft's bindings at all: `os_windows`, stand-ins for the standard library's
 //!   `std::os::windows` extensions (a file read at an offset, Windows' record and handle of a
@@ -106,6 +110,9 @@ mod features;
 mod formats;
 mod object;
 pub mod os_windows;
+mod queries;
+mod roots;
+mod signatures;
 mod swap;
 mod work;
 

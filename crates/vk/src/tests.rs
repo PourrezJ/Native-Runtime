@@ -367,3 +367,36 @@ fn the_card_answers_for_formats_and_its_descriptor_limits() {
     }
     eprintln!("{}: shows on windows {}, update-after-bind sampled pictures a set {}, samplers a set {}, all pools {}", card.name(), card.shows(), f.max_set_sampled_images, f.max_set_samplers, f.max_update_after_bind_descriptors);
 }
+
+/// The card's clock read with the processor's monotonic clock, where the card can: both move
+/// forward, and the monotonic reading is now; else the reason names the extension.
+#[test]
+fn the_cards_clock_is_read_with_the_monotonic_clock_or_the_reason_given() {
+    let card = Card::open().unwrap();
+    let f = card.facts();
+    println!("{}: timestamps of {} bits, {} ns a tick, precise occlusion {}, calibrated {}", card.name(), f.timestamp_bits, f.timestamp_period, f.occlusion_query_precise, f.calibrated_timestamps);
+    assert!(f.timestamp_bits == 0 || (36..=64).contains(&f.timestamp_bits), "Vulkan's range for valid bits");
+    match card.calibrated() {
+        Ok((gpu, ns, deviation)) => {
+            assert!(f.calibrated_timestamps);
+            let now = std::time::Instant::now();
+            let mut t = [0i64; 2];
+            extern "C" {
+                fn clock_gettime(clock: i32, t: *mut [i64; 2]) -> i32;
+            }
+            unsafe { clock_gettime(1, &mut t) };
+            let mono = t[0] as u64 * 1_000_000_000 + t[1] as u64;
+            assert!(mono >= ns && mono - ns < 1_000_000_000, "the monotonic reading {ns} is now ({mono})");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let (gpu2, ns2, _) = card.calibrated().unwrap();
+            assert!(gpu2 > gpu && ns2 > ns);
+            // Five milliseconds or more on both clocks (the card's in its ticks).
+            assert!((gpu2 - gpu) as f64 * f.timestamp_period as f64 >= 4_000_000.0, "{} ticks", gpu2 - gpu);
+            println!("deviation {deviation} ns, {:?} for the second read", now.elapsed());
+        }
+        Err(e) => {
+            assert!(!f.calibrated_timestamps && e.contains("VK_EXT_calibrated_timestamps"), "{e}");
+            println!("skipped: {e}");
+        }
+    }
+}

@@ -22,6 +22,9 @@ pub(crate) enum Object {
     /// A section (a file mapping object): memory of its own behind a descriptor, shown by views;
     /// its size in bytes and the protection it was made with.
     Section { file: std::fs::File, size: u64, protect: u32 },
+    /// A snapshot of the process's threads (CreateToolhelp32Snapshot): their system ids, and
+    /// the next to give.
+    Threads(Vec<u32>, usize),
 }
 
 /// Look at (and change) the object behind a handle, under the table's lock.
@@ -331,8 +334,8 @@ fn take(t: &mut Handles, h: isize, me: u32) -> Option<bool> {
         Object::Thread(t) => t.ended(),
         // A file is always signalled (its transfers are complete at their return).
         Object::File(_) | Object::Find(..) => true,
-        // A section is nothing a thread can wait on: its handle is refused, as on Windows.
-        Object::Section { .. } => return None,
+        // A section or a snapshot is nothing a thread can wait on: its handle is refused.
+        Object::Section { .. } | Object::Threads(..) => return None,
     })
 }
 
@@ -344,7 +347,7 @@ fn ready(t: &Handles, h: isize, me: u32) -> Option<bool> {
         Object::Mutex { owner, .. } => *owner == 0 || *owner == me,
         Object::Thread(t) => t.ended(),
         Object::File(_) | Object::Find(..) => true,
-        Object::Section { .. } => return None,
+        Object::Section { .. } | Object::Threads(..) => return None,
     })
 }
 
@@ -413,6 +416,22 @@ pub unsafe extern "win64" fn WaitForMultipleObjects(n: u32, handles: *const isiz
 type Start = unsafe extern "win64" fn(*mut c_void) -> u32;
 const CREATE_SUSPENDED: u32 = 4;
 
+/// The stack a new thread gets, by Windows' rule: the size asked is the stack's first commit,
+/// and its reserve is the program's default (1 MiB, the linker's default, which the images here
+/// do not change for us: `host` maps them) or the size asked rounded up to whole MiB when that is
+/// larger; with STACK_SIZE_PARAM_IS_A_RESERVATION (0x10000) the size asked is the reserve itself
+/// (at least 64 KiB, Windows' allocation line). A thread's stack is reserved whole here, as Linux
+/// gives one.
+fn stack_reserve(asked: usize, flags: u32) -> usize {
+    const RESERVATION: u32 = 0x1_0000;
+    const DEFAULT: usize = 1 << 20;
+    if flags & RESERVATION != 0 && asked != 0 {
+        asked.max(64 << 10)
+    } else {
+        DEFAULT.max(asked.next_multiple_of(1 << 20))
+    }
+}
+
 /// A thread of this system that enters Windows' world first (its thread block, `teb::enter`),
 /// waits if it was made suspended, runs `start`, and leaves its exit code for every handle onto it.
 #[no_mangle]
@@ -422,7 +441,7 @@ pub unsafe extern "win64" fn CreateThread(_attr: usize, stack: usize, start: Sta
     let h = open(Object::Thread(thread.clone()));
     let arg = arg as usize;
     let (told, hear) = std::sync::mpsc::channel();
-    let made = std::thread::Builder::new().stack_size(if stack == 0 { 1 << 20 } else { stack.max(64 << 10) }).spawn(move || {
+    let made = std::thread::Builder::new().stack_size(stack_reserve(stack, flags)).spawn(move || {
         crate::teb::enter();
         let me = unsafe { crate::process::GetCurrentThreadId() };
         thread.id.store(me, Release);
@@ -483,16 +502,100 @@ pub unsafe extern "win64" fn OpenThread(_access: u32, _inherit: i32, id: u32) ->
     }
 }
 
-/// A thread made suspended starts; any other is answered "was not suspended" (suspending a
-/// running thread is not written).
+/// The system id of the thread behind `h` (0 for one not started yet); None, with the error,
+/// for a handle that is no thread's.
+pub(crate) fn thread_id(h: isize) -> Option<u32> {
+    thread_of(h).map(|t| t.id.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// A thread held by SuspendThread has its suspend count lowered, and runs again at 0
+/// (`crate::suspend`); a thread made suspended starts; any other is answered "was not
+/// suspended" (0). The count before the call, or u32::MAX for a handle that is no thread's.
 #[no_mangle]
 pub unsafe extern "win64" fn ResumeThread(h: isize) -> u32 {
+    // A held thread is found by its handle first, with no lock it may hold.
+    if let Some(was) = crate::suspend::resume(h, None) {
+        return was;
+    }
     let Some(t) = thread_of(h) else { return u32::MAX };
+    if let Some(was) = crate::suspend::resume(h, Some(t.id.load(std::sync::atomic::Ordering::Acquire))) {
+        return was;
+    }
     let _lock = table();
     let was = t.suspended.swap(false, std::sync::atomic::Ordering::AcqRel) as u32;
     SIGNAL.notify_all();
     was
 }
+/// CreateToolhelp32Snapshot of the threads (TH32CS_SNAPTHREAD): the threads of this process as
+/// they are now (Linux's own list of them), for Thread32First and Thread32Next. Windows lists
+/// every process's threads there, each with its process's id; here only this process's are
+/// listed, its own threads being the only Windows ones. Any other kind of snapshot (processes,
+/// modules, heaps) is not written: refused with ERROR_NOT_SUPPORTED (INVALID_HANDLE_VALUE).
+#[no_mangle]
+pub unsafe extern "win64" fn CreateToolhelp32Snapshot(flags: u32, _pid: u32) -> isize {
+    const TH32CS_SNAPTHREAD: u32 = 4;
+    if flags & !0x8000_0000 != TH32CS_SNAPTHREAD {
+        crate::fail(ERROR_NOT_SUPPORTED);
+        return -1;
+    }
+    let mut ids: Vec<u32> = std::fs::read_dir("/proc/self/task").map(|d| d.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()).unwrap_or_default();
+    ids.sort_unstable();
+    open(Object::Threads(ids, 0))
+}
+
+/// THREADENTRY32: its size (asked of the caller), a use count, the thread's and its process's
+/// ids, its base and delta priorities, flags.
+#[repr(C)]
+pub struct ThreadEntry {
+    pub size: u32,
+    pub usage: u32,
+    pub tid: u32,
+    pub pid: u32,
+    pub base_priority: i32,
+    pub delta_priority: i32,
+    pub flags: u32,
+}
+
+/// The snapshot's next thread written to `entry`; 0 with ERROR_NO_MORE_FILES past the last,
+/// ERROR_INVALID_HANDLE for a handle that is no thread snapshot, ERROR_BAD_LENGTH for an entry
+/// whose size is too small. A thread's base priority is Windows' normal one (8) and its delta
+/// the priority SetThreadPriority gave it (0 for one never set).
+unsafe fn next_thread(snap: isize, entry: *mut ThreadEntry, first: bool) -> i32 {
+    const ERROR_NO_MORE_FILES: u32 = 18;
+    const ERROR_BAD_LENGTH: u32 = 24;
+    if entry.is_null() || unsafe { (*entry).size } < std::mem::size_of::<ThreadEntry>() as u32 {
+        crate::fail(ERROR_BAD_LENGTH);
+        return 0;
+    }
+    let tid = {
+        let mut t = table();
+        let Some(Object::Threads(ids, next)) = t.open.get_mut(&snap) else {
+            crate::fail(crate::ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        if first {
+            *next = 0;
+        }
+        let Some(&tid) = ids.get(*next) else {
+            crate::fail(ERROR_NO_MORE_FILES);
+            return 0;
+        };
+        *next += 1;
+        tid
+    };
+    let delta = THREADS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|t| t.id.load(std::sync::atomic::Ordering::Relaxed) == tid).map_or(0, |t| t.priority.load(std::sync::atomic::Ordering::Relaxed));
+    unsafe { *entry = ThreadEntry { size: (*entry).size, usage: 0, tid, pid: crate::process::GetCurrentProcessId(), base_priority: 8, delta_priority: delta, flags: 0 } };
+    1
+}
+#[no_mangle]
+pub unsafe extern "win64" fn Thread32First(snap: isize, entry: *mut ThreadEntry) -> i32 {
+    unsafe { next_thread(snap, entry, true) }
+}
+#[no_mangle]
+pub unsafe extern "win64" fn Thread32Next(snap: isize, entry: *mut ThreadEntry) -> i32 {
+    unsafe { next_thread(snap, entry, false) }
+}
+
 const STILL_ACTIVE: u32 = 259;
 #[no_mangle]
 pub unsafe extern "win64" fn GetExitCodeThread(h: isize, code: *mut u32) -> i32 {
@@ -632,6 +735,47 @@ mod tests {
             for h in [auto, manual, s, go, th] {
                 assert_eq!(CloseHandle(h), 1);
             }
+        }
+    }
+
+    #[test]
+    fn a_threads_stack_is_its_reserve_not_its_first_commit() {
+        assert_eq!(stack_reserve(0, 0), 1 << 20, "the default");
+        assert_eq!(stack_reserve(64 << 10, 0), 1 << 20, "a small first commit keeps the default reserve");
+        assert_eq!(stack_reserve((1 << 20) + 1, 0), 2 << 20, "a larger one rounded up to whole MiB");
+        assert_eq!(stack_reserve(256 << 10, 0x1_0000), 256 << 10, "a reservation asked as such");
+        assert_eq!(stack_reserve(4096, 0x1_0000), 64 << 10);
+    }
+
+    #[test]
+    fn a_snapshot_lists_the_processs_threads() {
+        unsafe {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+            let t = std::thread::spawn(move || {
+                tx.send(crate::process::GetCurrentThreadId()).unwrap();
+                let _ = stop_rx.recv();
+            });
+            let other = rx.recv().unwrap();
+            let snap = CreateToolhelp32Snapshot(4, 0);
+            assert!(snap != 0 && snap != -1);
+            let mut e = ThreadEntry { size: 28, usage: 0, tid: 0, pid: 0, base_priority: 0, delta_priority: 0, flags: 0 };
+            let mut seen = Vec::new();
+            let mut more = Thread32First(snap, &mut e);
+            while more != 0 {
+                assert_eq!((e.pid, e.base_priority), (crate::process::GetCurrentProcessId(), 8));
+                seen.push(e.tid);
+                more = Thread32Next(snap, &mut e);
+            }
+            assert_eq!(crate::process::GetLastError(), 18, "the list ends with ERROR_NO_MORE_FILES");
+            assert!(seen.contains(&crate::process::GetCurrentThreadId()) && seen.contains(&other), "{seen:?}");
+            assert_eq!(Thread32First(snap, &mut ThreadEntry { size: 4, ..e }), 0, "an entry too small");
+            assert_eq!((Thread32First(snap, &mut e), e.tid), (1, seen[0]), "First starts again");
+            assert_eq!(WaitForSingleObject(snap, 0), WAIT_FAILED);
+            assert_eq!(CloseHandle(snap), 1);
+            assert_eq!((CreateToolhelp32Snapshot(2, 0), crate::process::GetLastError()), (-1, ERROR_NOT_SUPPORTED), "processes are not written");
+            stop_tx.send(()).unwrap();
+            t.join().unwrap();
         }
     }
 

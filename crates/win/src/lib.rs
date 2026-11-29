@@ -25,6 +25,7 @@ pub mod modules;
 mod owed;
 pub mod pool;
 pub mod process;
+mod suspend;
 mod sync;
 pub mod system;
 pub mod teb;

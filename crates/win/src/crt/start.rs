@@ -233,6 +233,86 @@ unsafe extern "win64" fn time64(out: *mut i64) -> i64 {
     now
 }
 
+/// The C library's `struct tm` on Windows: nine ints (seconds, minutes, hours, day of the
+/// month, month from 0, years since 1900, day of the week, day of the year, summer time).
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct Tm([i32; 9]);
+
+// This system's `struct tm`: the nine, then its offset from UTC and its zone's name (56 bytes,
+// as `crate::system` declares it too).
+extern "C" {
+    fn gmtime_r(t: *const i64, out: *mut [i32; 14]) -> *mut [i32; 14];
+    fn localtime_r(t: *const i64, out: *mut [i32; 14]) -> *mut [i32; 14];
+}
+
+/// The latest time Microsoft's library converts: the end of the year 3000 (23:59:59, 31
+/// December), seconds since 1970.
+const LAST_TIME: i64 = 32_535_215_999;
+
+/// `t` broken down in UTC (`local`: in this system's time zone, its summer time included), as
+/// Microsoft's library gives it: None for a time before 1970 or after the year 3000.
+fn broken(t: i64, local: bool) -> Option<Tm> {
+    if !(0..=LAST_TIME).contains(&t) {
+        return None;
+    }
+    let mut out = [0i32; 14];
+    let r = unsafe { if local { localtime_r(&t, &mut out) } else { gmtime_r(&t, &mut out) } };
+    (!r.is_null()).then(|| Tm(out[..9].try_into().unwrap()))
+}
+
+thread_local! {
+    /// The calling thread's own `struct tm` that `_gmtime64` and `_localtime64` answer with, as
+    /// Microsoft's library keeps one a thread.
+    static TM: std::cell::UnsafeCell<Tm> = std::cell::UnsafeCell::new(Tm::default());
+}
+
+/// `*t` in UTC, in the calling thread's own structure; null with errno EINVAL for no time or one
+/// out of range (before 1970, after the year 3000).
+unsafe extern "win64" fn gmtime64(t: *const i64) -> *mut Tm {
+    unsafe { into_thread_tm(t, false) }
+}
+/// `*t` in the system's time zone, as `_gmtime64` otherwise.
+unsafe extern "win64" fn localtime64(t: *const i64) -> *mut Tm {
+    unsafe { into_thread_tm(t, true) }
+}
+unsafe fn into_thread_tm(t: *const i64, local: bool) -> *mut Tm {
+    match (!t.is_null()).then(|| broken(unsafe { *t }, local)).flatten() {
+        Some(tm) => TM.with(|c| {
+            unsafe { *c.get() = tm };
+            c.get()
+        }),
+        None => {
+            super::ERRNO.with(|e| e.set(EINVAL));
+            std::ptr::null_mut()
+        }
+    }
+}
+/// `*t` in UTC written to `out`: 0, or EINVAL for no place, no time or one out of range (the
+/// structure then all -1, as Microsoft's library leaves it).
+unsafe extern "win64" fn gmtime64_s(out: *mut Tm, t: *const i64) -> i32 {
+    unsafe { into_tm(out, t, false) }
+}
+/// `*t` in the system's time zone written to `out`, as `_gmtime64_s` otherwise.
+unsafe extern "win64" fn localtime64_s(out: *mut Tm, t: *const i64) -> i32 {
+    unsafe { into_tm(out, t, true) }
+}
+unsafe fn into_tm(out: *mut Tm, t: *const i64, local: bool) -> i32 {
+    if out.is_null() {
+        return EINVAL;
+    }
+    match (!t.is_null()).then(|| broken(unsafe { *t }, local)).flatten() {
+        Some(tm) => {
+            unsafe { *out = tm };
+            0
+        }
+        None => {
+            unsafe { *out = Tm([-1; 9]) };
+            EINVAL
+        }
+    }
+}
+
 pub(super) fn written() -> Vec<(&'static str, usize)> {
     macro_rules! t { ($($name:literal = $f:expr),* $(,)?) => { vec![$(($name, $f as *const () as usize)),*] } }
     t![
@@ -246,7 +326,7 @@ pub(super) fn written() -> Vec<(&'static str, usize)> {
         "_get_narrow_winmain_command_line" = get_narrow_winmain_command_line,
         "_register_thread_local_exe_atexit_callback" = register_thread_local_exe_atexit_callback,
         "_seh_filter_exe" = seh_filter, "_seh_filter_dll" = seh_filter,
-        "_time64" = time64, "qsort" = qsort, "bsearch" = bsearch, "rand" = rand, "srand" = srand, "rand_s" = rand_s,
+        "_time64" = time64, "_gmtime64" = gmtime64, "_localtime64" = localtime64, "_gmtime64_s" = gmtime64_s, "_localtime64_s" = localtime64_s, "qsort" = qsort, "bsearch" = bsearch, "rand" = rand, "srand" = srand, "rand_s" = rand_s,
     ]
 }
 
@@ -254,6 +334,29 @@ pub(super) fn written() -> Vec<(&'static str, usize)> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+    #[test]
+    fn times_are_broken_down_as_microsofts_library_does() {
+        unsafe {
+            // 2026-11-29 12:34:56 UTC, a Sunday, day 332 of the year (from 0).
+            let t: i64 = 1_795_955_696;
+            let tm = &*gmtime64(&t);
+            assert_eq!(tm.0, [56, 34, 12, 29, 10, 126, 0, 332, 0]);
+            let mut mine = Tm::default();
+            assert_eq!((gmtime64_s(&mut mine, &t), mine), (0, *tm));
+            // The epoch, and the last time converted; before and after them, nothing.
+            assert_eq!((&*gmtime64(&0)).0, [0, 0, 0, 1, 0, 70, 4, 0, 0]);
+            assert_eq!((&*gmtime64(&LAST_TIME)).0[..6], [59, 59, 23, 31, 11, 1100]);
+            assert!(gmtime64(&-1).is_null() && gmtime64(&(LAST_TIME + 1)).is_null() && gmtime64(std::ptr::null()).is_null());
+            assert_eq!((gmtime64_s(&mut mine, &-1), mine), (EINVAL, Tm([-1; 9])));
+            assert_eq!(localtime64_s(std::ptr::null_mut(), &t), EINVAL);
+            // Local time is the system's zone: the same instant, so the same minutes and seconds
+            // in any zone on whole quarter hours.
+            assert_eq!(localtime64_s(&mut mine, &t), 0);
+            assert_eq!(mine.0[0], 56);
+            assert_eq!((&*localtime64(&t)).0[0], 56);
+        }
+    }
 
     static TRAIL: AtomicU32 = AtomicU32::new(0);
     unsafe extern "win64" fn one() { TRAIL.store(TRAIL.load(SeqCst) * 10 + 1, SeqCst); }

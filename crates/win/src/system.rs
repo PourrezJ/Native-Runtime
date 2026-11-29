@@ -364,6 +364,45 @@ pub unsafe extern "win64" fn VirtualQueryEx(process: isize, addr: usize, info: *
     unsafe { crate::memory::VirtualQuery(addr, info, len) }
 }
 /// Random bytes from the system (`rand_s`, and the generator behind BCryptGenRandom).
+/// BCryptOpenAlgorithmProvider: the random-number generator ("RNG", Windows' own default) is
+/// this system's random source, its handle a constant of ours; no other algorithm is written
+/// (STATUS_NOT_FOUND, 0xC0000225, as Windows answers an algorithm it has not).
+#[no_mangle]
+pub unsafe extern "win64" fn BCryptOpenAlgorithmProvider(out: *mut usize, algorithm: *const u16, _implementation: *const u16, _flags: u32) -> i32 {
+    if out.is_null() || algorithm.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if unsafe { crate::wide(algorithm) } != "RNG" {
+        return 0xC000_0225u32 as i32;
+    }
+    unsafe { *out = RNG };
+    0
+}
+/// The handle BCryptOpenAlgorithmProvider gives for "RNG".
+const RNG: usize = 0x524e_4700;
+const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
+/// BCRYPT_USE_SYSTEM_PREFERRED_RNG: no handle, the system's generator.
+const SYSTEM_RNG: u32 = 2;
+
+/// BCryptGenRandom: `len` random bytes from this system's source (getrandom), through the RNG
+/// handle or with BCRYPT_USE_SYSTEM_PREFERRED_RNG and no handle.
+#[no_mangle]
+pub unsafe extern "win64" fn BCryptGenRandom(algorithm: usize, out: *mut u8, len: u32, flags: u32) -> i32 {
+    if !(algorithm == RNG || (algorithm == 0 && flags & SYSTEM_RNG != 0)) {
+        return STATUS_INVALID_HANDLE;
+    }
+    if out.is_null() && len != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if len == 0 || random(unsafe { std::slice::from_raw_parts_mut(out, len as usize) }) { 0 } else { 0xC000_0001u32 as i32 }
+}
+/// BCryptCloseAlgorithmProvider: the RNG handle let go (nothing is held behind it).
+#[no_mangle]
+pub unsafe extern "win64" fn BCryptCloseAlgorithmProvider(algorithm: usize, _flags: u32) -> i32 {
+    if algorithm == RNG { 0 } else { STATUS_INVALID_HANDLE }
+}
+
 pub(crate) fn random(buf: &mut [u8]) -> bool {
     let mut done = 0;
     while done < buf.len() {
@@ -432,6 +471,21 @@ pub unsafe extern "win64" fn FlsSetValue(index: u32, value: usize) -> i32 {
 #[allow(unused_unsafe)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_random_number_generator_is_the_systems() {
+        unsafe {
+            let w: Vec<u16> = "RNG\0".encode_utf16().collect();
+            let mut h = 0usize;
+            assert_eq!((BCryptOpenAlgorithmProvider(&mut h, w.as_ptr(), std::ptr::null(), 0), h), (0, RNG));
+            let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+            assert_eq!((BCryptGenRandom(h, a.as_mut_ptr(), 32, 0), BCryptGenRandom(0, b.as_mut_ptr(), 32, SYSTEM_RNG)), (0, 0));
+            assert!(a != b && a != [0; 32]);
+            assert_eq!(BCryptGenRandom(0, a.as_mut_ptr(), 32, 0), STATUS_INVALID_HANDLE, "no handle and not the system's");
+            let sha: Vec<u16> = "SHA256\0".encode_utf16().collect();
+            assert_eq!(BCryptOpenAlgorithmProvider(&mut h, sha.as_ptr(), std::ptr::null(), 0), 0xC000_0225u32 as i32);
+            assert_eq!((BCryptCloseAlgorithmProvider(RNG, 0), BCryptCloseAlgorithmProvider(7, 0)), (0, STATUS_INVALID_HANDLE));
+        }
+    }
     #[test]
     fn dates_go_to_fields_and_back_and_the_system_is_described() {
         // 2026-11-29 14:30:15.250, a Sunday.

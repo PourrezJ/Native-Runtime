@@ -4,7 +4,8 @@
 //! written here is what these calls themselves keep and answer on Windows, which needs none of
 //! that: per thread, how often COM was initialized and in which model (it decides S_OK, S_FALSE
 //! or RPC_E_CHANGED_MODE), and task memory, which is the C allocator's. Making an object
-//! (CoCreateInstance) is not written here.
+//! (CoCreateInstance) answers for a class as Windows does where it is not installed: no class
+//! is registered here.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -71,9 +72,103 @@ pub unsafe extern "win64" fn CoTaskMemFree(block: *mut c_void) {
     unsafe { free(block) }
 }
 
+pub const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
+pub const E_POINTER: i32 = 0x8000_4003u32 as i32;
+
+/// CoCreateInstance for code built for Windows (the game's import): there is no class store on
+/// Linux, so no class is registered, and the answer is Windows' own for a component that is not
+/// installed: REGDB_E_CLASSNOTREG, with the out pointer null (E_POINTER where there is none).
+/// Each class asked is said once on the error stream, so a run names what the game looked for.
+/// (The runtime's own crates have their CoCreateInstance in `facade`, which makes the one object
+/// they use, the audio endpoint enumerator, for Rust callers only.)
+#[no_mangle]
+pub unsafe extern "win64" fn CoCreateInstance(clsid: *const [u8; 16], _outer: *mut c_void, _context: u32, _iid: *const [u8; 16], out: *mut *mut c_void) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *out = std::ptr::null_mut() };
+    if !clsid.is_null() {
+        static SAID: std::sync::Mutex<Vec<[u8; 16]>> = std::sync::Mutex::new(Vec::new());
+        let c = unsafe { *clsid };
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.contains(&c) {
+            said.push(c);
+            let d1 = u32::from_le_bytes(c[..4].try_into().unwrap());
+            let (d2, d3) = (u16::from_le_bytes([c[4], c[5]]), u16::from_le_bytes([c[6], c[7]]));
+            eprintln!("win: CoCreateInstance of class {d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{}: no class is registered here (REGDB_E_CLASSNOTREG)", c[8], c[9], c[10..].iter().map(|b| format!("{b:02x}")).collect::<String>());
+        }
+    }
+    REGDB_E_CLASSNOTREG
+}
+
+/// CoCreateGuid: a new identifier of version 4 (random, RFC 4122's variant), from this system's
+/// random source. E_POINTER for no place; E_FAIL (0x80004005) should the source fail.
+#[no_mangle]
+pub unsafe extern "win64" fn CoCreateGuid(out: *mut [u8; 16]) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let mut g = [0u8; 16];
+    if !crate::system::random(&mut g) {
+        return 0x8000_4005u32 as i32;
+    }
+    // Version 4 in the high nibble of the third field (bytes 6..8 little-endian: byte 7), the
+    // variant 10 in the top bits of byte 8.
+    g[7] = (g[7] & 0x0f) | 0x40;
+    g[8] = (g[8] & 0x3f) | 0x80;
+    unsafe { *out = g };
+    S_OK
+}
+
+/// StringFromGUID2: the identifier as COM writes it, `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`
+/// in capitals, NUL-ended, into `out` of `room` characters: the count written with the NUL (39),
+/// or 0 when it does not fit (nothing written).
+#[no_mangle]
+pub unsafe extern "win64" fn StringFromGUID2(guid: *const [u8; 16], out: *mut u16, room: i32) -> i32 {
+    if guid.is_null() || out.is_null() || room < 39 {
+        return 0;
+    }
+    let g = unsafe { *guid };
+    let d1 = u32::from_le_bytes(g[..4].try_into().unwrap());
+    let (d2, d3) = (u16::from_le_bytes([g[4], g[5]]), u16::from_le_bytes([g[6], g[7]]));
+    let text = format!("{{{d1:08X}-{d2:04X}-{d3:04X}-{:02X}{:02X}-{}}}", g[8], g[9], g[10..].iter().map(|b| format!("{b:02X}")).collect::<String>());
+    for (i, c) in text.encode_utf16().chain([0]).enumerate() {
+        unsafe { *out.add(i) = c };
+    }
+    39
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifiers_are_made_new_and_written_as_com_writes_them() {
+        let (mut a, mut b) = ([0u8; 16], [0u8; 16]);
+        unsafe {
+            assert_eq!((CoCreateGuid(&mut a), CoCreateGuid(&mut b)), (S_OK, S_OK));
+            assert_ne!(a, b);
+            assert_eq!((a[7] >> 4, a[8] >> 6), (4, 2), "version 4, RFC 4122's variant");
+            // IID_IUnknown, as COM spells it.
+            let unknown = [0u8, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+            let mut text = [0u16; 40];
+            assert_eq!(StringFromGUID2(&unknown, text.as_mut_ptr(), 40), 39);
+            assert_eq!(String::from_utf16_lossy(&text[..38]), "{00000000-0000-0000-C000-000000000046}");
+            assert_eq!((text[38], StringFromGUID2(&unknown, text.as_mut_ptr(), 38)), (0, 0), "38 characters are too few");
+            assert_eq!(CoCreateGuid(std::ptr::null_mut()), E_POINTER);
+        }
+    }
+
+    #[test]
+    fn no_class_is_registered() {
+        let clsid = [0x11u8; 16];
+        let mut out = 7usize as *mut c_void;
+        unsafe {
+            assert_eq!(CoCreateInstance(&clsid, std::ptr::null_mut(), 1, &clsid, &mut out), REGDB_E_CLASSNOTREG);
+            assert!(out.is_null());
+            assert_eq!(CoCreateInstance(&clsid, std::ptr::null_mut(), 1, &clsid, std::ptr::null_mut()), E_POINTER);
+        }
+    }
 
     #[test]
     fn a_threads_apartment_is_counted_and_keeps_its_model() {
