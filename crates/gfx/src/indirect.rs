@@ -79,7 +79,7 @@ fn signature(obj: *mut c_void) -> Option<(Shape, u32)> {
 // exe: X-118 (the five signatures), X-446..X-453 (slot 61, its arguments)
 /// ExecuteIndirect as Direct3D 12 has it: (signature, MaxCommandCount, argument buffer and
 /// offset, count buffer and offset), all game objects of ours.
-pub(crate) unsafe extern "system" fn execute(this: *mut c_void, sig: *mut c_void, max: u32, args: *mut c_void, args_off: u64, count: *mut c_void, count_off: u64) {
+pub(crate) unsafe extern "win64" fn execute(this: *mut c_void, sig: *mut c_void, max: u32, args: *mut c_void, args_off: u64, count: *mut c_void, count_off: u64) {
     let _ours = crate::ours_at(114, "indirect_execute");
     crate::tally(crate::INDIRECT);
     CALLS.hit();

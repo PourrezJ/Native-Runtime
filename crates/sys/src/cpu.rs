@@ -5,8 +5,8 @@
 
 use std::sync::OnceLock;
 
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
     fn GetLogicalProcessorInformation(buf: *mut u8, len: *mut u32) -> i32;
     fn SetThreadGroupAffinity(thread: isize, new: *const GroupAffinity, old: *mut GroupAffinity) -> i32;
     fn GetThreadGroupAffinity(thread: isize, out: *mut GroupAffinity) -> i32;
@@ -63,7 +63,7 @@ static PINNED: host::Counter = host::Counter::new("sys: thread affinities set (g
 
 /// GetLogicalProcessorInformation: the PC's own records, every mask in game numbering and
 /// every core marked single-thread.
-pub(crate) unsafe extern "system" fn logical_processor_information(buf: *mut u8, len: *mut u32) -> i32 {
+pub(crate) unsafe extern "win64" fn logical_processor_information(buf: *mut u8, len: *mut u32) -> i32 {
     ASKED.hit();
     let t = topology();
     if len.is_null() {
@@ -89,7 +89,7 @@ pub(crate) unsafe extern "system" fn logical_processor_information(buf: *mut u8,
     1
 }
 
-pub(crate) unsafe extern "system" fn set_thread_group_affinity(thread: isize, new: *const GroupAffinity, old: *mut GroupAffinity) -> i32 {
+pub(crate) unsafe extern "win64" fn set_thread_group_affinity(thread: isize, new: *const GroupAffinity, old: *mut GroupAffinity) -> i32 {
     if new.is_null() {
         return SetThreadGroupAffinity(thread, new, old);
     }
@@ -106,7 +106,7 @@ pub(crate) unsafe extern "system" fn set_thread_group_affinity(thread: isize, ne
     r
 }
 
-pub(crate) unsafe extern "system" fn get_thread_group_affinity(thread: isize, out: *mut GroupAffinity) -> i32 {
+pub(crate) unsafe extern "win64" fn get_thread_group_affinity(thread: isize, out: *mut GroupAffinity) -> i32 {
     let r = GetThreadGroupAffinity(thread, out);
     if r != 0 && !out.is_null() {
         (*out).mask = to_game(&topology().cores, (*out).mask);

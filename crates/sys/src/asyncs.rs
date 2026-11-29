@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct Block {
     pub queue: usize,
     pub context: *mut c_void,
-    pub callback: Option<unsafe extern "system" fn(*mut Block)>,
+    pub callback: Option<unsafe extern "win64" fn(*mut Block)>,
     pub internal: [usize; 4],
 }
 
@@ -30,8 +30,8 @@ pub(crate) struct ProviderData {
     pub context: *mut c_void,
 }
 
-pub(crate) type Provider = unsafe extern "system" fn(u32, *const ProviderData) -> i32;
-type Work = unsafe extern "system" fn(*mut Block) -> i32;
+pub(crate) type Provider = unsafe extern "win64" fn(u32, *const ProviderData) -> i32;
+type Work = unsafe extern "win64" fn(*mut Block) -> i32;
 
 const BEGIN: u32 = 0;
 const DO_WORK: u32 = 1;
@@ -101,7 +101,7 @@ struct Deliver {
     cleanup: Option<(Provider, usize)>,
 }
 
-unsafe extern "system" fn deliver(ctx: *mut c_void, _canceled: bool) {
+unsafe extern "win64" fn deliver(ctx: *mut c_void, _canceled: bool) {
     let d = Box::from_raw(ctx as *mut Deliver);
     if let Some(f) = (*d.block).callback {
         f(d.block);
@@ -111,7 +111,7 @@ unsafe extern "system" fn deliver(ctx: *mut c_void, _canceled: bool) {
     }
 }
 
-unsafe extern "system" fn do_work(ctx: *mut c_void, canceled: bool) {
+unsafe extern "win64" fn do_work(ctx: *mut c_void, canceled: bool) {
     let block = ctx as *mut Block;
     if canceled {
         complete(0, block, E_ABORT, 0);
@@ -127,7 +127,7 @@ unsafe extern "system" fn do_work(ctx: *mut c_void, canceled: bool) {
 }
 
 // Slot 3: XAsyncGetStatus(block, wait).
-pub(crate) unsafe extern "system" fn get_status(_this: usize, block: *mut Block, wait: bool) -> i32 {
+pub(crate) unsafe extern "win64" fn get_status(_this: usize, block: *mut Block, wait: bool) -> i32 {
     let mut g = CALLS.lock().unwrap();
     loop {
         match g.get_or_insert_with(HashMap::new).get(&(block as usize)) {
@@ -139,7 +139,7 @@ pub(crate) unsafe extern "system" fn get_status(_this: usize, block: *mut Block,
 }
 
 // Slot 4: XAsyncGetResultSize(block, out size).
-pub(crate) unsafe extern "system" fn get_result_size(_this: usize, block: *mut Block, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn get_result_size(_this: usize, block: *mut Block, out: *mut usize) -> i32 {
     with(|c| match c.get(&(block as usize)) {
         None => E_INVALIDARG,
         Some(x) if x.status != S_OK => x.status,
@@ -153,7 +153,7 @@ pub(crate) unsafe extern "system" fn get_result_size(_this: usize, block: *mut B
 }
 
 // Slot 5: XAsyncCancel(block).
-pub(crate) unsafe extern "system" fn cancel(_this: usize, block: *mut Block) {
+pub(crate) unsafe extern "win64" fn cancel(_this: usize, block: *mut Block) {
     let src = with(|c| c.get(&(block as usize)).filter(|x| x.status == E_PENDING).map(|x| x.source.clone()));
     if let Some(Source::Provider(p, pc)) = src {
         call(p, CANCEL, block, pc, 0, std::ptr::null_mut());
@@ -161,7 +161,7 @@ pub(crate) unsafe extern "system" fn cancel(_this: usize, block: *mut Block) {
     complete(0, block, E_ABORT, 0);
 }
 
-unsafe extern "system" fn run_provider(op: u32, d: *const ProviderData) -> i32 {
+unsafe extern "win64" fn run_provider(op: u32, d: *const ProviderData) -> i32 {
     let d = &*d;
     match op {
         BEGIN => schedule(0, d.block, 0),
@@ -176,7 +176,7 @@ unsafe extern "system" fn run_provider(op: u32, d: *const ProviderData) -> i32 {
 }
 
 // Slot 6: XAsyncRun(block, work): the work on the block's queue's work port.
-pub(crate) unsafe extern "system" fn run(_this: usize, block: *mut Block, work: Option<Work>) -> i32 {
+pub(crate) unsafe extern "win64" fn run(_this: usize, block: *mut Block, work: Option<Work>) -> i32 {
     match work {
         Some(w) => begin(0, block, w as usize as *mut c_void, std::ptr::null(), std::ptr::null(), Some(run_provider)),
         None => E_INVALIDARG,
@@ -184,7 +184,7 @@ pub(crate) unsafe extern "system" fn run(_this: usize, block: *mut Block, work: 
 }
 
 // Slot 7: XAsyncBegin(block, context, identity, identity name, provider).
-pub(crate) unsafe extern "system" fn begin(_this: usize, block: *mut Block, ctx: *mut c_void, identity: *const c_void, _name: *const i8, provider: Option<Provider>) -> i32 {
+pub(crate) unsafe extern "win64" fn begin(_this: usize, block: *mut Block, ctx: *mut c_void, identity: *const c_void, _name: *const i8, provider: Option<Provider>) -> i32 {
     let (Some(p), false) = (provider, block.is_null()) else { return E_INVALIDARG };
     start(block, Source::Provider(p, ctx as usize), identity as usize);
     let hr = call(p, BEGIN, block, ctx as usize, 0, std::ptr::null_mut());
@@ -198,7 +198,7 @@ pub(crate) unsafe extern "system" fn begin(_this: usize, block: *mut Block, ctx:
 }
 
 // Slot 9: XAsyncSchedule(block, delay ms): the provider's do-work on the work port.
-pub(crate) unsafe extern "system" fn schedule(_this: usize, block: *mut Block, delay_ms: u32) -> i32 {
+pub(crate) unsafe extern "win64" fn schedule(_this: usize, block: *mut Block, delay_ms: u32) -> i32 {
     if block.is_null() {
         return E_INVALIDARG;
     }
@@ -207,7 +207,7 @@ pub(crate) unsafe extern "system" fn schedule(_this: usize, block: *mut Block, d
 }
 
 // Slot 10: XAsyncComplete(block, result, result size).
-pub(crate) unsafe extern "system" fn complete(_this: usize, block: *mut Block, hr: i32, size: usize) {
+pub(crate) unsafe extern "win64" fn complete(_this: usize, block: *mut Block, hr: i32, size: usize) {
     if hr == E_PENDING {
         return;
     }
@@ -236,7 +236,7 @@ pub(crate) unsafe extern "system" fn complete(_this: usize, block: *mut Block, h
 }
 
 // Slot 11: XAsyncGetResult(block, identity, buffer size, buffer, out used).
-pub(crate) unsafe extern "system" fn get_result(_this: usize, block: *mut Block, identity: *const c_void, size: usize, buf: *mut c_void, used: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn get_result(_this: usize, block: *mut Block, identity: *const c_void, size: usize, buf: *mut c_void, used: *mut usize) -> i32 {
     let got = with(|c| match c.get(&(block as usize)) {
         None => Err(E_INVALIDARG),
         Some(x) if x.status != S_OK => Err(x.status),
@@ -270,16 +270,16 @@ mod tests {
     use std::sync::atomic::{AtomicI32, Ordering};
 
     static SEEN: AtomicI32 = AtomicI32::new(0);
-    unsafe extern "system" fn done(b: *mut Block) {
+    unsafe extern "win64" fn done(b: *mut Block) {
         SEEN.store(get_status(0, b, false), Ordering::SeqCst);
     }
     static ID: u8 = 0;
     static FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    unsafe extern "system" fn flag(_: *mut Block) {
+    unsafe extern "win64" fn flag(_: *mut Block) {
         FLAG.store(true, Ordering::SeqCst);
     }
 
-    unsafe extern "system" fn provider(op: u32, d: *const ProviderData) -> i32 {
+    unsafe extern "win64" fn provider(op: u32, d: *const ProviderData) -> i32 {
         let d = &*d;
         match op {
             BEGIN => schedule(0, d.block, 0),

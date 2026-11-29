@@ -133,7 +133,7 @@ pub fn chunk_handed(va: usize, len: usize) {
 /// After each call of the game's chunk pool pop (two call-hook sites in `sites\mem.patches.txt`,
 /// exe: X-248): the pop returned a chunk record or 0; the chunk is at record + 0x10 and is
 /// [the chunk size word] bytes long (exe: X-249, X-250).
-pub(crate) unsafe extern "system" fn chunk_popped(record: usize, _rcx: usize, _rdx: usize, _r8: usize, _r9: usize) {
+pub(crate) unsafe extern "win64" fn chunk_popped(record: usize, _rcx: usize, _rdx: usize, _r8: usize, _r9: usize) {
     // Off unless asked (VICTORY_MEM_RING=1): the graphics heap is one in-place home at the game's
     // offsets (exe: X-416), which the card reads directly; the ring's places would be other addresses.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

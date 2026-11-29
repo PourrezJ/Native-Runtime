@@ -22,13 +22,13 @@ static ALLOCS: host::Counter = host::Counter::new("sys: audio memory blocks hand
 static COMMANDS: host::Counter = host::Counter::new("sys: audio commands answered with empty results (VICTORY_SOUND off: no decode)");
 static DSP: host::Counter = host::Counter::new("sys: audio effect calls answered (the round trip with VICTORY_SOUND=1, else nothing)");
 
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+extern "win64" {
     fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize;
     fn VirtualFree(addr: usize, size: usize, kind: u32) -> i32;
 }
-#[link(name = "kernelbase", kind = "raw-dylib")]
-extern "system" {
+#[cfg_attr(windows, link(name = "kernelbase", kind = "raw-dylib"))]
+extern "win64" {
     fn VirtualAlloc2(process: isize, addr: usize, size: usize, kind: u32, protect: u32, params: *mut [u64; 2], count: u32) -> usize;
 }
 
@@ -54,7 +54,7 @@ fn token() -> usize {
 }
 
 // ApuCreateHeap(size, ...) -> HRESULT.
-pub(crate) unsafe extern "system" fn create_heap(size: usize, x: u32) -> i32 {
+pub(crate) unsafe extern "win64" fn create_heap(size: usize, x: u32) -> i32 {
     HEAPS.hit();
     host::log!("sys: audio heap of {} MiB ({x:#x}): blocks are PC memory of their own", size >> 20);
     0
@@ -62,7 +62,7 @@ pub(crate) unsafe extern "system" fn create_heap(size: usize, x: u32) -> i32 {
 
 // ApuAlloc(out address, heap, size, alignment, kind) -> HRESULT: zeroed memory at the
 // alignment asked (any power of two).
-pub(crate) unsafe extern "system" fn alloc(out: *mut usize, _heap: usize, size: u32, align: u32, kind: u32) -> i32 {
+pub(crate) unsafe extern "win64" fn alloc(out: *mut usize, _heap: usize, size: u32, align: u32, kind: u32) -> i32 {
     if out.is_null() || (align != 0 && !align.is_power_of_two()) {
         return 0x8007_0057u32 as i32;
     }
@@ -75,7 +75,7 @@ pub(crate) unsafe extern "system" fn alloc(out: *mut usize, _heap: usize, size: 
 }
 
 // ApuFree(address) -> HRESULT.
-pub(crate) unsafe extern "system" fn free(p: usize) -> i32 {
+pub(crate) unsafe extern "win64" fn free(p: usize) -> i32 {
     if p != 0 {
         unmap(p);
         VirtualFree(p, 0, 0x8000);
@@ -86,7 +86,7 @@ pub(crate) unsafe extern "system" fn free(p: usize) -> i32 {
 // AcpHalAllocateShapeContexts(contexts) -> HRESULT. The game zeroes the first 16 bytes, puts
 // the count it wants at +0x10 and then clears count * 64 bytes at the pointer at +0x38; every
 // pointer slot from +0x18 to +0x38 gets zeroed memory of that size.
-pub(crate) unsafe extern "system" fn allocate_shape_contexts(c: *mut u8) -> i32 {
+pub(crate) unsafe extern "win64" fn allocate_shape_contexts(c: *mut u8) -> i32 {
     if c.is_null() {
         return 0x8007_0057u32 as i32;
     }
@@ -106,7 +106,7 @@ static SHAPES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 // AcpHalReleaseShapeContexts(): frees what allocate handed out. The game calls it with no
 // arguments at audio shutdown and does not look at the result (exe: ANSWERS.tsv row
 // AcpHalReleaseShapeContexts; read at its caller).
-pub(crate) unsafe extern "system" fn release_shape_contexts(_c: *mut u8) -> i32 {
+pub(crate) unsafe extern "win64" fn release_shape_contexts(_c: *mut u8) -> i32 {
     for p in SHAPES.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
         if p != 0 {
             VirtualFree(p, 0, 0x8000);
@@ -117,22 +117,22 @@ pub(crate) unsafe extern "system" fn release_shape_contexts(_c: *mut u8) -> i32 
 
 // AcpHalCreate(out object): an object whose first method is (this, a, b) and third
 // (this, kind, mask, -1, &size, 0), both answered success.
-unsafe extern "system" fn hal_first(_this: usize, a: u32, b: u32) -> i32 {
+unsafe extern "win64" fn hal_first(_this: usize, a: u32, b: u32) -> i32 {
     host::log!("sys: audio unit method 0 ({a:#x}, {b:#x})");
     0
 }
-unsafe extern "system" fn hal_third(_this: usize, kind: u32, mask: u32, _all: u32, size: *mut u32, _x: usize) -> i32 {
+unsafe extern "win64" fn hal_third(_this: usize, kind: u32, mask: u32, _all: u32, size: *mut u32, _x: usize) -> i32 {
     host::log!("sys: audio unit method 2 (kind {kind}, mask {mask:#x}, size {})", if size.is_null() { 0 } else { *size });
     0
 }
-pub(crate) unsafe extern "system" fn hal_release(_this: usize) -> i32 {
+pub(crate) unsafe extern "win64" fn hal_release(_this: usize) -> i32 {
     0
 }
 // (this) only, the first call of the audio release path; the result is not read. The game then
 // sets its own event and sleeps while a count it zeroed at create is above zero. Nothing writes
 // that count but the zeroing (exe read: no other reference, and the pointers taken near it go
 // only to AcpHalCreate and XApuConnect, ours, which write their out values alone): no wait.
-pub(crate) unsafe extern "system" fn hal_stop(_this: usize) -> i32 {
+pub(crate) unsafe extern "win64" fn hal_stop(_this: usize) -> i32 {
     0
 }
 /// The AcpHal object's written methods, by slot.
@@ -147,7 +147,7 @@ pub(crate) fn hal_slot(i: usize) -> Option<usize> {
         _ => return None,
     })
 }
-pub(crate) unsafe extern "system" fn hal_create(out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn hal_create(out: *mut usize) -> i32 {
     static OBJ: OnceLock<usize> = OnceLock::new();
     if out.is_null() {
         return 0x8007_0057u32 as i32;
@@ -162,7 +162,7 @@ pub(crate) unsafe extern "system" fn hal_create(out: *mut usize) -> i32 {
 
 // XApuConnect(out, out base, out handle) -> HRESULT. The game copies audio to base + slot *
 // 0x280 and points commands at base + 0x14000 + slot * 0x1e00: 2 MiB for 256 voices (X-261).
-pub(crate) unsafe extern "system" fn apu_connect(a: *mut usize, base: *mut usize, c: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn apu_connect(a: *mut usize, base: *mut usize, c: *mut usize) -> i32 {
     for p in [a, c] {
         if !p.is_null() {
             *p = token();
@@ -179,7 +179,7 @@ pub(crate) unsafe extern "system" fn apu_connect(a: *mut usize, base: *mut usize
     host::log!("sys: audio processor connected (4 MiB of PC memory for the game's voice buffers; X-261 needs 2)");
     0
 }
-pub(crate) unsafe extern "system" fn apu_disconnect(_h: usize) -> i32 {
+pub(crate) unsafe extern "win64" fn apu_disconnect(_h: usize) -> i32 {
     0
 }
 /// Results waiting for the game: (type, voice id, bytes written: lane E's decode, 0 silent).
@@ -194,7 +194,7 @@ fn post(kind: u32, id: u32, bytes: u32) {
 // words are its type and voice id: 1 start, 3 submit, 5 stop. Nothing is played; each is
 // answered as the game handles it (X-264): start {1, id}, submit {3, id}, stop {5, id} and
 // {2, id}, which frees the id.
-pub(crate) unsafe extern "system" fn apu_enqueue(_h: usize, cmd: *const u32, _x: usize) -> i32 {
+pub(crate) unsafe extern "win64" fn apu_enqueue(_h: usize, cmd: *const u32, _x: usize) -> i32 {
     if cmd.is_null() {
         return 0x8007_0057u32 as i32;
     }
@@ -226,7 +226,7 @@ fn silent(kind: u32, id: u32) {
     }
 }
 // XApuGetResultCount(handle, 0) -> how many results wait.
-pub(crate) unsafe extern "system" fn apu_result_count(_h: usize, _x: usize) -> u32 {
+pub(crate) unsafe extern "win64" fn apu_result_count(_h: usize, _x: usize) -> u32 {
     RESULTS.lock().unwrap_or_else(|e| e.into_inner()).len() as u32
 }
 /// The result record the game hands XApuDequeueResult: 0x40 bytes, a submit's bytes written at
@@ -234,7 +234,7 @@ pub(crate) unsafe extern "system" fn apu_result_count(_h: usize, _x: usize) -> u
 const RESULT_BYTES: usize = 0x40;
 
 // XApuDequeueResult(handle, record {type, id, ..., +0x34 bytes written}) -> HRESULT.
-pub(crate) unsafe extern "system" fn apu_dequeue(_h: usize, rec: *mut u32) -> i32 {
+pub(crate) unsafe extern "win64" fn apu_dequeue(_h: usize, rec: *mut u32) -> i32 {
     let Some((kind, id, bytes)) = RESULTS.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
         return 0x8000_4005u32 as i32;
     };
@@ -265,8 +265,8 @@ fn unmap(base: usize) {
     let mut g = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(m) = g.as_mut() else { return };
     let mut info = [0usize; 6]; // MEMORY_BASIC_INFORMATION: region size at +0x18
-    #[link(name = "kernel32", kind = "raw-dylib")]
-    extern "system" {
+    #[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+    extern "win64" {
         fn VirtualQuery(addr: usize, info: *mut [usize; 6], len: usize) -> usize;
     }
     let len = if unsafe { VirtualQuery(base, &mut info, 48) } != 0 { info[3] } else { 1 };
@@ -277,10 +277,10 @@ fn unmap(base: usize) {
         m.free.push(n);
     }
 }
-pub(crate) unsafe extern "system" fn is_valid(_p: usize, _align: u32) -> i32 {
+pub(crate) unsafe extern "win64" fn is_valid(_p: usize, _align: u32) -> i32 {
     1
 }
-pub(crate) unsafe extern "system" fn map_virtual(p: usize) -> u32 {
+pub(crate) unsafe extern "win64" fn map_virtual(p: usize) -> u32 {
     let mut g = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(Default::default);
     if let Some(&n) = m.by.get(&p) {
@@ -301,7 +301,7 @@ pub(crate) unsafe extern "system" fn map_virtual(p: usize) -> u32 {
     m.by.insert(p, n);
     n
 }
-pub(crate) unsafe extern "system" fn map_apu(a: u32) -> usize {
+pub(crate) unsafe extern "win64" fn map_apu(a: u32) -> usize {
     let g = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
     let i = (a / 0x1000) as usize;
     match g.as_ref() {
@@ -311,7 +311,7 @@ pub(crate) unsafe extern "system" fn map_apu(a: u32) -> usize {
 }
 
 // chad.dll, the DSP: connect (.., out handle), activate (0 is success), the rest succeed.
-pub(crate) unsafe extern "system" fn dsp_connect(a: usize, b: u32, c: u32, limit: u32, d: u32, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn dsp_connect(a: usize, b: u32, c: u32, limit: u32, d: u32, out: *mut usize) -> i32 {
     DSP.hit();
     if !out.is_null() {
         *out = token();
@@ -329,15 +329,15 @@ pub(crate) unsafe extern "system" fn dsp_connect(a: usize, b: u32, c: u32, limit
 // command, out ticket) (X-518): lane E's round trip answers them, sound on or off (B = A, the
 // ticket completes): the game reads the status record it is handed and waits on its ticket, so a
 // silent answer that hands back none would stop the first in-game minute (ENGINE-ASKS section 5).
-pub(crate) unsafe extern "system" fn dsp_activate(conn: usize, desc: *const u8, status: *mut usize, handle: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn dsp_activate(conn: usize, desc: *const u8, status: *mut usize, handle: *mut usize) -> i32 {
     DSP.hit();
     dsp::activate(conn, desc, status, handle)
 }
-pub(crate) unsafe extern "system" fn dsp_submit(h: usize, cmd: *const u8, ticket: *mut u32) -> i32 {
+pub(crate) unsafe extern "win64" fn dsp_submit(h: usize, cmd: *const u8, ticket: *mut u32) -> i32 {
     DSP.hit();
     dsp::submit(h, cmd, ticket)
 }
-pub(crate) unsafe extern "system" fn dsp_ok(_a: usize, _b: usize, _c: usize, _d: usize) -> i32 {
+pub(crate) unsafe extern "win64" fn dsp_ok(_a: usize, _b: usize, _c: usize, _d: usize) -> i32 {
     DSP.hit();
     0
 }

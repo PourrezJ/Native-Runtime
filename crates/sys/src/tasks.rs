@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Threading::{CloseThreadpoolTimer, CreateThreadpoolTimer, SetThreadpoolTimer, TrySubmitThreadpoolCallback, PTP_CALLBACK_INSTANCE, PTP_TIMER};
 
-pub(crate) type Callback = unsafe extern "system" fn(*mut c_void, bool);
-type Terminated = unsafe extern "system" fn(*mut c_void);
+pub(crate) type Callback = unsafe extern "win64" fn(*mut c_void, bool);
+type Terminated = unsafe extern "win64" fn(*mut c_void);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Item {
@@ -231,7 +231,7 @@ pub(crate) fn submit_to(h: usize, p: u32, it: Item) -> i32 {
 }
 
 // Slot 12: XTaskQueueCreate(work mode, completion mode, out handle).
-pub(crate) unsafe extern "system" fn create(_this: usize, work: u32, completion: u32, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn create(_this: usize, work: u32, completion: u32, out: *mut usize) -> i32 {
     if out.is_null() || work > IMMEDIATE || completion > IMMEDIATE {
         return E_INVALIDARG;
     }
@@ -244,7 +244,7 @@ pub(crate) unsafe extern "system" fn create(_this: usize, work: u32, completion:
 }
 
 // Slot 13: XTaskQueueCreateComposite(work port, completion port, out handle).
-pub(crate) unsafe extern "system" fn create_composite(_this: usize, work: usize, completion: usize, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn create_composite(_this: usize, work: usize, completion: usize, out: *mut usize) -> i32 {
     let (Some(w), Some(c)) = ((work as *const Port).as_ref(), (completion as *const Port).as_ref()) else { return E_INVALIDARG };
     if out.is_null() {
         return E_INVALIDARG;
@@ -255,7 +255,7 @@ pub(crate) unsafe extern "system" fn create_composite(_this: usize, work: usize,
 }
 
 // Slot 14: XTaskQueueGetPort(queue, port, out port handle).
-pub(crate) unsafe extern "system" fn get_port(_this: usize, q: usize, p: u32, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn get_port(_this: usize, q: usize, p: u32, out: *mut usize) -> i32 {
     match (queue(q).and_then(|q| q.ports.get(p as usize)), out.is_null()) {
         (Some(&pt), false) => {
             *out = pt as *const Port as usize;
@@ -266,7 +266,7 @@ pub(crate) unsafe extern "system" fn get_port(_this: usize, q: usize, p: u32, ou
 }
 
 // Slot 15: XTaskQueueDuplicateHandle(queue, out handle).
-pub(crate) unsafe extern "system" fn duplicate(_this: usize, q: usize, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn duplicate(_this: usize, q: usize, out: *mut usize) -> i32 {
     host::contract!("task queue duplicate: a queue of ours and an out handle", queue(q).is_some() && !out.is_null(), "queue {q:#x}, out {out:?}");
     match (queue(q), out.is_null()) {
         (Some(x), false) => {
@@ -279,12 +279,12 @@ pub(crate) unsafe extern "system" fn duplicate(_this: usize, q: usize, out: *mut
 }
 
 // Slot 16: XTaskQueueDispatch(queue, port, timeout ms) -> bool.
-pub(crate) unsafe extern "system" fn dispatch(_this: usize, q: usize, p: u32, timeout_ms: u32) -> bool {
+pub(crate) unsafe extern "win64" fn dispatch(_this: usize, q: usize, p: u32, timeout_ms: u32) -> bool {
     queue(q).is_some_and(|q| dispatch_one(q, p, timeout_ms))
 }
 
 // Slot 17: XTaskQueueCloseHandle(queue).
-pub(crate) unsafe extern "system" fn close(_this: usize, q: usize) {
+pub(crate) unsafe extern "win64" fn close(_this: usize, q: usize) {
     if let Some(q) = queue(q) {
         // ponytail: queues are never freed (a callback may still hold one); counted only.
         q.refs.fetch_sub(1, Ordering::AcqRel);
@@ -292,17 +292,17 @@ pub(crate) unsafe extern "system" fn close(_this: usize, q: usize) {
 }
 
 // Slot 18: XTaskQueueSubmitCallback(queue, port, context, callback).
-pub(crate) unsafe extern "system" fn submit_callback(_this: usize, q: usize, p: u32, ctx: *mut c_void, cb: Callback) -> i32 {
+pub(crate) unsafe extern "win64" fn submit_callback(_this: usize, q: usize, p: u32, ctx: *mut c_void, cb: Callback) -> i32 {
     submit_to(q, p, Item { ctx: ctx as usize, cb, due: None })
 }
 
 // Slot 19: XTaskQueueSubmitDelayedCallback(queue, port, delay ms, context, callback).
-pub(crate) unsafe extern "system" fn submit_delayed(_this: usize, q: usize, p: u32, ms: u32, ctx: *mut c_void, cb: Callback) -> i32 {
+pub(crate) unsafe extern "win64" fn submit_delayed(_this: usize, q: usize, p: u32, ms: u32, ctx: *mut c_void, cb: Callback) -> i32 {
     submit_to(q, p, Item { ctx: ctx as usize, cb, due: Some(Instant::now() + Duration::from_millis(ms as u64)) })
 }
 
 // Slot 22: XTaskQueueTerminate(queue, wait, context, terminated callback).
-pub(crate) unsafe extern "system" fn terminate(_this: usize, q: usize, wait: bool, ctx: *mut c_void, cb: Option<Terminated>) -> i32 {
+pub(crate) unsafe extern "win64" fn terminate(_this: usize, q: usize, wait: bool, ctx: *mut c_void, cb: Option<Terminated>) -> i32 {
     let Some(q) = queue(q) else { return E_INVALIDARG };
     q.terminated.store(true, Ordering::Release);
     // Pending callbacks are told they were canceled, then the terminated callback runs.
@@ -333,19 +333,19 @@ pub(crate) unsafe extern "system" fn terminate(_this: usize, q: usize, wait: boo
 }
 
 // Slot 25: XTaskQueueGetCurrentProcessTaskQueue(out handle) -> bool (a duplicated handle).
-pub(crate) unsafe extern "system" fn get_process_queue(_this: usize, out: *mut usize) -> bool {
+pub(crate) unsafe extern "win64" fn get_process_queue(_this: usize, out: *mut usize) -> bool {
     !out.is_null() && duplicate(0, process_queue(), out) == S_OK
 }
 
 // Slot 26: XTaskQueueSetCurrentProcessTaskQueue(queue).
-pub(crate) unsafe extern "system" fn set_process_queue(_this: usize, q: usize) {
+pub(crate) unsafe extern "win64" fn set_process_queue(_this: usize, q: usize) {
     if q != 0 && duplicate(0, q, &mut 0) == S_OK {
         PROCESS.store(q, Ordering::Release);
     }
 }
 
 // Slot 29: called with only the object before every queue call (the thread check). Nothing to do.
-pub(crate) unsafe extern "system" fn ensure(_this: usize) {}
+pub(crate) unsafe extern "win64" fn ensure(_this: usize) {}
 
 #[cfg(test)]
 mod tests {
@@ -353,7 +353,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     static RAN: AtomicUsize = AtomicUsize::new(0);
-    unsafe extern "system" fn cb(ctx: *mut c_void, canceled: bool) {
+    unsafe extern "win64" fn cb(ctx: *mut c_void, canceled: bool) {
         RAN.fetch_add(if canceled { 100 } else { ctx as usize }, Ordering::SeqCst);
     }
 
@@ -382,7 +382,7 @@ mod tests {
     }
 
     static ORDER: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-    unsafe extern "system" fn note(ctx: *mut c_void, canceled: bool) {
+    unsafe extern "win64" fn note(ctx: *mut c_void, canceled: bool) {
         ORDER.lock().unwrap().push(if canceled { 1000 + ctx as usize } else { ctx as usize });
     }
 

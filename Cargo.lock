@@ -31,9 +31,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "facade"
+version = "0.0.0"
+dependencies = [
+ "vk",
+ "win",
+]
+
+[[package]]
 name = "gfx"
 version = "0.0.0"
 dependencies = [
+ "facade",
  "host",
  "mem",
  "shader",
@@ -44,6 +53,9 @@ dependencies = [
 [[package]]
 name = "host"
 version = "0.0.0"
+dependencies = [
+ "win",
+]
 
 [[package]]
 name = "libloading"
@@ -59,8 +71,19 @@ dependencies = [
 name = "mem"
 version = "0.0.0"
 dependencies = [
+ "facade",
  "host",
  "windows",
+]
+
+[[package]]
+name = "native"
+version = "0.0.0"
+dependencies = [
+ "gfx",
+ "host",
+ "mem",
+ "sys",
 ]
 
 [[package]]
@@ -97,6 +120,7 @@ dependencies = [
 name = "shader"
 version = "0.0.0"
 dependencies = [
+ "facade",
  "gfx",
  "host",
  "windows",
@@ -128,6 +152,7 @@ dependencies = [
 name = "sys"
 version = "0.0.0"
 dependencies = [
+ "facade",
  "host",
  "windows",
  "windows-sys",
@@ -145,6 +170,10 @@ version = "0.0.0"
 dependencies = [
  "ash",
 ]
+
+[[package]]
+name = "win"
+version = "0.0.0"
 
 [[package]]
 name = "windows"
@@ -269,6 +298,7 @@ dependencies = [
 name = "xlate"
 version = "0.0.0"
 dependencies = [
+ "facade",
  "host",
  "shader",
  "windows",

@@ -17,23 +17,23 @@ static UNWRITTEN_IFACES: host::Counter = host::Counter::new("sys: xgameruntime i
 static ERRORS: host::Counter = host::Counter::new("sys: xgameruntime XErrorReport calls");
 
 // exe: X-92 (verified call; the argument meanings inferred, A-05)
-pub(crate) unsafe extern "system" fn initialize_ex2(a: u64, b: u64, flags: u32, arg: usize) -> i32 {
+pub(crate) unsafe extern "win64" fn initialize_ex2(a: u64, b: u64, flags: u32, arg: usize) -> i32 {
     if STARTED.hit() == 1 {
         host::log!("sys: xgameruntime InitializeApiImplEx2({a:#x}, {b:#x}, {flags:#x}, {arg:#x}): running");
     }
     0
 }
-pub(crate) unsafe extern "system" fn initialize_ex(a: u64, b: u64, flags: u32) -> i32 {
+pub(crate) unsafe extern "win64" fn initialize_ex(a: u64, b: u64, flags: u32) -> i32 {
     initialize_ex2(a, b, flags, 0)
 }
-pub(crate) unsafe extern "system" fn initialize(a: u64, b: u64) -> i32 {
+pub(crate) unsafe extern "win64" fn initialize(a: u64, b: u64) -> i32 {
     initialize_ex2(a, b, 0, 0)
 }
-pub(crate) unsafe extern "system" fn uninitialize() -> i32 {
+pub(crate) unsafe extern "win64" fn uninitialize() -> i32 {
     host::log!("sys: xgameruntime UninitializeApiImpl");
     0
 }
-pub(crate) unsafe extern "system" fn error_report(hr: i32, text: *const i8) -> i32 {
+pub(crate) unsafe extern "win64" fn error_report(hr: i32, text: *const i8) -> i32 {
     ERRORS.hit();
     let t = if text.is_null() { String::new() } else { std::ffi::CStr::from_ptr(text).to_string_lossy().into_owned() };
     host::log!("sys: xgameruntime XErrorReport {hr:#010x} {t}");
@@ -55,7 +55,7 @@ fn guid(p: *const u8) -> String {
 /// Every interface object is COM-shaped ({table, its interface id}): the game releases it
 /// (slot 2) after each use. QueryInterface answers the object itself for IUnknown and its own
 /// interface; any other is an interface not written yet, so it stops by name.
-unsafe extern "system" fn query_interface(this: usize, iid: *const u8, out: *mut usize) -> i32 {
+unsafe extern "win64" fn query_interface(this: usize, iid: *const u8, out: *mut usize) -> i32 {
     const IUNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
     if out.is_null() || iid.is_null() {
         return 0x8000_4003u32 as i32; // E_POINTER
@@ -75,8 +75,8 @@ unsafe extern "system" fn query_interface(this: usize, iid: *const u8, out: *mut
 /// A method table the game indexes, followed by an inaccessible page, so a call past its end
 /// faults (and the crash report names it) instead of jumping to whatever lies there.
 pub(crate) fn guarded_table(entries: &[usize]) -> usize {
-    #[link(name = "kernel32", kind = "raw-dylib")]
-    extern "system" {
+    #[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+    extern "win64" {
         fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize;
     }
     const PAGE: usize = 0x1000;
@@ -93,10 +93,10 @@ pub(crate) fn guarded_table(entries: &[usize]) -> usize {
         at
     }
 }
-unsafe extern "system" fn add_ref(_this: usize) -> u32 {
+unsafe extern "win64" fn add_ref(_this: usize) -> u32 {
     1
 }
-unsafe extern "system" fn release(_this: usize) -> u32 {
+unsafe extern "win64" fn release(_this: usize) -> u32 {
     1
 }
 
@@ -343,7 +343,7 @@ static PACKAGED: host::Counter = host::Counter::new("sys: XPackage asked whether
 pub(crate) fn packaged_from(switch: Option<&str>) -> bool {
     switch != Some("0")
 }
-unsafe extern "system" fn is_packaged(_this: usize) -> bool {
+unsafe extern "win64" fn is_packaged(_this: usize) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| packaged_from(std::env::var("VICTORY_PACKAGED").ok().as_deref()));
     if PACKAGED.hit() == 1 {
@@ -357,7 +357,7 @@ unsafe extern "system" fn is_packaged(_this: usize) -> bool {
 // XNetworkingConnectivityHint: level, cost, IANA interface type (u32 each), then the flags
 // initialized, approaching data limit, over data limit, roaming.
 static OFFLINE: host::Counter = host::Counter::new("sys: network connectivity asked (answered: set up, no connectivity)");
-unsafe extern "system" fn connectivity_hint(_this: usize, hint: *mut u8) -> i32 {
+unsafe extern "win64" fn connectivity_hint(_this: usize, hint: *mut u8) -> i32 {
     if hint.is_null() {
         return 0x8007_0057u32 as i32;
     }
@@ -372,14 +372,14 @@ unsafe extern "system" fn connectivity_hint(_this: usize, hint: *mut u8) -> i32 
 static CHANGE_NOTICES: host::Counter = host::Counter::new("sys: change notices registered (never sent)");
 /// A change-notice registration (queue, context, callback, out token): kept, never called,
 /// since nothing it watches ever changes here.
-pub(crate) unsafe extern "system" fn register_change(_this: usize, _queue: usize, _ctx: usize, _cb: usize, token: *mut u64) -> i32 {
+pub(crate) unsafe extern "win64" fn register_change(_this: usize, _queue: usize, _ctx: usize, _cb: usize, token: *mut u64) -> i32 {
     CHANGE_NOTICES.hit();
     if !token.is_null() {
         *token = CHANGE_NOTICES.get();
     }
     0
 }
-pub(crate) unsafe extern "system" fn unregister_change(_this: usize, _token: u64, _wait: bool) -> bool {
+pub(crate) unsafe extern "win64" fn unregister_change(_this: usize, _token: u64, _wait: bool) -> bool {
     true
 }
 
@@ -388,7 +388,7 @@ pub(crate) unsafe extern "system" fn unregister_change(_this: usize, _token: u64
 const SLOTS: usize = 128;
 
 // exe: X-92; signature (provider GUID, interface GUID, out object) inferred, A-05
-pub(crate) unsafe extern "system" fn query_api(provider: *const u8, iface: *const u8, out: *mut *mut c_void) -> i32 {
+pub(crate) unsafe extern "win64" fn query_api(provider: *const u8, iface: *const u8, out: *mut *mut c_void) -> i32 {
     QUERIES.hit();
     if out.is_null() || iface.is_null() {
         return 0x8000_4003u32 as i32; // E_POINTER
@@ -421,8 +421,8 @@ pub(crate) unsafe extern "system" fn query_api(provider: *const u8, iface: *cons
 mod tests {
     #[test]
     fn an_object_answers_for_itself_and_its_table_ends_at_a_guard_page() {
-        #[link(name = "kernel32", kind = "raw-dylib")]
-        extern "system" {
+        #[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+        extern "win64" {
             fn VirtualQuery(addr: usize, info: *mut [usize; 6], len: usize) -> usize;
         }
         let iface: [u8; 16] = *b"0123456789abcdef";
@@ -430,7 +430,7 @@ mod tests {
         unsafe {
             assert_eq!(super::query_api(iface.as_ptr(), iface.as_ptr(), &mut obj), 0);
             let table = *(obj as *const usize);
-            type Qi = unsafe extern "system" fn(usize, *const u8, *mut usize) -> i32;
+            type Qi = unsafe extern "win64" fn(usize, *const u8, *mut usize) -> i32;
             let qi: Qi = std::mem::transmute(*(table as *const usize));
             let mut out = 0;
             assert_eq!(qi(obj as usize, iface.as_ptr(), &mut out), 0);
@@ -462,7 +462,7 @@ mod tests {
 /// XPackageEnumeratePackages(kind, scope, context, callback): no packages, so the callback is
 /// never called (slot 39, shape (u32, u32, context, callback); inferred, A-05).
 static ENUMERATED: host::Counter = host::Counter::new("sys: XPackage enumerations (answered: no packages)");
-pub(crate) unsafe extern "system" fn enumerate_packages(_this: usize, kind: u32, scope: u32, _ctx: usize, _cb: usize) -> i32 {
+pub(crate) unsafe extern "win64" fn enumerate_packages(_this: usize, kind: u32, scope: u32, _ctx: usize, _cb: usize) -> i32 {
     if ENUMERATED.hit() <= 4 {
         host::log!("sys: XPackageEnumeratePackages(kind {kind}, scope {scope}): no packages");
     }
@@ -472,7 +472,7 @@ pub(crate) unsafe extern "system" fn enumerate_packages(_this: usize, kind: u32,
 /// XPersistentLocalStorageGetPath(size, buffer, used): a folder of ours the game may write,
 /// with a trailing separator (the game appends "settings/").
 static STORAGE: host::Counter = host::Counter::new("sys: persistent local storage path asked");
-pub(crate) unsafe extern "system" fn storage_path(_this: usize, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn storage_path(_this: usize, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
     let dir = host::paths::storage_dir().join("local");
     let _ = std::fs::create_dir_all(&dir);
     let mut s = dir.display().to_string();
@@ -506,20 +506,20 @@ unsafe fn put_text(s: &str, size: usize, buf: *mut u8, used: *mut usize) -> i32 
 
 // XSystem (exe: X-590..X-593). One PC: fixed ids of the GDK's sizes (console id 0x27 and app
 // device id 0x2d bytes with the zero); the sandbox is retail.
-pub(crate) unsafe extern "system" fn console_id(_this: usize, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn console_id(_this: usize, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
     put_text(&"0".repeat(0x26), size, buf, used)
 }
-pub(crate) unsafe extern "system" fn sandbox_id(_this: usize, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn sandbox_id(_this: usize, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
     put_text("RETAIL", size, buf, used)
 }
-pub(crate) unsafe extern "system" fn app_device_id(_this: usize, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn app_device_id(_this: usize, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
     put_text(&"0".repeat(0x2c), size, buf, used)
 }
 
 /// XDisplayTryEnableHdrMode(preference, info) -> XDisplayHdrModeResult: disabled (2). The
 /// game's output was 8-bit sRGB in every present measured (PLAN 3, 16 D): HDR is not a goal.
 static HDR: host::Counter = host::Counter::new("sys: HDR asked (answered: disabled)");
-pub(crate) unsafe extern "system" fn hdr_mode(_this: usize, preference: u32, info: *mut u8) -> u32 {
+pub(crate) unsafe extern "win64" fn hdr_mode(_this: usize, preference: u32, info: *mut u8) -> u32 {
     if HDR.hit() == 1 {
         host::log!("sys: XDisplayTryEnableHdrMode({preference}): disabled");
     }
@@ -542,7 +542,7 @@ pub(crate) fn title() -> Option<u32> {
     })
 }
 
-pub(crate) unsafe extern "system" fn title_id(_this: usize, out: *mut u32) -> i32 {
+pub(crate) unsafe extern "win64" fn title_id(_this: usize, out: *mut u32) -> i32 {
     let Some(id) = title() else {
         host::log!("sys: XGameGetXboxTitleId: no <TitleId> in the game folder's MicrosoftGame.config");
         // E_FAIL: the failure the call can give.
@@ -569,7 +569,7 @@ fn title_in(config: &str) -> Option<u32> {
 /// starts. Here the game is this process, so this executable starts again with the same command
 /// line (the game's exe path names itself) and this one exits. Void, as the GDK declares it: a
 /// failure to start is logged and the game goes on.
-pub(crate) unsafe extern "system" fn launch_new_game(_this: usize, exe: *const i8, args: *const i8, _user: usize) {
+pub(crate) unsafe extern "win64" fn launch_new_game(_this: usize, exe: *const i8, args: *const i8, _user: usize) {
     let s = |p: *const i8| if p.is_null() { String::new() } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() };
     host::log!("sys: XLaunchNewGame({:?}, {:?}): this process starts again and exits", s(exe), s(args));
     let me = std::env::current_exe().expect("this executable");

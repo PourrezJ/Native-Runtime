@@ -122,25 +122,25 @@ unsafe fn original(obj: usize, slot: usize) -> usize {
     *(table as *const usize).add(slot)
 }
 
-type GetReading = unsafe extern "system" fn(usize, u32, usize, *mut usize) -> i32;
-type GetNext = unsafe extern "system" fn(usize, usize, u32, usize, *mut usize) -> i32;
-type GetPad = unsafe extern "system" fn(usize, *mut Pad) -> bool;
+type GetReading = unsafe extern "win64" fn(usize, u32, usize, *mut usize) -> i32;
+type GetNext = unsafe extern "win64" fn(usize, usize, u32, usize, *mut usize) -> i32;
+type GetPad = unsafe extern "win64" fn(usize, *mut Pad) -> bool;
 
-unsafe extern "system" fn current_reading(this: usize, kind: u32, device: usize, out: *mut usize) -> i32 {
+unsafe extern "win64" fn current_reading(this: usize, kind: u32, device: usize, out: *mut usize) -> i32 {
     let hr = std::mem::transmute::<usize, GetReading>(original(this, 4))(this, kind, device, out);
     if hr >= 0 && !out.is_null() && *out != 0 {
         wrap_reading(*out);
     }
     hr
 }
-unsafe extern "system" fn next_reading(this: usize, after: usize, kind: u32, device: usize, out: *mut usize) -> i32 {
+unsafe extern "win64" fn next_reading(this: usize, after: usize, kind: u32, device: usize, out: *mut usize) -> i32 {
     let hr = std::mem::transmute::<usize, GetNext>(original(this, 5))(this, after, kind, device, out);
     if hr >= 0 && !out.is_null() && *out != 0 {
         wrap_reading(*out);
     }
     hr
 }
-unsafe extern "system" fn gamepad_state(this: usize, state: *mut Pad) -> bool {
+unsafe extern "win64" fn gamepad_state(this: usize, state: *mut Pad) -> bool {
     let ok = std::mem::transmute::<usize, GetPad>(original(this, 22))(this, state);
     if !state.is_null() {
         let real = if ok { *state } else { Pad::default() };
@@ -204,7 +204,7 @@ mod tests {
         unsafe {
             wrap(obj, 22, &[(4, current_reading as *const () as usize), (5, next_reading as *const () as usize)]);
             let t = *(obj as *const usize) as *const usize;
-            let now = std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u64>(*t.add(3))(obj);
+            let now = std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> u64>(*t.add(3))(obj);
             assert!(now > 0, "GetCurrentTimestamp through the copied table");
             let mut r = 0usize;
             let hr = std::mem::transmute::<usize, GetReading>(*t.add(4))(obj, 0x0004_0000, 0, &mut r);
@@ -213,22 +213,22 @@ mod tests {
                 let mut s = Pad::default();
                 let rt = *(r as *const usize) as *const usize;
                 std::mem::transmute::<usize, GetPad>(*rt.add(22))(r, &mut s);
-                std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(*rt.add(2))(r);
+                std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> u32>(*rt.add(2))(r);
             }
-            std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(*t.add(2))(obj);
+            std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> u32>(*t.add(2))(obj);
         }
     }
 
     #[test]
     fn a_wrapped_object_keeps_its_other_slots() {
-        unsafe extern "system" fn kind(_: usize) -> u32 {
+        unsafe extern "win64" fn kind(_: usize) -> u32 {
             7
         }
-        unsafe extern "system" fn pad_slot(_: usize, s: *mut Pad) -> bool {
+        unsafe extern "win64" fn pad_slot(_: usize, s: *mut Pad) -> bool {
             *s = Pad { buttons: 5, axes: [0.0; 6] };
             true
         }
-        unsafe extern "system" fn ours(this: usize, s: *mut Pad) -> bool {
+        unsafe extern "win64" fn ours(this: usize, s: *mut Pad) -> bool {
             let ok = std::mem::transmute::<usize, GetPad>(original(this, 22))(this, s);
             (*s).buttons += 1;
             ok
@@ -242,7 +242,7 @@ mod tests {
             wrap(obj, 25, &[(22, ours as *const () as usize)]); // twice is once
             let t = *(obj as *const usize) as *const usize;
             assert_ne!(t, table.as_ptr());
-            assert_eq!(std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(*t.add(3))(obj), 7);
+            assert_eq!(std::mem::transmute::<usize, unsafe extern "win64" fn(usize) -> u32>(*t.add(3))(obj), 7);
             let mut s = Pad::default();
             assert!(std::mem::transmute::<usize, GetPad>(*t.add(22))(obj, &mut s));
             assert_eq!(s.buttons, 6);

@@ -56,8 +56,8 @@ pub(crate) struct BlobInfo {
     name: *const i8,
     size: u32,
 }
-pub(crate) type ContainerCallback = unsafe extern "system" fn(*const ContainerInfo, *mut c_void) -> bool;
-pub(crate) type BlobCallback = unsafe extern "system" fn(*const BlobInfo, *mut c_void) -> bool;
+pub(crate) type ContainerCallback = unsafe extern "win64" fn(*const ContainerInfo, *mut c_void) -> bool;
+pub(crate) type BlobCallback = unsafe extern "win64" fn(*const BlobInfo, *mut c_void) -> bool;
 
 fn encode(name: &str) -> String {
     name.bytes().map(|b| if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
@@ -303,7 +303,7 @@ static READ: u8 = 0;
 static SUBMIT: u8 = 0;
 
 // Slot 4: XGameSaveInitializeProviderAsync(user, config id, sync on demand, block).
-pub(crate) unsafe extern "system" fn initialize_async(_this: usize, _user: usize, config: *const i8, _sync: bool, block: *mut Block) -> i32 {
+pub(crate) unsafe extern "win64" fn initialize_async(_this: usize, _user: usize, config: *const i8, _sync: bool, block: *mut Block) -> i32 {
     host::contract!("save initialize: a block and a configuration id", !block.is_null() && text(config).is_some(), "block {block:?}, config {:?}", text(config));
     if block.is_null() {
         return E_INVALIDARG; // before any folder is made
@@ -334,7 +334,7 @@ pub(crate) unsafe extern "system" fn initialize_async(_this: usize, _user: usize
     asyncs::finish(block, &INIT, hr, give(Provider { root }).to_le_bytes().to_vec())
 }
 // Slot 5: XGameSaveInitializeProviderResult(block, out provider).
-pub(crate) unsafe extern "system" fn initialize_result(_this: usize, block: *mut Block, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn initialize_result(_this: usize, block: *mut Block, out: *mut usize) -> i32 {
     host::contract!("save initialize result: an out provider", !out.is_null(), "out null");
     let mut b = [0u8; 8];
     match asyncs::take(block, &INIT, &mut b) {
@@ -343,19 +343,19 @@ pub(crate) unsafe extern "system" fn initialize_result(_this: usize, block: *mut
     }
 }
 // Slot 6: XGameSaveCloseProvider(provider).
-pub(crate) unsafe extern "system" fn close_provider(_this: usize, p: usize) {
+pub(crate) unsafe extern "win64" fn close_provider(_this: usize, p: usize) {
     if p != 0 {
         drop(Box::from_raw(p as *mut Provider));
     }
 }
 // Slot 8: XGameSaveGetRemainingQuotaAsync(provider, block).
-pub(crate) unsafe extern "system" fn quota_async(_this: usize, p: usize, block: *mut Block) -> i32 {
+pub(crate) unsafe extern "win64" fn quota_async(_this: usize, p: usize, block: *mut Block) -> i32 {
     let Some(p) = handle::<Provider>(p) else { return E_INVALIDARG };
     let left = QUOTA.saturating_sub(used(&p.root)) as i64;
     asyncs::finish(block, &QUOTA_ID, S_OK, left.to_le_bytes().to_vec())
 }
 // Slot 9: XGameSaveGetRemainingQuotaResult(block, out bytes).
-pub(crate) unsafe extern "system" fn quota_result(_this: usize, block: *mut Block, out: *mut i64) -> i32 {
+pub(crate) unsafe extern "win64" fn quota_result(_this: usize, block: *mut Block, out: *mut i64) -> i32 {
     let mut b = [0u8; 8];
     match asyncs::take(block, &QUOTA_ID, &mut b) {
         S_OK => put(out, i64::from_le_bytes(b)),
@@ -363,7 +363,7 @@ pub(crate) unsafe extern "system" fn quota_result(_this: usize, block: *mut Bloc
     }
 }
 // Slot 11: XGameSaveDeleteContainerAsync(provider, name, block).
-pub(crate) unsafe extern "system" fn delete_async(_this: usize, p: usize, name: *const i8, block: *mut Block) -> i32 {
+pub(crate) unsafe extern "win64" fn delete_async(_this: usize, p: usize, name: *const i8, block: *mut Block) -> i32 {
     OPS.hit();
     let hr = match (handle::<Provider>(p), text(name)) {
         (Some(p), Some(n)) if valid(&n) => {
@@ -379,11 +379,11 @@ pub(crate) unsafe extern "system" fn delete_async(_this: usize, p: usize, name: 
     asyncs::finish(block, &DELETE, hr, Vec::new())
 }
 // Slot 12: XGameSaveDeleteContainerResult(block).
-pub(crate) unsafe extern "system" fn delete_result(_this: usize, block: *mut Block) -> i32 {
+pub(crate) unsafe extern "win64" fn delete_result(_this: usize, block: *mut Block) -> i32 {
     asyncs::take(block, &DELETE, &mut [])
 }
 // Slot 13: XGameSaveGetContainerInfo(provider, name, context, callback): called once if it exists.
-pub(crate) unsafe extern "system" fn container_info(_this: usize, p: usize, name: *const i8, ctx: *mut c_void, cb: Option<ContainerCallback>) -> i32 {
+pub(crate) unsafe extern "win64" fn container_info(_this: usize, p: usize, name: *const i8, ctx: *mut c_void, cb: Option<ContainerCallback>) -> i32 {
     host::contract!("save container info: a provider of ours, a name and a callback", handle::<Provider>(p).is_some() && text(name).is_some() && cb.is_some(), "provider {p:#x}, name {:?}, callback {}", text(name), cb.is_some());
     let (Some(p), Some(n), Some(cb)) = (handle::<Provider>(p), text(name), cb) else { return E_INVALIDARG };
     if !valid(&n) {
@@ -393,14 +393,14 @@ pub(crate) unsafe extern "system" fn container_info(_this: usize, p: usize, name
     S_OK
 }
 // Slot 14: XGameSaveEnumerateContainerInfo(provider, context, callback).
-pub(crate) unsafe extern "system" fn enumerate_containers(_this: usize, p: usize, ctx: *mut c_void, cb: Option<ContainerCallback>) -> i32 {
+pub(crate) unsafe extern "win64" fn enumerate_containers(_this: usize, p: usize, ctx: *mut c_void, cb: Option<ContainerCallback>) -> i32 {
     let (Some(p), Some(cb)) = (handle::<Provider>(p), cb) else { return E_INVALIDARG };
     report(&p.root, None, ctx, cb);
     S_OK
 }
 // Slot 16: XGameSaveCreateContainer(provider, name, out container): it exists once an update
 // to it is submitted.
-pub(crate) unsafe extern "system" fn create_container(_this: usize, p: usize, name: *const i8, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn create_container(_this: usize, p: usize, name: *const i8, out: *mut usize) -> i32 {
     let (Some(p), Some(n)) = (handle::<Provider>(p), text(name)) else { return E_INVALIDARG };
     if !valid(&n) {
         return INVALID_CONTAINER_NAME;
@@ -408,13 +408,13 @@ pub(crate) unsafe extern "system" fn create_container(_this: usize, p: usize, na
     put(out, give(Container { dir: p.root.join(encode(&n)) }))
 }
 // Slot 17: XGameSaveCloseContainer(container).
-pub(crate) unsafe extern "system" fn close_container(_this: usize, c: usize) {
+pub(crate) unsafe extern "win64" fn close_container(_this: usize, c: usize) {
     if c != 0 {
         drop(Box::from_raw(c as *mut Container));
     }
 }
 // Slot 19: XGameSaveEnumerateBlobInfoByName(container, name prefix, context, callback).
-pub(crate) unsafe extern "system" fn enumerate_blobs(_this: usize, c: usize, prefix: *const i8, ctx: *mut c_void, cb: Option<BlobCallback>) -> i32 {
+pub(crate) unsafe extern "win64" fn enumerate_blobs(_this: usize, c: usize, prefix: *const i8, ctx: *mut c_void, cb: Option<BlobCallback>) -> i32 {
     host::contract!("save blob listing: a container of ours and a callback", handle::<Container>(c).is_some() && cb.is_some(), "container {c:#x}, callback {}", cb.is_some());
     let (Some(c), Some(cb)) = (handle::<Container>(c), cb) else { return E_INVALIDARG };
     let prefix = text(prefix).unwrap_or_default();
@@ -431,7 +431,7 @@ pub(crate) unsafe extern "system" fn enumerate_blobs(_this: usize, c: usize, pre
     S_OK
 }
 // Slot 20: XGameSaveReadBlobData(container, names, in/out count, buffer size, buffer).
-pub(crate) unsafe extern "system" fn read_blobs(_this: usize, c: usize, blob_names: *const *const i8, count: *mut u32, size: usize, out: *mut u8) -> i32 {
+pub(crate) unsafe extern "win64" fn read_blobs(_this: usize, c: usize, blob_names: *const *const i8, count: *mut u32, size: usize, out: *mut u8) -> i32 {
     OPS.hit();
     let Some(c) = handle::<Container>(c) else { return E_INVALIDARG };
     let wanted = count.as_ref().copied().unwrap_or(0);
@@ -448,7 +448,7 @@ pub(crate) unsafe extern "system" fn read_blobs(_this: usize, c: usize, blob_nam
 }
 // Slot 21: XGameSaveReadBlobDataAsync(container, names, count, block): read now; the result
 // is the layout with pointers from 0, moved onto the game's buffer when it takes it.
-pub(crate) unsafe extern "system" fn read_async(_this: usize, c: usize, blob_names: *const *const i8, count: u32, block: *mut Block) -> i32 {
+pub(crate) unsafe extern "win64" fn read_async(_this: usize, c: usize, blob_names: *const *const i8, count: u32, block: *mut Block) -> i32 {
     OPS.hit();
     let r = match handle::<Container>(c) {
         Some(c) => read(&c.dir, names(blob_names, count)).map(|v| layout(&v, 0)),
@@ -460,7 +460,7 @@ pub(crate) unsafe extern "system" fn read_async(_this: usize, c: usize, blob_nam
     }
 }
 // Slot 22: XGameSaveReadBlobDataResult(block, buffer size, buffer, out count).
-pub(crate) unsafe extern "system" fn read_result(_this: usize, block: *mut Block, size: usize, out: *mut u8, count: *mut u32) -> i32 {
+pub(crate) unsafe extern "win64" fn read_result(_this: usize, block: *mut Block, size: usize, out: *mut u8, count: *mut u32) -> i32 {
     let mut used = 0;
     let hr = asyncs::get_result(0, block, &READ as *const u8 as *const c_void, size, out as *mut c_void, &mut used);
     if hr == E_NOT_SUFFICIENT_BUFFER {
@@ -482,18 +482,18 @@ pub(crate) unsafe extern "system" fn read_result(_this: usize, block: *mut Block
     put(count, n as u32)
 }
 // Slot 23: XGameSaveCreateUpdate(container, display name, out update).
-pub(crate) unsafe extern "system" fn create_update(_this: usize, c: usize, display: *const i8, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn create_update(_this: usize, c: usize, display: *const i8, out: *mut usize) -> i32 {
     let Some(c) = handle::<Container>(c) else { return E_INVALIDARG };
     put(out, give(Update { dir: c.dir.clone(), display: text(display).unwrap_or_default(), changes: Vec::new() }))
 }
 // Slot 24: XGameSaveCloseUpdate(update).
-pub(crate) unsafe extern "system" fn close_update(_this: usize, u: usize) {
+pub(crate) unsafe extern "win64" fn close_update(_this: usize, u: usize) {
     if u != 0 {
         drop(Box::from_raw(u as *mut Update));
     }
 }
 // Slot 25: XGameSaveSubmitBlobWrite(update, name, data, size).
-pub(crate) unsafe extern "system" fn write_blob(_this: usize, u: usize, name: *const i8, data: *const u8, size: usize) -> i32 {
+pub(crate) unsafe extern "win64" fn write_blob(_this: usize, u: usize, name: *const i8, data: *const u8, size: usize) -> i32 {
     let (Some(u), Some(n)) = ((u as *mut Update).as_mut(), text(name)) else { return E_INVALIDARG };
     if n.is_empty() || (data.is_null() && size > 0) {
         return E_INVALIDARG;
@@ -506,7 +506,7 @@ pub(crate) unsafe extern "system" fn write_blob(_this: usize, u: usize, name: *c
     S_OK
 }
 // Slot 26: XGameSaveSubmitBlobDelete(update, name).
-pub(crate) unsafe extern "system" fn delete_blob(_this: usize, u: usize, name: *const i8) -> i32 {
+pub(crate) unsafe extern "win64" fn delete_blob(_this: usize, u: usize, name: *const i8) -> i32 {
     match ((u as *mut Update).as_mut(), text(name)) {
         (Some(u), Some(n)) if !n.is_empty() => {
             u.changes.push((n, None));
@@ -516,13 +516,13 @@ pub(crate) unsafe extern "system" fn delete_blob(_this: usize, u: usize, name: *
     }
 }
 // Slot 28: XGameSaveSubmitUpdateAsync(update, block).
-pub(crate) unsafe extern "system" fn submit_async(_this: usize, u: usize, block: *mut Block) -> i32 {
+pub(crate) unsafe extern "win64" fn submit_async(_this: usize, u: usize, block: *mut Block) -> i32 {
     OPS.hit();
     let hr = handle::<Update>(u).map_or(E_INVALIDARG, Update::submit);
     asyncs::finish(block, &SUBMIT, hr, Vec::new())
 }
 // Slot 29: XGameSaveSubmitUpdateResult(block).
-pub(crate) unsafe extern "system" fn submit_result(_this: usize, block: *mut Block) -> i32 {
+pub(crate) unsafe extern "win64" fn submit_result(_this: usize, block: *mut Block) -> i32 {
     asyncs::take(block, &SUBMIT, &mut [])
 }
 
@@ -537,7 +537,7 @@ mod tests {
     static SEEN: Mutex<Vec<(String, String, u32)>> = Mutex::new(Vec::new());
     /// The tests that list containers share SEEN.
     static LISTING: Mutex<()> = Mutex::new(());
-    unsafe extern "system" fn note_container(i: *const ContainerInfo, _: *mut c_void) -> bool {
+    unsafe extern "win64" fn note_container(i: *const ContainerInfo, _: *mut c_void) -> bool {
         let i = &*i;
         SEEN.lock().unwrap().push((text(i.name).unwrap(), text(i.display_name).unwrap(), i.blob_count));
         true
@@ -598,7 +598,7 @@ mod tests {
     }
 
     static BLOBS: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
-    unsafe extern "system" fn note_blob(i: *const BlobInfo, _: *mut c_void) -> bool {
+    unsafe extern "win64" fn note_blob(i: *const BlobInfo, _: *mut c_void) -> bool {
         BLOBS.lock().unwrap().push((text((*i).name).unwrap(), (*i).size));
         true
     }

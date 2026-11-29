@@ -44,7 +44,7 @@ fn token() -> usize {
 }
 
 // Slot 3: XPackageGetCurrentProcessPackageIdentifier(size, buffer).
-pub(crate) unsafe extern "system" fn current_identifier(_this: usize, size: usize, buf: *mut u8) -> i32 {
+pub(crate) unsafe extern "win64" fn current_identifier(_this: usize, size: usize, buf: *mut u8) -> i32 {
     let s = identifier();
     if buf.is_null() || size < s.len() + 1 {
         return E_NOT_SUFFICIENT_BUFFER;
@@ -55,11 +55,11 @@ pub(crate) unsafe extern "system" fn current_identifier(_this: usize, size: usiz
 }
 // Slot 5: XPackageCreateInstallationMonitor(id, selector count, selectors, interval ms, queue,
 // out monitor): a monitor of its own, which keeps the queue its callbacks go to.
-pub(crate) unsafe extern "system" fn create_monitor(_this: usize, _id: *const i8, _n: u32, _sel: usize, _ms: u32, queue: usize, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn create_monitor(_this: usize, _id: *const i8, _n: u32, _sel: usize, _ms: u32, queue: usize, out: *mut usize) -> i32 {
     put(out, Box::leak(Box::new(queue)) as *const usize as usize)
 }
 // Slot 6: XPackageCloseInstallationMonitorHandle(monitor); slot 26: XPackageCloseMountHandle(mount).
-pub(crate) unsafe extern "system" fn close(_this: usize, _h: usize) {}
+pub(crate) unsafe extern "win64" fn close(_this: usize, _h: usize) {}
 
 /// XPackageInstallationProgress: totalBytes, installedBytes, launchBytes (u64), launchable,
 /// completed (bool).
@@ -72,14 +72,14 @@ pub(crate) struct Progress {
     completed: bool,
 }
 // Slot 7: XPackageGetInstallationProgress(monitor, out progress): complete.
-pub(crate) unsafe extern "system" fn progress(_this: usize, _m: usize, out: *mut Progress) {
+pub(crate) unsafe extern "win64" fn progress(_this: usize, _m: usize, out: *mut Progress) {
     let n = install_bytes();
     put(out, Progress { total: n, installed: n, launch: n, launchable: true, completed: true });
 }
-type ProgressChanged = unsafe extern "system" fn(*mut c_void, usize);
+type ProgressChanged = unsafe extern "win64" fn(*mut c_void, usize);
 
 /// The game's progress callback (context, monitor) run from a task queue item.
-unsafe extern "system" fn progress_changed(item: *mut c_void, _canceled: bool) {
+unsafe extern "win64" fn progress_changed(item: *mut c_void, _canceled: bool) {
     let (ctx, monitor, cb) = *Box::from_raw(item as *mut (usize, usize, ProgressChanged));
     cb(ctx as *mut c_void, monitor);
 }
@@ -91,7 +91,7 @@ static PROGRESS_CALLS: host::Counter = host::Counter::new("sys: XPackage progres
 // progress reads completed, and one writes this call's result into its context after it
 // returns, so it may not run inside it).
 // ponytail: "after it returns" is a 16 ms delay on the queue, not an ordering guarantee.
-pub(crate) unsafe extern "system" fn register_progress(_this: usize, m: usize, ctx: usize, cb: Option<ProgressChanged>, out: *mut u64) -> i32 {
+pub(crate) unsafe extern "win64" fn register_progress(_this: usize, m: usize, ctx: usize, cb: Option<ProgressChanged>, out: *mut u64) -> i32 {
     let hr = put(out, 1);
     if let (Some(cb), true) = (cb, hr == S_OK && m != 0) {
         PROGRESS_CALLS.hit();
@@ -152,7 +152,7 @@ static SELECTORS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new
 // availability (exe: X-687), so the result is what matters: success, Ready (0), when the install
 // has every selector named, as the console answers; else the invalid-selector failure (the game
 // tests only its sign). Each selector asked is logged once.
-pub(crate) unsafe extern "system" fn chunk_availability(_this: usize, _id: *const i8, n: u32, sel: usize, out: *mut u32) -> i32 {
+pub(crate) unsafe extern "win64" fn chunk_availability(_this: usize, _id: *const i8, n: u32, sel: usize, out: *mut u32) -> i32 {
     if sel != 0 {
         let all = std::slice::from_raw_parts(sel as *const Selector, n as usize);
         let mut ok = true;
@@ -173,17 +173,17 @@ pub(crate) unsafe extern "system" fn chunk_availability(_this: usize, _id: *cons
 }
 // Slot 14: XPackageChangeChunkInstallOrder(id, selector count, selectors); slot 19:
 // XPackageUninstallChunks (lane X B-11, inferred: called once a chunk is Ready). Nothing to change.
-pub(crate) unsafe extern "system" fn chunks_noop(_this: usize, _id: *const i8, _n: u32, _sel: usize) -> i32 {
+pub(crate) unsafe extern "win64" fn chunks_noop(_this: usize, _id: *const i8, _n: u32, _sel: usize) -> i32 {
     S_OK
 }
 static INSTALL: u8 = 0;
 // Slot 16: XPackageInstallChunksAsync(id, selector count, selectors, interval ms, suppress ui,
 // block): they are installed.
-pub(crate) unsafe extern "system" fn install_chunks_async(_this: usize, _id: *const i8, _n: u32, _sel: usize, _ms: u32, _quiet: bool, block: *mut Block) -> i32 {
+pub(crate) unsafe extern "win64" fn install_chunks_async(_this: usize, _id: *const i8, _n: u32, _sel: usize, _ms: u32, _quiet: bool, block: *mut Block) -> i32 {
     asyncs::finish(block, &INSTALL, S_OK, token().to_le_bytes().to_vec())
 }
 // Slot 17: XPackageInstallChunksResult(block, out monitor).
-pub(crate) unsafe extern "system" fn install_chunks_result(_this: usize, block: *mut Block, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn install_chunks_result(_this: usize, block: *mut Block, out: *mut usize) -> i32 {
     let mut b = [0u8; 8];
     match asyncs::take(block, &INSTALL, &mut b) {
         S_OK => put(out, usize::from_le_bytes(b)),
@@ -192,7 +192,7 @@ pub(crate) unsafe extern "system" fn install_chunks_result(_this: usize, block: 
 }
 // Slot 18: XPackageEstimateDownloadSize(id, selector count, selectors, out bytes, out show ui):
 // nothing to download.
-pub(crate) unsafe extern "system" fn estimate_download(_this: usize, _id: *const i8, _n: u32, _sel: usize, bytes: *mut u64, ui: *mut bool) -> i32 {
+pub(crate) unsafe extern "win64" fn estimate_download(_this: usize, _id: *const i8, _n: u32, _sel: usize, bytes: *mut u64, ui: *mut bool) -> i32 {
     if !ui.is_null() {
         *ui = false;
     }
@@ -201,11 +201,11 @@ pub(crate) unsafe extern "system" fn estimate_download(_this: usize, _id: *const
 static MOUNT: u8 = 0;
 // Slot 37: XPackageMountWithUiAsync(id, block) (the game allocates the block, waits on it with
 // XAsyncGetStatus, then takes slot 38): every package is the game folder, mounted as G:.
-pub(crate) unsafe extern "system" fn mount_async(_this: usize, _id: *const i8, block: *mut Block) -> i32 {
+pub(crate) unsafe extern "win64" fn mount_async(_this: usize, _id: *const i8, block: *mut Block) -> i32 {
     asyncs::finish(block, &MOUNT, S_OK, token().to_le_bytes().to_vec())
 }
 // Slot 38: XPackageMountWithUiResult(block, out mount).
-pub(crate) unsafe extern "system" fn mount_result(_this: usize, block: *mut Block, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn mount_result(_this: usize, block: *mut Block, out: *mut usize) -> i32 {
     let mut b = [0u8; 8];
     match asyncs::take(block, &MOUNT, &mut b) {
         S_OK => put(out, usize::from_le_bytes(b)),
@@ -214,7 +214,7 @@ pub(crate) unsafe extern "system" fn mount_result(_this: usize, block: *mut Bloc
 }
 // Slot 25: XPackageGetMountPath(mount, size, path): G:\ (the host maps it to the game folder);
 // the game strips a trailing separator and appends its own.
-pub(crate) unsafe extern "system" fn mount_path(_this: usize, _m: usize, size: usize, out: *mut u8) -> i32 {
+pub(crate) unsafe extern "win64" fn mount_path(_this: usize, _m: usize, size: usize, out: *mut u8) -> i32 {
     let p = b"G:\\";
     if out.is_null() || size < p.len() + 1 {
         return E_NOT_SUFFICIENT_BUFFER;
@@ -227,7 +227,7 @@ pub(crate) unsafe extern "system" fn mount_path(_this: usize, _m: usize, size: u
 // Slot 34 (package identifier) -> bool: false sends the game straight to its finished path (100%).
 // The GDK's order puts XPackageUninstallPackage here: nothing is uninstalled (exe: read by lane B,
 // to be validated (B-11)).
-pub(crate) unsafe extern "system" fn uninstall_package(_this: usize, _id: *const i8) -> bool {
+pub(crate) unsafe extern "win64" fn uninstall_package(_this: usize, _id: *const i8) -> bool {
     false
 }
 

@@ -114,7 +114,7 @@ pub(crate) fn cpu_cells() {
 // exe: X-442, X-551
 /// The frame gate's writer hook (a call-hook site after the game's flush job writes the gate; the
 /// hand-back names it): the processor's write has landed.
-pub(crate) unsafe extern "system" fn gate_written(_ret: usize, _a: usize, _b: usize, _c: usize, _d: usize) {
+pub(crate) unsafe extern "win64" fn gate_written(_ret: usize, _a: usize, _b: usize, _c: usize, _d: usize) {
     GATE_HOOKS.hit();
     cpu_cells();
 }
@@ -641,27 +641,27 @@ fn roots_kept() -> bool {
 unsafe fn replay(l: P, slot: usize, a: &Args) {
     unsafe {
         match (slot, a) {
-            (20, Args::U(t)) => orig::<unsafe extern "system" fn(P, i32)>(20)(l, *t as i32),
-            (21, Args::Viewports(v)) => orig::<unsafe extern "system" fn(P, u32, *const D3D12_VIEWPORT)>(21)(l, v.len() as u32, v.as_ptr()),
-            (22, Args::Rects(v)) => orig::<unsafe extern "system" fn(P, u32, *const RECT)>(22)(l, v.len() as u32, v.as_ptr()),
-            (23, Args::Blend(f)) => orig::<unsafe extern "system" fn(P, *const [f32; 4])>(23)(l, f.as_ref().map_or(std::ptr::null(), |f| f as *const _)),
-            (24, Args::U(s)) => orig::<unsafe extern "system" fn(P, u32)>(24)(l, *s),
-            (32, Args::Heaps(h)) => orig::<unsafe extern "system" fn(P, u32, *const usize)>(32)(l, h.len() as u32, h.as_ptr()),
-            (33 | 34 | 127, Args::Ptr(p)) => orig::<unsafe extern "system" fn(P, P)>(slot)(l, *p as P),
-            (35 | 36 | 41..=46, Args::Root(i, h)) => orig::<unsafe extern "system" fn(P, u32, u64)>(slot)(l, *i, *h),
-            (37 | 38, Args::Const(i, v, o)) => orig::<unsafe extern "system" fn(P, u32, u32, u32)>(slot)(l, *i, *v, *o),
-            (39 | 40, Args::Consts(i, v, o)) => orig::<unsafe extern "system" fn(P, u32, u32, *const u32, u32)>(slot)(l, *i, v.len() as u32, v.as_ptr(), *o),
-            (47, Args::Index(v)) => orig::<unsafe extern "system" fn(P, *const D3D12_INDEX_BUFFER_VIEW)>(47)(l, v.as_ref().map_or(std::ptr::null(), |v| v as *const _)),
-            (48, Args::Vertex(start, v, n)) => orig::<unsafe extern "system" fn(P, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)>(48)(l, *start, *n, v.as_ref().map_or(std::ptr::null(), |v| v.as_ptr())),
-            (50, Args::Targets(rts, single, ds)) => orig::<unsafe extern "system" fn(P, u32, *const D3D12_CPU_DESCRIPTOR_HANDLE, BOOL, *const D3D12_CPU_DESCRIPTOR_HANDLE)>(50)(
+            (20, Args::U(t)) => orig::<unsafe extern "win64" fn(P, i32)>(20)(l, *t as i32),
+            (21, Args::Viewports(v)) => orig::<unsafe extern "win64" fn(P, u32, *const D3D12_VIEWPORT)>(21)(l, v.len() as u32, v.as_ptr()),
+            (22, Args::Rects(v)) => orig::<unsafe extern "win64" fn(P, u32, *const RECT)>(22)(l, v.len() as u32, v.as_ptr()),
+            (23, Args::Blend(f)) => orig::<unsafe extern "win64" fn(P, *const [f32; 4])>(23)(l, f.as_ref().map_or(std::ptr::null(), |f| f as *const _)),
+            (24, Args::U(s)) => orig::<unsafe extern "win64" fn(P, u32)>(24)(l, *s),
+            (32, Args::Heaps(h)) => orig::<unsafe extern "win64" fn(P, u32, *const usize)>(32)(l, h.len() as u32, h.as_ptr()),
+            (33 | 34 | 127, Args::Ptr(p)) => orig::<unsafe extern "win64" fn(P, P)>(slot)(l, *p as P),
+            (35 | 36 | 41..=46, Args::Root(i, h)) => orig::<unsafe extern "win64" fn(P, u32, u64)>(slot)(l, *i, *h),
+            (37 | 38, Args::Const(i, v, o)) => orig::<unsafe extern "win64" fn(P, u32, u32, u32)>(slot)(l, *i, *v, *o),
+            (39 | 40, Args::Consts(i, v, o)) => orig::<unsafe extern "win64" fn(P, u32, u32, *const u32, u32)>(slot)(l, *i, v.len() as u32, v.as_ptr(), *o),
+            (47, Args::Index(v)) => orig::<unsafe extern "win64" fn(P, *const D3D12_INDEX_BUFFER_VIEW)>(47)(l, v.as_ref().map_or(std::ptr::null(), |v| v as *const _)),
+            (48, Args::Vertex(start, v, n)) => orig::<unsafe extern "win64" fn(P, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)>(48)(l, *start, *n, v.as_ref().map_or(std::ptr::null(), |v| v.as_ptr())),
+            (50, Args::Targets(rts, single, ds)) => orig::<unsafe extern "win64" fn(P, u32, *const D3D12_CPU_DESCRIPTOR_HANDLE, BOOL, *const D3D12_CPU_DESCRIPTOR_HANDLE)>(50)(
                 l,
                 rts.len() as u32,
                 if rts.is_empty() { std::ptr::null() } else { rts.as_ptr() },
                 *single,
                 ds.as_ref().map_or(std::ptr::null(), |d| d as *const _),
             ),
-            (70, Args::Bounds(a, b)) => orig::<unsafe extern "system" fn(P, f32, f32)>(70)(l, *a, *b),
-            (126, Args::Rate(r, c)) => orig::<unsafe extern "system" fn(P, i32, *const [i32; 2])>(126)(l, *r, c.as_ref().map_or(std::ptr::null(), |c| c as *const _)),
+            (70, Args::Bounds(a, b)) => orig::<unsafe extern "win64" fn(P, f32, f32)>(70)(l, *a, *b),
+            (126, Args::Rate(r, c)) => orig::<unsafe extern "win64" fn(P, i32, *const [i32; 2])>(126)(l, *r, c.as_ref().map_or(std::ptr::null(), |c| c as *const _)),
             _ => unreachable!("gfx: a kept call of slot {slot} in another form"),
         }
     }
@@ -671,59 +671,59 @@ unsafe fn slice<T: Copy>(p: *const T, n: u32) -> Vec<T> {
     if p.is_null() || n == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(p, n as usize) }.to_vec() }
 }
 
-unsafe extern "system" fn k20(l: P, t: i32) {
+unsafe extern "win64" fn k20(l: P, t: i32) {
     keep(l, 20, 0, Args::U(t as u32));
-    unsafe { orig::<unsafe extern "system" fn(P, i32)>(20)(l, t) }
+    unsafe { orig::<unsafe extern "win64" fn(P, i32)>(20)(l, t) }
 }
-unsafe extern "system" fn k21(l: P, n: u32, v: *const D3D12_VIEWPORT) {
+unsafe extern "win64" fn k21(l: P, n: u32, v: *const D3D12_VIEWPORT) {
     keep(l, 21, 0, Args::Viewports(unsafe { slice(v, n) }));
-    unsafe { orig::<unsafe extern "system" fn(P, u32, *const D3D12_VIEWPORT)>(21)(l, n, v) }
+    unsafe { orig::<unsafe extern "win64" fn(P, u32, *const D3D12_VIEWPORT)>(21)(l, n, v) }
 }
-unsafe extern "system" fn k22(l: P, n: u32, v: *const RECT) {
+unsafe extern "win64" fn k22(l: P, n: u32, v: *const RECT) {
     keep(l, 22, 0, Args::Rects(unsafe { slice(v, n) }));
-    unsafe { orig::<unsafe extern "system" fn(P, u32, *const RECT)>(22)(l, n, v) }
+    unsafe { orig::<unsafe extern "win64" fn(P, u32, *const RECT)>(22)(l, n, v) }
 }
-unsafe extern "system" fn k23(l: P, f: *const [f32; 4]) {
+unsafe extern "win64" fn k23(l: P, f: *const [f32; 4]) {
     keep(l, 23, 0, Args::Blend((!f.is_null()).then(|| unsafe { *f })));
-    unsafe { orig::<unsafe extern "system" fn(P, *const [f32; 4])>(23)(l, f) }
+    unsafe { orig::<unsafe extern "win64" fn(P, *const [f32; 4])>(23)(l, f) }
 }
-unsafe extern "system" fn k24(l: P, s: u32) {
+unsafe extern "win64" fn k24(l: P, s: u32) {
     keep(l, 24, 0, Args::U(s));
-    unsafe { orig::<unsafe extern "system" fn(P, u32)>(24)(l, s) }
+    unsafe { orig::<unsafe extern "win64" fn(P, u32)>(24)(l, s) }
 }
-unsafe extern "system" fn k32(l: P, n: u32, h: *const usize) {
+unsafe extern "win64" fn k32(l: P, n: u32, h: *const usize) {
     keep(l, 32, 0, Args::Heaps(unsafe { slice(h, n) }));
-    unsafe { orig::<unsafe extern "system" fn(P, u32, *const usize)>(32)(l, n, h) }
+    unsafe { orig::<unsafe extern "win64" fn(P, u32, *const usize)>(32)(l, n, h) }
 }
-unsafe extern "system" fn k33(l: P, s: P) {
+unsafe extern "win64" fn k33(l: P, s: P) {
     roots_kept().then(|| keep(l, 33, 0, Args::Ptr(s as usize)));
-    unsafe { orig::<unsafe extern "system" fn(P, P)>(33)(l, s) }
+    unsafe { orig::<unsafe extern "win64" fn(P, P)>(33)(l, s) }
 }
-unsafe extern "system" fn k34(l: P, s: P) {
+unsafe extern "win64" fn k34(l: P, s: P) {
     roots_kept().then(|| keep(l, 34, 0, Args::Ptr(s as usize)));
-    unsafe { orig::<unsafe extern "system" fn(P, P)>(34)(l, s) }
+    unsafe { orig::<unsafe extern "win64" fn(P, P)>(34)(l, s) }
 }
-unsafe extern "system" fn k_root<const S: usize>(l: P, i: u32, h: u64) {
+unsafe extern "win64" fn k_root<const S: usize>(l: P, i: u32, h: u64) {
     roots_kept().then(|| keep(l, S, i as u64, Args::Root(i, h)));
-    unsafe { orig::<unsafe extern "system" fn(P, u32, u64)>(S)(l, i, h) }
+    unsafe { orig::<unsafe extern "win64" fn(P, u32, u64)>(S)(l, i, h) }
 }
-unsafe extern "system" fn k_const<const S: usize>(l: P, i: u32, v: u32, o: u32) {
+unsafe extern "win64" fn k_const<const S: usize>(l: P, i: u32, v: u32, o: u32) {
     roots_kept().then(|| keep(l, S, i as u64 | (o as u64) << 32, Args::Const(i, v, o)));
-    unsafe { orig::<unsafe extern "system" fn(P, u32, u32, u32)>(S)(l, i, v, o) }
+    unsafe { orig::<unsafe extern "win64" fn(P, u32, u32, u32)>(S)(l, i, v, o) }
 }
-unsafe extern "system" fn k_consts<const S: usize>(l: P, i: u32, n: u32, src: *const u32, o: u32) {
+unsafe extern "win64" fn k_consts<const S: usize>(l: P, i: u32, n: u32, src: *const u32, o: u32) {
     roots_kept().then(|| keep(l, S, i as u64 | (o as u64) << 16 | (n as u64) << 40, Args::Consts(i, unsafe { slice(src, n) }, o)));
-    unsafe { orig::<unsafe extern "system" fn(P, u32, u32, *const u32, u32)>(S)(l, i, n, src, o) }
+    unsafe { orig::<unsafe extern "win64" fn(P, u32, u32, *const u32, u32)>(S)(l, i, n, src, o) }
 }
-unsafe extern "system" fn k47(l: P, v: *const D3D12_INDEX_BUFFER_VIEW) {
+unsafe extern "win64" fn k47(l: P, v: *const D3D12_INDEX_BUFFER_VIEW) {
     keep(l, 47, 0, Args::Index((!v.is_null()).then(|| unsafe { *v })));
-    unsafe { orig::<unsafe extern "system" fn(P, *const D3D12_INDEX_BUFFER_VIEW)>(47)(l, v) }
+    unsafe { orig::<unsafe extern "win64" fn(P, *const D3D12_INDEX_BUFFER_VIEW)>(47)(l, v) }
 }
-unsafe extern "system" fn k48(l: P, start: u32, n: u32, v: *const D3D12_VERTEX_BUFFER_VIEW) {
+unsafe extern "win64" fn k48(l: P, start: u32, n: u32, v: *const D3D12_VERTEX_BUFFER_VIEW) {
     keep(l, 48, start as u64 | (n as u64) << 32, Args::Vertex(start, (!v.is_null()).then(|| unsafe { slice(v, n) }), n));
-    unsafe { orig::<unsafe extern "system" fn(P, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)>(48)(l, start, n, v) }
+    unsafe { orig::<unsafe extern "win64" fn(P, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)>(48)(l, start, n, v) }
 }
-unsafe extern "system" fn k50(l: P, n: u32, rts: *const D3D12_CPU_DESCRIPTOR_HANDLE, single: BOOL, ds: *const D3D12_CPU_DESCRIPTOR_HANDLE) {
+unsafe extern "win64" fn k50(l: P, n: u32, rts: *const D3D12_CPU_DESCRIPTOR_HANDLE, single: BOOL, ds: *const D3D12_CPU_DESCRIPTOR_HANDLE) {
     // One range (`single`): the game passes the first handle only.
     let count = if single.as_bool() { n.min(1) } else { n };
     let mut kept = unsafe { slice(rts, count) };
@@ -731,19 +731,19 @@ unsafe extern "system" fn k50(l: P, n: u32, rts: *const D3D12_CPU_DESCRIPTOR_HAN
         kept.resize(n as usize, kept[0]);
     }
     keep(l, 50, 0, Args::Targets(kept, single, (!ds.is_null()).then(|| unsafe { *ds })));
-    unsafe { orig::<unsafe extern "system" fn(P, u32, *const D3D12_CPU_DESCRIPTOR_HANDLE, BOOL, *const D3D12_CPU_DESCRIPTOR_HANDLE)>(50)(l, n, rts, single, ds) }
+    unsafe { orig::<unsafe extern "win64" fn(P, u32, *const D3D12_CPU_DESCRIPTOR_HANDLE, BOOL, *const D3D12_CPU_DESCRIPTOR_HANDLE)>(50)(l, n, rts, single, ds) }
 }
-unsafe extern "system" fn k70(l: P, a: f32, b: f32) {
+unsafe extern "win64" fn k70(l: P, a: f32, b: f32) {
     keep(l, 70, 0, Args::Bounds(a, b));
-    unsafe { orig::<unsafe extern "system" fn(P, f32, f32)>(70)(l, a, b) }
+    unsafe { orig::<unsafe extern "win64" fn(P, f32, f32)>(70)(l, a, b) }
 }
-unsafe extern "system" fn k126(l: P, r: i32, c: *const [i32; 2]) {
+unsafe extern "win64" fn k126(l: P, r: i32, c: *const [i32; 2]) {
     keep(l, 126, 0, Args::Rate(r, (!c.is_null()).then(|| unsafe { *c })));
-    unsafe { orig::<unsafe extern "system" fn(P, i32, *const [i32; 2])>(126)(l, r, c) }
+    unsafe { orig::<unsafe extern "win64" fn(P, i32, *const [i32; 2])>(126)(l, r, c) }
 }
-unsafe extern "system" fn k127(l: P, image: P) {
+unsafe extern "win64" fn k127(l: P, image: P) {
     keep(l, 127, 0, Args::Ptr(image as usize));
-    unsafe { orig::<unsafe extern "system" fn(P, P)>(127)(l, image) }
+    unsafe { orig::<unsafe extern "win64" fn(P, P)>(127)(l, image) }
 }
 
 /// Queries that bracket draws (occlusion, pipeline statistics, stream output): a cut inside one
@@ -751,16 +751,16 @@ unsafe extern "system" fn k127(l: P, image: P) {
 fn brackets(ty: i32) -> bool {
     ty != D3D12_QUERY_TYPE_TIMESTAMP.0
 }
-unsafe extern "system" fn k28(l: P, heap: P, ty: i32, i: u32) {
+unsafe extern "win64" fn k28(l: P, heap: P, ty: i32, i: u32) {
     if brackets(ty) {
         crate::pre(l).sched.lock().unwrap().open_queries += 1;
     }
-    unsafe { orig::<unsafe extern "system" fn(P, P, i32, u32)>(28)(l, heap, ty, i) }
+    unsafe { orig::<unsafe extern "win64" fn(P, P, i32, u32)>(28)(l, heap, ty, i) }
 }
-unsafe extern "system" fn k29(l: P, heap: P, ty: i32, i: u32) {
+unsafe extern "win64" fn k29(l: P, heap: P, ty: i32, i: u32) {
     if brackets(ty) {
         let mut s = crate::pre(l).sched.lock().unwrap();
         s.open_queries = (s.open_queries - 1).max(0);
     }
-    unsafe { orig::<unsafe extern "system" fn(P, P, i32, u32)>(29)(l, heap, ty, i) }
+    unsafe { orig::<unsafe extern "win64" fn(P, P, i32, u32)>(29)(l, heap, ty, i) }
 }

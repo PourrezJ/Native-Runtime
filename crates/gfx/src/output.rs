@@ -89,7 +89,7 @@ fn scale(chosen: u32, now: u32, n: u32, game: bool) -> f32 {
 ///
 /// # Safety
 /// Called by the site only, with the block and the settings.
-pub(crate) unsafe extern "system" fn option(block: usize, settings: usize, _: usize, _: usize) {
+pub(crate) unsafe extern "win64" fn option(block: usize, settings: usize, _: usize, _: usize) {
     unsafe {
         *((settings + 0x13c) as *mut u8) = *((block + 0x1e8) as *const u8);
         let (pw, ph) = ((block + 0x204) as *mut u32, (block + 0x208) as *mut u32);
@@ -123,7 +123,7 @@ pub(crate) unsafe extern "system" fn option(block: usize, settings: usize, _: us
 ///
 /// # Safety
 /// Called by the site only (or a test that set the size's address).
-pub(crate) unsafe extern "system" fn size(w: u32, h: u32) {
+pub(crate) unsafe extern "win64" fn size(w: u32, h: u32) {
     let (w, h) = fitted(w, h, "output size");
     let at = size_at();
     if at != 0 {
@@ -197,7 +197,7 @@ fn block_for(block: u64, count: u32, (w, h): (u32, u32), format: u32, bytes: imp
 ///
 /// # Safety
 /// Called by the site only, with its registers.
-pub(crate) unsafe extern "system" fn block(scope: usize, x: usize, s: usize, flags: usize) {
+pub(crate) unsafe extern "win64" fn block(scope: usize, x: usize, s: usize, flags: usize) {
     let chosen = if flags & 0x40 == 0 { s } else { x } as u64;
     let at = size_at();
     let out = if at == 0 { (0, 0) } else { unsafe { (*(at as *const u32), *((at + 4) as *const u32)) } };
@@ -216,7 +216,7 @@ pub(crate) unsafe extern "system" fn block(scope: usize, x: usize, s: usize, fla
 ///
 /// # Safety
 /// Called by the site only, with the upscaler object.
-pub(crate) unsafe extern "system" fn render_scale(upscaler: usize, _: usize, _: usize, _: usize) {
+pub(crate) unsafe extern "win64" fn render_scale(upscaler: usize, _: usize, _: usize, _: usize) {
     let (n, game) = switch();
     let at = size_at();
     let now = if at == 0 { 0 } else { unsafe { *((at + 4) as *const u32) } };
@@ -271,7 +271,7 @@ mod tests {
         // The output size's writer, reached as the host's jump reaches it: the site's export.
         let mut out = [0u32; 2];
         TEST_SIZE_AT.with(|t| t.set(out.as_mut_ptr() as usize));
-        let size: unsafe extern "system" fn(u32, u32) = unsafe { std::mem::transmute(site("gfx_output_size").unwrap()) };
+        let size: unsafe extern "win64" fn(u32, u32) = unsafe { std::mem::transmute(site("gfx_output_size").unwrap()) };
         unsafe { size(3840, 2160) };
         assert_eq!(out, [2560, 1440]);
         // The upscaler's scale word at that output: 1.0, or the game's 2/3 for (a).

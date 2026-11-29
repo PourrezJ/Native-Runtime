@@ -14,6 +14,10 @@
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
+// On Linux, `windows` is this fork's facade: the same names over `win` and Vulkan.
+#[cfg(not(windows))]
+extern crate facade as windows;
+
 pub mod bvh;
 /// The engine cache's files for one container (`xlate build`, and the game's process).
 pub mod cache;
@@ -46,7 +50,7 @@ pub mod rtverify;
 pub mod resource;
 pub mod spill;
 pub mod structure;
-#[cfg(windows)]
+// On Linux too: the validator's loading goes through it, answered there by this fork's `win`.
 pub(crate) mod win32;
 
 /// The version of what the translator makes, part of the key of every

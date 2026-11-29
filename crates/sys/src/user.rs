@@ -47,7 +47,7 @@ static GAMERTAGS: host::Counter = host::Counter::new("sys: XUserGetGamertag (ans
 /// name into its user record and never stops on a failure). Components: 0 classic, 1 modern,
 /// 2 the modern suffix, 3 the unique modern name. A NUL-terminated name within `size`;
 /// `used` gets the length with its NUL.
-pub(crate) unsafe extern "system" fn gamertag(_this: usize, _u: usize, component: u32, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn gamertag(_this: usize, _u: usize, component: u32, size: usize, buf: *mut u8, used: *mut usize) -> i32 {
     GAMERTAGS.hit();
     let name: &[u8] = if component == 2 { b"" } else { b"Player" };
     if buf.is_null() || size < name.len() + 1 {
@@ -62,26 +62,26 @@ pub(crate) unsafe extern "system" fn gamertag(_this: usize, _u: usize, component
 }
 
 // Slot 3: XUserDuplicateHandle(user, out).
-pub(crate) unsafe extern "system" fn duplicate(_this: usize, _u: usize, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn duplicate(_this: usize, _u: usize, out: *mut usize) -> i32 {
     put(out, user())
 }
 // Slot 4: XUserCloseHandle(user).
-pub(crate) unsafe extern "system" fn close(_this: usize, _u: usize) {}
+pub(crate) unsafe extern "win64" fn close(_this: usize, _u: usize) {}
 // Slot 5: XUserCompare(a, b) -> 0 when the same.
-pub(crate) unsafe extern "system" fn compare(_this: usize, a: usize, b: usize) -> i32 {
+pub(crate) unsafe extern "win64" fn compare(_this: usize, a: usize, b: usize) -> i32 {
     i32::from(a != b)
 }
 
 static ADD: u8 = 0;
 // Slot 7: XUserAddAsync(options, block): any options add the one user, silently.
-pub(crate) unsafe extern "system" fn add_async(_this: usize, options: u32, block: *mut Block) -> i32 {
+pub(crate) unsafe extern "win64" fn add_async(_this: usize, options: u32, block: *mut Block) -> i32 {
     if ADDS.hit() == 1 {
         host::log!("sys: XUserAddAsync (options {options:#x}): the one local user");
     }
     asyncs::finish(block, &ADD, S_OK, user().to_le_bytes().to_vec())
 }
 // Slot 8: XUserAddResult(block, out user).
-pub(crate) unsafe extern "system" fn add_result(_this: usize, block: *mut Block, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn add_result(_this: usize, block: *mut Block, out: *mut usize) -> i32 {
     let mut b = [0u8; 8];
     let hr = asyncs::take(block, &ADD, &mut b);
     if hr == S_OK {
@@ -90,35 +90,35 @@ pub(crate) unsafe extern "system" fn add_result(_this: usize, block: *mut Block,
     hr
 }
 // Slot 9: XUserGetLocalId(user, out).
-pub(crate) unsafe extern "system" fn get_local_id(_this: usize, _u: usize, out: *mut u64) -> i32 {
+pub(crate) unsafe extern "win64" fn get_local_id(_this: usize, _u: usize, out: *mut u64) -> i32 {
     put(out, LOCAL_ID)
 }
 // Slot 10: XUserFindUserByLocalId(id, out user).
-pub(crate) unsafe extern "system" fn find_by_local_id(_this: usize, id: u64, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn find_by_local_id(_this: usize, id: u64, out: *mut usize) -> i32 {
     found(id == LOCAL_ID, out)
 }
 // Slot 11: XUserGetId(user, out xuid).
-pub(crate) unsafe extern "system" fn get_id(_this: usize, _u: usize, out: *mut u64) -> i32 {
+pub(crate) unsafe extern "win64" fn get_id(_this: usize, _u: usize, out: *mut u64) -> i32 {
     put(out, XUID)
 }
 // Slot 12: XUserFindUserById(xuid, out user).
-pub(crate) unsafe extern "system" fn find_by_id(_this: usize, id: u64, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn find_by_id(_this: usize, id: u64, out: *mut usize) -> i32 {
     found(id == XUID, out)
 }
 // Slot 13: XUserGetIsGuest(user, out).
-pub(crate) unsafe extern "system" fn is_guest(_this: usize, _u: usize, out: *mut bool) -> i32 {
+pub(crate) unsafe extern "win64" fn is_guest(_this: usize, _u: usize, out: *mut bool) -> i32 {
     put(out, false)
 }
 // Slot 14: XUserGetState(user, out): 0, signed in.
-pub(crate) unsafe extern "system" fn get_state(_this: usize, _u: usize, out: *mut u32) -> i32 {
+pub(crate) unsafe extern "win64" fn get_state(_this: usize, _u: usize, out: *mut u32) -> i32 {
     put(out, 0)
 }
 // Slot 19: XUserGetAgeGroup(user, out): 3, adult.
-pub(crate) unsafe extern "system" fn age_group(_this: usize, _u: usize, out: *mut u32) -> i32 {
+pub(crate) unsafe extern "win64" fn age_group(_this: usize, _u: usize, out: *mut u32) -> i32 {
     put(out, 3)
 }
 // Slot 20: XUserCheckPrivilege(user, options, privilege, out has, out deny reasons).
-pub(crate) unsafe extern "system" fn check_privilege(_this: usize, _u: usize, _options: u32, _privilege: u32, has: *mut bool, reasons: *mut u32) -> i32 {
+pub(crate) unsafe extern "win64" fn check_privilege(_this: usize, _u: usize, _options: u32, _privilege: u32, has: *mut bool, reasons: *mut u32) -> i32 {
     if !reasons.is_null() {
         reasons.write(0);
     }
@@ -126,27 +126,27 @@ pub(crate) unsafe extern "system" fn check_privilege(_this: usize, _u: usize, _o
 }
 static RESOLVE: u8 = 0;
 // Slot 21: XUserResolvePrivilegeWithUiAsync(user, options, privilege, block): nothing to resolve.
-pub(crate) unsafe extern "system" fn resolve_privilege_async(_this: usize, _u: usize, _options: u32, _privilege: u32, block: *mut Block) -> i32 {
+pub(crate) unsafe extern "win64" fn resolve_privilege_async(_this: usize, _u: usize, _options: u32, _privilege: u32, block: *mut Block) -> i32 {
     asyncs::finish(block, &RESOLVE, S_OK, Vec::new())
 }
 // Slot 22: XUserResolvePrivilegeWithUiResult(block).
-pub(crate) unsafe extern "system" fn resolve_privilege_result(_this: usize, block: *mut Block) -> i32 {
+pub(crate) unsafe extern "win64" fn resolve_privilege_result(_this: usize, block: *mut Block) -> i32 {
     asyncs::take(block, &RESOLVE, &mut [])
 }
 static TOKEN: u8 = 0;
 // Slot 23: XUserGetTokenAndSignatureAsync(user, options, method, url, header count, headers,
 // body size, body, block): offline, so it fails as documented.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe extern "system" fn token_async(_this: usize, _u: usize, _options: u32, _method: usize, _url: usize, _hc: usize, _h: usize, _bs: usize, _b: usize, block: *mut Block) -> i32 {
+pub(crate) unsafe extern "win64" fn token_async(_this: usize, _u: usize, _options: u32, _method: usize, _url: usize, _hc: usize, _h: usize, _bs: usize, _b: usize, block: *mut Block) -> i32 {
     TOKENS.hit();
     asyncs::finish(block, &TOKEN, FAILED_TO_GET_TOKEN, Vec::new())
 }
 // Slot 24: XUserGetTokenAndSignatureResultSize(block, out size).
-pub(crate) unsafe extern "system" fn token_size(_this: usize, block: *mut Block, out: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn token_size(_this: usize, block: *mut Block, out: *mut usize) -> i32 {
     asyncs::get_result_size(0, block, out)
 }
 // Slot 25: XUserGetTokenAndSignatureResult(block, size, buffer, out data, out used).
-pub(crate) unsafe extern "system" fn token_result(_this: usize, block: *mut Block, size: usize, buf: *mut c_void, _data: *mut usize, used: *mut usize) -> i32 {
+pub(crate) unsafe extern "win64" fn token_result(_this: usize, block: *mut Block, size: usize, buf: *mut c_void, _data: *mut usize, used: *mut usize) -> i32 {
     asyncs::get_result(0, block, &TOKEN as *const u8 as *const c_void, size, buf, used)
 }
 

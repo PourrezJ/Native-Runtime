@@ -1,0 +1,17 @@
+[package]
+name = "native"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+# The native Linux program: the crates that build for Linux so far, handed to `host`.
+# (`app` is the Windows program; it takes every crate.)
+[[bin]]
+name = "victory-linux"
+path = "src/main.rs"
+
+[dependencies]
+host.workspace = true
+mem.workspace = true
+sys.workspace = true
+gfx.workspace = true

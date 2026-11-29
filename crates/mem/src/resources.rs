@@ -289,7 +289,7 @@ static AREA_SCATTERED: host::Counter = host::Counter::new("mem: placeholder-area
 /// free, unmarked). The pages are the same pool's, aliased across lifetime groups as the game
 /// plans, so the memory used is the console's. The cursor is not moved (it only speeds the
 /// game's search).
-pub(crate) unsafe extern "system" fn area_pages_picked(out: usize, table: usize, count: usize, total: usize) {
+pub(crate) unsafe extern "win64" fn area_pages_picked(out: usize, table: usize, count: usize, total: usize) {
     let (out, t) = unsafe { (std::slice::from_raw_parts_mut(out as *mut u64, count), std::slice::from_raw_parts_mut(table as *mut u8, total)) };
     pick_run(out, t);
 }

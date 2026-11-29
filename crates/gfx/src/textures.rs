@@ -115,7 +115,7 @@ unsafe fn real_location(l: *const D3D12_TEXTURE_COPY_LOCATION) -> Option<D3D12_T
 // exe: X-463
 /// List slot 85: (dst LOCATION*, x, y, z, src LOCATION*, BOX* or NULL, u32 0), CopyTextureRegion
 /// with one trailing word.
-pub(crate) unsafe extern "system" fn list_copy_texture_region_85(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX, _zero: u32) {
+pub(crate) unsafe extern "win64" fn list_copy_texture_region_85(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX, _zero: u32) {
     let _ours = crate::ours_at(115, "list_copy_texture_region_85");
     COPIES.hit();
     unsafe {
@@ -137,7 +137,7 @@ pub(crate) unsafe extern "system" fn list_copy_texture_region_85(this: *mut c_vo
 
 // exe: X-463
 /// List slot 86: (dst, src, u32 flags), CopyResource with the console's flags word.
-pub(crate) unsafe extern "system" fn list_copy_resource_86(this: *mut c_void, dst: *mut c_void, src: *mut c_void, flags: u32) {
+pub(crate) unsafe extern "win64" fn list_copy_resource_86(this: *mut c_void, dst: *mut c_void, src: *mut c_void, flags: u32) {
     let _ours = crate::ours_at(116, "list_copy_resource_86");
     WHOLE.hit();
     // exe: X-710. The console's in-place copy (flag 0x10: rebuild a depth texture's compression

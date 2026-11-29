@@ -1,5 +1,9 @@
 //! shader: the converter from console GPU machine code to HLSL and DXC, and its disk cache.
 
+// On Linux, `windows` is this fork's facade: the same names over `win` and Vulkan.
+#[cfg(not(windows))]
+extern crate facade as windows;
+
 pub mod cache;
 pub mod link;
 pub mod rectgs;

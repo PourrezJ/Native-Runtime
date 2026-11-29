@@ -1,0 +1,12 @@
+[package]
+name = "facade"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+# On Linux the crates take this crate under the name `windows` (`extern crate facade as windows`): the same names (the Win32 memory
+# calls, the Direct3D 12 objects the runtime uses), answered by `win` and by Vulkan (`vk`).
+# The Windows build never sees it.
+[dependencies]
+win = { path = "../win" }
+vk = { path = "../vk" }

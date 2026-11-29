@@ -371,7 +371,7 @@ mod tests {
     /// unrolled into nine places).
     #[inline(never)]
     unsafe fn wrapper(list: *mut c_void, sig: *mut c_void, args: *mut c_void, n: u32) {
-        let ei: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64) = std::hint::black_box(crate::indirect::execute);
+        let ei: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64) = std::hint::black_box(crate::indirect::execute);
         for _ in 0..n {
             unsafe { ei(list, sig, 1, args, 0, std::ptr::null_mut(), 0) };
         }

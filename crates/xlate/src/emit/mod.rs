@@ -108,7 +108,7 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
-#[cfg(windows)]
+// On Linux too (`cache` names it): there dxil.dll does not load, and `Validator::load` says so.
 pub mod validator;
 #[cfg(all(test, windows))]
 mod probe_tests;

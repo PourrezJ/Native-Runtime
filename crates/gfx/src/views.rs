@@ -728,7 +728,7 @@ fn chunk_start(h: usize) -> usize {
 /// argument (records no submission used get -1). A pop on another thread may unlink a record
 /// meanwhile and end the walk early: such a chunk keeps its host chunk until the game takes it
 /// again (later, never too early).
-pub(crate) unsafe extern "system" fn chunk_retired(_returned: usize, _queue: usize, _held: usize, retired: usize, _token: usize) {
+pub(crate) unsafe extern "win64" fn chunk_retired(_returned: usize, _queue: usize, _held: usize, retired: usize, _token: usize) {
     // On the game's render thread (X-715's retirements; run 16: FUN_1443c38a0's packets): its time
     // is ours, counted with gfx's entries (VICTORY_CALL_COSTS=1 names it).
     let _ours = crate::ours_at(118, "chunk_retired");
@@ -1018,7 +1018,7 @@ pub fn host_slot_of(game_slot: usize) -> Option<u32> {
 ///
 /// # Safety
 /// Both are addresses inside the game's view table.
-pub unsafe extern "system" fn copy_descriptor(dst: usize, src: usize) {
+pub unsafe extern "win64" fn copy_descriptor(dst: usize, src: usize) {
     let (Some(v), Some(dev)) = (get(), crate::device()) else { return host::stop!("gfx: a descriptor copy before the view table exists (left out)", ()) };
     // Either end may be a handle in a CPU-only heap the game made (it builds views there and
     // copies them into its table).
@@ -1187,7 +1187,7 @@ static RECORDS: host::Counter = host::Counter::new("gfx: inlined descriptor copi
 ///
 /// # Safety
 /// Called by the patched sites only, with the registers they name.
-pub(crate) unsafe extern "system" fn copy_record(src: usize, off: usize, base: usize, _: usize) {
+pub(crate) unsafe extern "win64" fn copy_record(src: usize, off: usize, base: usize, _: usize) {
     let dst = base + off;
     RECORDS.hit();
     unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, RECORD) };

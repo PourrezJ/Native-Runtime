@@ -147,7 +147,20 @@ fn hold(_: usize, _: usize) {
 /// True once `file` exists, is not empty and opens with no sharing (its writer has closed it).
 /// `appear`: how long to wait for the file to exist at all; `limit`: for the whole wait.
 fn held_until_closed(file: &std::path::Path, appear: std::time::Duration, limit: std::time::Duration) -> bool {
+    #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
+    // Linux has no share mode: an open never fails because the writer still holds the file,
+    // so there the hold ends as soon as the file exists and is not empty.
+    #[cfg(not(windows))]
+    trait NoShareMode {
+        fn share_mode(&mut self, _: u32) -> &mut Self;
+    }
+    #[cfg(not(windows))]
+    impl NoShareMode for std::fs::OpenOptions {
+        fn share_mode(&mut self, _: u32) -> &mut Self {
+            self
+        }
+    }
     let t = std::time::Instant::now();
     loop {
         match std::fs::OpenOptions::new().read(true).share_mode(0).open(file) {
@@ -171,14 +184,14 @@ fn capture_next(file: &std::path::Path, frames: u32) -> Option<HRESULT> {
     }
     let name = wide(&file.to_string_lossy());
     // pix3_win.h: typedef HRESULT (WINAPI* CaptureNextFrameFn)(PCWSTR, UINT32).
-    let f: unsafe extern "system" fn(PCWSTR, u32) -> HRESULT = unsafe { std::mem::transmute(f) };
+    let f: unsafe extern "win64" fn(PCWSTR, u32) -> HRESULT = unsafe { std::mem::transmute(f) };
     Some(unsafe { f(PCWSTR(name.as_ptr()), frames) })
 }
 
 fn attached() -> Option<bool> {
     export(b"GetIsAttachedToPix\0").map(|g| {
         // pix3_win.h: typedef bool (WINAPI* GetIsAttachedToPixFn)(void).
-        let g: unsafe extern "system" fn() -> bool = unsafe { std::mem::transmute(g) };
+        let g: unsafe extern "win64" fn() -> bool = unsafe { std::mem::transmute(g) };
         unsafe { g() }
     })
 }
@@ -198,7 +211,7 @@ pub(crate) fn begin(file: &std::path::Path) -> Option<HRESULT> {
     let name = wide(&file.to_string_lossy());
     let p = CaptureParameters { file: PCWSTR(name.as_ptr()), rest: [0; 8] };
     // pix3_win.h: typedef HRESULT (WINAPI* BeginProgrammaticGpuCaptureFn)(const PPIXCaptureParameters).
-    let f: unsafe extern "system" fn(*const CaptureParameters) -> HRESULT = unsafe { std::mem::transmute(f) };
+    let f: unsafe extern "win64" fn(*const CaptureParameters) -> HRESULT = unsafe { std::mem::transmute(f) };
     Some(unsafe { f(&p) })
 }
 
@@ -206,7 +219,7 @@ pub(crate) fn begin(file: &std::path::Path) -> Option<HRESULT> {
 pub(crate) fn end() -> Option<HRESULT> {
     let f = export(b"EndProgrammaticGpuCapture\0")?;
     // pix3_win.h: typedef HRESULT (WINAPI* EndProgrammaticGpuCaptureFn)(void).
-    let f: unsafe extern "system" fn() -> HRESULT = unsafe { std::mem::transmute(f) };
+    let f: unsafe extern "win64" fn() -> HRESULT = unsafe { std::mem::transmute(f) };
     Some(unsafe { f() })
 }
 

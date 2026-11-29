@@ -22,6 +22,10 @@
 //! `a_released_home_does_not_stall_a_lookup_from_the_release_hooks_lock_holder` stall on any
 //! change that breaks this.
 
+// On Linux, `windows` is this fork's facade: the same names over `win` and Vulkan.
+#[cfg(not(windows))]
+extern crate facade as windows;
+
 /// Something mem has no full answer for: host's stop that goes on (`WENT ON <name>`, counted;
 /// `VICTORY_STRICT=1` and mem's own tests stop), then the caller gives the answer.
 macro_rules! gap {
@@ -339,7 +343,7 @@ pub(crate) fn address_requirements(req: &mut MEM_ADDRESS_REQUIREMENTS) -> MEM_EX
 
 // ---- the 12 imports of xmem.dll (signatures: exe X-70..X-73, B-01.3, B-01.6-8) ----
 
-pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, flags: u64, protect: u32) -> usize {
+pub(crate) extern "win64" fn virtual_alloc(addr: usize, size: usize, ty: u32, flags: u64, protect: u32) -> usize {
     let from = caller();
     let c = match CLASSES.iter().find(|c| c.ty == ty && c.flags == flags && c.protect == protect) {
         Some(&c) => c,
@@ -404,7 +408,7 @@ pub(crate) extern "system" fn virtual_alloc(addr: usize, size: usize, ty: u32, f
     base
 }
 
-pub(crate) unsafe extern "system" fn allocate_physical_pages(flags: u64, count: *mut u64, out: *mut u64) -> i32 {
+pub(crate) unsafe extern "win64" fn allocate_physical_pages(flags: u64, count: *mut u64, out: *mut u64) -> i32 {
     let n = unsafe { *count };
     let got = state().pages.alloc(flags, n);
     match got {
@@ -430,7 +434,7 @@ pub(crate) unsafe extern "system" fn allocate_physical_pages(flags: u64, count: 
     }
 }
 
-unsafe extern "system" fn free_physical_pages(count: u64, pages: *const u64) -> i32 {
+unsafe extern "win64" fn free_physical_pages(count: u64, pages: *const u64) -> i32 {
     let p = unsafe { std::slice::from_raw_parts(pages, count as usize) };
     let unknown = state().pages.free(p);
     if unknown != 0 {
@@ -455,7 +459,7 @@ fn check_maps(call: &'static str, site: usize, vas: &mut dyn Iterator<Item = usi
 }
 
 /// Map (or with `pages` null, unmap) `count` pages at `va`.
-unsafe extern "system" fn map_physical_pages(va: usize, count: u64, pages: *const u64) -> usize {
+unsafe extern "win64" fn map_physical_pages(va: usize, count: u64, pages: *const u64) -> usize {
     MAP_CALLS.hit();
     let p = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, count as usize) });
     if contract::on() {
@@ -540,7 +544,7 @@ fn map_pages_inner(va: usize, count: usize, pages: Option<&[u64]>) -> bool {
 }
 
 /// One page per entry; a page of 0 (or no page array) unmaps that entry (exe: X-73).
-unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: usize, pages: *const u64) -> i32 {
+unsafe extern "win64" fn map_physical_pages_scatter(vas: *const u64, count: usize, pages: *const u64) -> i32 {
     SCATTER_CALLS.hit();
     let vas = unsafe { std::slice::from_raw_parts(vas, count) };
     if contract::on() {
@@ -580,8 +584,8 @@ unsafe extern "system" fn map_physical_pages_scatter(vas: *const u64, count: usi
     ok as i32
 }
 
-type AllocFn = unsafe extern "system" fn(usize, u64) -> *mut c_void;
-type FreeFn = unsafe extern "system" fn(*mut c_void, u64);
+type AllocFn = unsafe extern "win64" fn(usize, u64) -> *mut c_void;
+type FreeFn = unsafe extern "win64" fn(*mut c_void, u64);
 
 /// Entry `i` of the hook table: handed down, or read from the title's export once the exe is
 /// mapped (a table of relocated pointers: entry 0 alloc, 1 free; exe: X-5, X-252).
@@ -597,7 +601,7 @@ fn hook(i: usize) -> usize {
 }
 
 /// The console's XMemAlloc goes through the title's exported hook table (exe: B-01.9, X-5).
-unsafe extern "system" fn alloc(size: usize, attrs: u64) -> *mut c_void {
+unsafe extern "win64" fn alloc(size: usize, attrs: u64) -> *mut c_void {
     match hook(0) {
         0 => {
             if ALLOC_BEFORE_HOOKS.hit() == 1 {
@@ -609,7 +613,7 @@ unsafe extern "system" fn alloc(size: usize, attrs: u64) -> *mut c_void {
     }
 }
 
-unsafe extern "system" fn free(p: *mut c_void, attrs: u64) {
+unsafe extern "win64" fn free(p: *mut c_void, attrs: u64) {
     match hook(1) {
         0 => unsafe { free_default(p, attrs) },
         f => unsafe { std::mem::transmute::<usize, FreeFn>(f)(p, attrs) },
@@ -618,12 +622,12 @@ unsafe extern "system" fn free(p: *mut c_void, attrs: u64) {
 
 // ponytail: one VirtualAlloc per block (64 KiB granularity, alignment up to 64 KiB). Only the few
 // allocator ids the title's hooks leave to the system reach here; a heap if a count shows many.
-unsafe extern "system" fn alloc_default(size: usize, _attrs: u64) -> *mut c_void {
+unsafe extern "win64" fn alloc_default(size: usize, _attrs: u64) -> *mut c_void {
     DEFAULT_ALLOCS.hit();
     unsafe { VirtualAlloc(None, size.max(1), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }
 }
 
-unsafe extern "system" fn free_default(p: *mut c_void, _attrs: u64) {
+unsafe extern "win64" fn free_default(p: *mut c_void, _attrs: u64) {
     if !p.is_null() {
         unsafe {
             let _ = VirtualFree(p, 0, MEM_RELEASE);
@@ -641,8 +645,8 @@ pub(crate) fn process_commit() -> u64 {
         faults: u32,
         sizes: [usize; 9],
     }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
+    #[cfg_attr(windows, link(name = "kernel32"))]
+    unsafe extern "win64" {
         fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
     }
     let mut c = Counters { cb: size_of::<Counters>() as u32, ..Default::default() };
@@ -689,7 +693,7 @@ const KERNEL_POOL_LIMIT: u32 = 256 << 20;
 /// (B-01.7: the device-removed handler wants 100 MiB free); there is no tools partition (0 of 0:
 /// the tools-to-system transfer FUN_142215fd0 asks is 0 bytes, X-422); the kernel pool a fixed
 /// limit with nothing used; the physical page count and the peak are ours.
-unsafe extern "system" fn working_set_statistics(selector: u32, out: *mut u64) -> i32 {
+unsafe extern "win64" fn working_set_statistics(selector: u32, out: *mut u64) -> i32 {
     static PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let m = status();
     let used = m.ullTotalPhys - m.ullAvailPhys;
@@ -710,14 +714,14 @@ unsafe extern "system" fn working_set_statistics(selector: u32, out: *mut u64) -
 
 /// True: the PC's memory is one pool, so what the console's tools partition would lend is
 /// already the title's. The one caller breaks into the debugger on 0 (exe: B-01.8).
-extern "system" fn is_tools_mem_available() -> i32 {
+extern "win64" fn is_tools_mem_available() -> i32 {
     if QUESTIONS.hit() <= 16 {
         host::log!("mem: XMemIsToolsMemAvailable from {:#x}: yes (PC memory is one pool)", caller());
     }
     1
 }
 
-extern "system" fn transfer_memory(dir: u32, bytes: u64) -> i32 {
+extern "win64" fn transfer_memory(dir: u32, bytes: u64) -> i32 {
     if TRANSFERS.hit() <= 16 {
         host::log!("mem: XMemTransferMemory({dir}, {} MiB) from {:#x}: nothing to move", bytes >> 20, caller());
     }
@@ -746,9 +750,9 @@ static QUERIED: host::Counter = host::Counter::new("mem: XMemVirtualQuery calls 
 // asking about its own allocations). Windows' answer for the address, then the XMem flags: the
 // class flags of a region of ours, and for other committed memory graphics memory (3, the old
 // layer's answer: every page here is reachable by the card), no tag.
-extern "system" fn virtual_query(process: usize, addr: usize, info: *mut BasicInformation) -> i32 {
-    #[link(name = "kernel32", kind = "raw-dylib")]
-    extern "system" {
+extern "win64" fn virtual_query(process: usize, addr: usize, info: *mut BasicInformation) -> i32 {
+    #[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+    extern "win64" {
         fn VirtualQueryEx(process: usize, addr: usize, info: *mut BasicInformation, len: usize) -> usize;
     }
     const MEM_COMMIT: u32 = 0x1000;
@@ -771,26 +775,26 @@ macro_rules! export {
     };
 }
 
-type SiteFn = unsafe extern "system" fn(usize, usize, usize, usize, usize);
+type SiteFn = unsafe extern "win64" fn(usize, usize, usize, usize, usize);
 
 static EXPORTS: [host::Export; 16] = [
     // Patch sites of `sites\mem.patches.txt`, called by host after the original call.
     host::Export { dll: "site", name: "mem_chunk_pop_a", addr: ring::chunk_popped as SiteFn as *const c_void },
     host::Export { dll: "site", name: "mem_chunk_pop_b", addr: ring::chunk_popped as SiteFn as *const c_void },
-    host::Export { dll: "site", name: "mem_area_pages", addr: resources::area_pages_picked as unsafe extern "system" fn(usize, usize, usize, usize) as *const c_void },
+    host::Export { dll: "site", name: "mem_area_pages", addr: resources::area_pages_picked as unsafe extern "win64" fn(usize, usize, usize, usize) as *const c_void },
     export!("XMemAlloc", alloc as AllocFn),
     export!("XMemAllocDefault", alloc_default as AllocFn),
-    export!("XMemAllocatePhysicalPages", allocate_physical_pages as unsafe extern "system" fn(u64, *mut u64, *mut u64) -> i32),
+    export!("XMemAllocatePhysicalPages", allocate_physical_pages as unsafe extern "win64" fn(u64, *mut u64, *mut u64) -> i32),
     export!("XMemFree", free as FreeFn),
     export!("XMemFreeDefault", free_default as FreeFn),
-    export!("XMemFreePhysicalPages", free_physical_pages as unsafe extern "system" fn(u64, *const u64) -> i32),
-    export!("XMemGetWorkingSetStatistics", working_set_statistics as unsafe extern "system" fn(u32, *mut u64) -> i32),
-    export!("XMemIsToolsMemAvailable", is_tools_mem_available as extern "system" fn() -> i32),
-    export!("XMemMapPhysicalPages", map_physical_pages as unsafe extern "system" fn(usize, u64, *const u64) -> usize),
-    export!("XMemMapPhysicalPagesScatter", map_physical_pages_scatter as unsafe extern "system" fn(*const u64, usize, *const u64) -> i32),
-    export!("XMemTransferMemory", transfer_memory as extern "system" fn(u32, u64) -> i32),
-    export!("XMemVirtualAlloc", virtual_alloc as extern "system" fn(usize, usize, u32, u64, u32) -> usize),
-    export!("XMemVirtualQuery", virtual_query as extern "system" fn(usize, usize, *mut BasicInformation) -> i32),
+    export!("XMemFreePhysicalPages", free_physical_pages as unsafe extern "win64" fn(u64, *const u64) -> i32),
+    export!("XMemGetWorkingSetStatistics", working_set_statistics as unsafe extern "win64" fn(u32, *mut u64) -> i32),
+    export!("XMemIsToolsMemAvailable", is_tools_mem_available as extern "win64" fn() -> i32),
+    export!("XMemMapPhysicalPages", map_physical_pages as unsafe extern "win64" fn(usize, u64, *const u64) -> usize),
+    export!("XMemMapPhysicalPagesScatter", map_physical_pages_scatter as unsafe extern "win64" fn(*const u64, usize, *const u64) -> i32),
+    export!("XMemTransferMemory", transfer_memory as extern "win64" fn(u32, u64) -> i32),
+    export!("XMemVirtualAlloc", virtual_alloc as extern "win64" fn(usize, usize, u32, u64, u32) -> usize),
+    export!("XMemVirtualQuery", virtual_query as extern "win64" fn(usize, usize, *mut BasicInformation) -> i32),
 ];
 
 /// The console-only imports this crate answers (the 13 of xmem.dll), and its patch sites, for

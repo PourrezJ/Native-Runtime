@@ -47,9 +47,9 @@ fn block() -> &'static mut Block {
 
 // ---- chad.dll: the DSP effect streams (activate, submit and wait for the ticket, deactivate).
 
-type Activate = unsafe extern "system" fn(usize, *const u8, *mut usize, *mut usize) -> i32;
-type Submit = unsafe extern "system" fn(usize, *const u8, *mut u32) -> i32;
-type Ok4 = unsafe extern "system" fn(usize, usize, usize, usize) -> i32;
+type Activate = unsafe extern "win64" fn(usize, *const u8, *mut usize, *mut usize) -> i32;
+type Submit = unsafe extern "win64" fn(usize, *const u8, *mut u32) -> i32;
+type Ok4 = unsafe extern "win64" fn(usize, usize, usize, usize) -> i32;
 
 /// A stream as the game activates it: {type, flags, 0x400 frames, channels, word, buffer}.
 fn activate() -> (usize, usize) {
@@ -102,14 +102,14 @@ fn xdsp_deactivate_succeeds_on_an_active_stream() {
 
 #[test]
 fn apu_is_virtual_address_valid_says_yes_for_any_block() {
-    let f: unsafe extern "system" fn(usize, u32) -> i32 = unsafe { std::mem::transmute(import("acphal.dll", "ApuIsVirtualAddressValid")) };
+    let f: unsafe extern "win64" fn(usize, u32) -> i32 = unsafe { std::mem::transmute(import("acphal.dll", "ApuIsVirtualAddressValid")) };
     let block = vec![0u8; 0x1000];
     assert_ne!(unsafe { f(block.as_ptr() as usize, 0x100) }, 0);
 }
 
 #[test]
 fn apu_map_virtual_address_gives_a_stable_hardware_address() {
-    let f: unsafe extern "system" fn(usize) -> u32 = unsafe { std::mem::transmute(import("acphal.dll", "ApuMapVirtualAddress")) };
+    let f: unsafe extern "win64" fn(usize) -> u32 = unsafe { std::mem::transmute(import("acphal.dll", "ApuMapVirtualAddress")) };
     let p = 0x7_1234_5000usize;
     let a = unsafe { f(p) };
     assert!(a != 0 && a % 0x1000 == 0);
@@ -118,8 +118,8 @@ fn apu_map_virtual_address_gives_a_stable_hardware_address() {
 
 #[test]
 fn apu_map_apu_address_turns_the_number_back_into_the_pointer() {
-    let to: unsafe extern "system" fn(usize) -> u32 = unsafe { std::mem::transmute(import("acphal.dll", "ApuMapVirtualAddress")) };
-    let back: unsafe extern "system" fn(u32) -> usize = unsafe { std::mem::transmute(import("acphal.dll", "ApuMapApuAddress")) };
+    let to: unsafe extern "win64" fn(usize) -> u32 = unsafe { std::mem::transmute(import("acphal.dll", "ApuMapVirtualAddress")) };
+    let back: unsafe extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(import("acphal.dll", "ApuMapApuAddress")) };
     let p = 0x7_9876_1000usize;
     assert_eq!(unsafe { back(to(p)) }, p);
     assert_eq!(unsafe { back(3) }, 0, "a number never handed out is null, which the game checks");
@@ -130,7 +130,7 @@ fn apu_map_apu_address_turns_the_number_back_into_the_pointer() {
 #[test]
 fn store_slot_71_begins_the_durables_license_and_it_completes() {
     let (f, this) = slot(STORE, 71);
-    let f: unsafe extern "system" fn(usize, usize, *const i8, *mut Block) -> i32 = unsafe { std::mem::transmute(f) };
+    let f: unsafe extern "win64" fn(usize, usize, *const i8, *mut Block) -> i32 = unsafe { std::mem::transmute(f) };
     let b = block();
     assert_eq!(unsafe { f(this, 1, c"9NBLGGH4R315".as_ptr(), b) }, S_OK);
     assert_eq!(unsafe { asyncs::get_status(0, b, true) }, S_OK, "the game waits on the block");
@@ -140,8 +140,8 @@ fn store_slot_71_begins_the_durables_license_and_it_completes() {
 fn store_slot_72_gives_the_durables_license() {
     let (begin, this) = slot(STORE, 71);
     let (result, _) = slot(STORE, 72);
-    let begin: unsafe extern "system" fn(usize, usize, *const i8, *mut Block) -> i32 = unsafe { std::mem::transmute(begin) };
-    let result: unsafe extern "system" fn(usize, *mut Block, *mut usize) -> i32 = unsafe { std::mem::transmute(result) };
+    let begin: unsafe extern "win64" fn(usize, usize, *const i8, *mut Block) -> i32 = unsafe { std::mem::transmute(begin) };
+    let result: unsafe extern "win64" fn(usize, *mut Block, *mut usize) -> i32 = unsafe { std::mem::transmute(result) };
     let b = block();
     let mut license = 0usize;
     unsafe {
@@ -154,7 +154,7 @@ fn store_slot_72_gives_the_durables_license() {
 
 // ---- XSystem: the console id (slot 3) and the app-specific device id (slot 5).
 
-type Text = unsafe extern "system" fn(usize, usize, *mut u8, *mut usize) -> i32;
+type Text = unsafe extern "win64" fn(usize, usize, *mut u8, *mut usize) -> i32;
 
 fn text(n: usize, size: usize) -> (i32, usize, Vec<u8>) {
     let (f, this) = slot(SYSTEM, n);
@@ -183,10 +183,10 @@ fn system_slot_5_gives_an_app_specific_device_id() {
 static SCHEDULE: AtomicUsize = AtomicUsize::new(0);
 static COMPLETE: AtomicUsize = AtomicUsize::new(0);
 
-unsafe extern "system" fn provider(op: u32, d: *const ProviderData) -> i32 {
+unsafe extern "win64" fn provider(op: u32, d: *const ProviderData) -> i32 {
     let d = &*d;
-    let schedule: unsafe extern "system" fn(usize, *mut Block, u32) -> i32 = std::mem::transmute(SCHEDULE.load(Ordering::SeqCst));
-    let complete: unsafe extern "system" fn(usize, *mut Block, i32, usize) = std::mem::transmute(COMPLETE.load(Ordering::SeqCst));
+    let schedule: unsafe extern "win64" fn(usize, *mut Block, u32) -> i32 = std::mem::transmute(SCHEDULE.load(Ordering::SeqCst));
+    let complete: unsafe extern "win64" fn(usize, *mut Block, i32, usize) = std::mem::transmute(COMPLETE.load(Ordering::SeqCst));
     match op {
         0 => schedule(0, d.block, 0),
         1 => {
@@ -202,7 +202,7 @@ fn begin_on_manual_queue() -> (&'static mut Block, usize) {
     SCHEDULE.store(slot(TASKS, 9).0, Ordering::SeqCst);
     COMPLETE.store(slot(TASKS, 10).0, Ordering::SeqCst);
     let (begin, this) = slot(TASKS, 7);
-    let begin: unsafe extern "system" fn(usize, *mut Block, *mut c_void, *const c_void, *const i8, Option<asyncs::Provider>) -> i32 = unsafe { std::mem::transmute(begin) };
+    let begin: unsafe extern "win64" fn(usize, *mut Block, *mut c_void, *const c_void, *const i8, Option<asyncs::Provider>) -> i32 = unsafe { std::mem::transmute(begin) };
     let mut q = 0;
     assert_eq!(unsafe { tasks::create(0, 0, 3, &mut q) }, S_OK);
     let b = block();
@@ -234,7 +234,7 @@ fn task_queue_slot_10_completes_the_call() {
 
 // ---- XUser: the token and signature (slot 23 begins it, slot 24 asks its result's size).
 
-type TokenAsync = unsafe extern "system" fn(usize, usize, u32, usize, usize, usize, usize, usize, usize, *mut Block) -> i32;
+type TokenAsync = unsafe extern "win64" fn(usize, usize, u32, usize, usize, usize, usize, usize, usize, *mut Block) -> i32;
 
 #[test]
 fn user_slot_23_begins_a_token_request_that_finishes() {
@@ -251,7 +251,7 @@ fn user_slot_24_answers_the_result_size_with_the_call_status() {
     let (begin, this) = slot(USER, 23);
     let (size, _) = slot(USER, 24);
     let begin: TokenAsync = unsafe { std::mem::transmute(begin) };
-    let size: unsafe extern "system" fn(usize, *mut Block, *mut usize) -> i32 = unsafe { std::mem::transmute(size) };
+    let size: unsafe extern "win64" fn(usize, *mut Block, *mut usize) -> i32 = unsafe { std::mem::transmute(size) };
     let b = block();
     let mut n = 7usize;
     unsafe {
@@ -371,7 +371,7 @@ fn the_audio_unit_stops_and_releases_on_the_release_path() {
 /// routine is (quiesced, context). Ours registers, hands back a handle, never calls it.
 #[test]
 fn lifecycle_notices_register_with_a_handle_and_refuse_no_routine() {
-    unsafe extern "system" fn routine(_quiesced: bool, _ctx: usize) {}
+    unsafe extern "win64" fn routine(_quiesced: bool, _ctx: usize) {}
     unsafe {
         let mut h = 0usize;
         assert_eq!(crate::register_notice(routine as *const () as usize, 0x1234, &mut h), 0, "0 = registered");
@@ -388,7 +388,7 @@ fn game_input_create_hands_back_an_object_the_game_can_add_ref() {
     let mut obj = 0usize;
     assert!(unsafe { crate::game_input_create(&mut obj) } >= 0);
     assert_ne!(obj, 0);
-    let add_ref: unsafe extern "system" fn(usize) -> u32 = unsafe { std::mem::transmute(*((*(obj as *const usize) + 8) as *const usize)) };
+    let add_ref: unsafe extern "win64" fn(usize) -> u32 = unsafe { std::mem::transmute(*((*(obj as *const usize) + 8) as *const usize)) };
     assert!(unsafe { add_ref(obj) } >= 1);
 }
 
