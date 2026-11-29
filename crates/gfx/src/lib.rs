@@ -3994,14 +3994,115 @@ static CACHED_GRAPHICS: host::Counter = host::Counter::new("gfx: graphics pipeli
 /// record id at +0x138 names the store record after the one whose code it carries, as slot 67's
 /// does (lanes1: the code sizes at +0x30/+0x50 were the previous record's in 6 of 6): a pipeline
 /// made here must find its programs by that code, never by the record id.
-unsafe extern "system" fn dev_cached_graphics(_this: *mut c_void, desc: *const u8, _riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+///
+/// `VICTORY_SLOT57=packet` (off unless set, until `shader-tool packet-check` reads zero on the
+/// game's records): answered from the description's own packet and metadata (shader's packet.rs)
+/// as slot 86 would be from the stream they give; a description it cannot answer fails as before.
+unsafe extern "system" fn dev_cached_graphics(this: *mut c_void, desc: *const u8, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
     let _ours = crate::ours_at(34, "dev_cached_graphics");
     CACHED_GRAPHICS.hit();
     cached_request_log(57, desc);
+    if cached_from_packet() && !desc.is_null() && !out.is_null() {
+        match unsafe { cached_stream(desc) } {
+            Ok(c) => {
+                CACHED_GRAPHICS_MADE.hit();
+                // The stream points into `c`, alive through the call: slot 86 copies what a
+                // worker needs (programs::Owned) or makes the pipeline before it returns.
+                return unsafe { dev_create_pipeline(this, &[c.stream.len() as u64, c.stream.as_ptr() as u64], riid, out) };
+            }
+            Err(why) => {
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                CACHED_GRAPHICS_REFUSED.hit();
+                if first(&LOGGED, 16) {
+                    host::log!("gfx: slot 57 not answered from its packet: {why}");
+                }
+            }
+        }
+    }
     if !out.is_null() {
         unsafe { *out = std::ptr::null_mut() };
     }
     E_FAIL
+}
+
+static CACHED_GRAPHICS_MADE: host::Counter = host::Counter::new("gfx: slot 57 answered from the description's packet and metadata (VICTORY_SLOT57=packet: slot 86's path)");
+static CACHED_GRAPHICS_REFUSED: host::Counter = host::Counter::new("gfx: slot 57 descriptions the packet decode refused (VICTORY_SLOT57=packet: answered failed, slot 86 at first use)");
+
+fn cached_from_packet() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SLOT57").as_deref() == Ok("packet"))
+}
+
+/// Slot 86's stream built from a slot-57 description, with what it points at.
+struct CachedStream {
+    stream: Vec<u8>,
+    _containers: Vec<Arc<Vec<u8>>>,
+    _names: Vec<std::ffi::CString>,
+    _elements: Vec<u8>,
+}
+
+// exe: X-648, X-685, X-700 (the fetch subroutine's slot has no container: the input layout does its job)
+/// The stream slot 86 would be handed for a slot-57 description: +0x00 the root signature,
+/// +0x08/+0x10 the packet, +0x18/+0x20 the metadata, then seven stages of {code, size, layout
+/// blob, size} from +0x28. The state is the two blobs' (packet.rs, the kit driver's edition
+/// only); each filled stage's container is the one its layout blob's hash names in the shader
+/// cache, placed by the container's own kind.
+unsafe fn cached_stream(desc: *const u8) -> Result<CachedStream, String> {
+    use shader::packet;
+    let word = |o: usize| unsafe { std::ptr::read_unaligned(desc.add(o) as *const u64) } as usize;
+    // The game's own description, built just before the call (X-420): its blobs are read as
+    // given, with no VirtualQuery (milliseconds a call in the game's heap; 25,450 calls).
+    let blob = |o: usize| -> Result<&[u8], String> {
+        let (p, n) = (word(o), word(o + 8));
+        if p == 0 || n == 0 || n > 1 << 20 {
+            return Err(format!("the blob at +{o:#x} is {n} bytes at {p:#x}"));
+        }
+        Ok(unsafe { std::slice::from_raw_parts(p as *const u8, n) })
+    };
+    let (pk, meta) = (blob(0x08)?, blob(0x18)?);
+    match packet::edition(pk, meta) {
+        Some(e) if e == packet::KIT_EDITION => {}
+        e => return Err(format!("edition {e:x?}, not the kit driver's {:x?}", packet::KIT_EDITION)),
+    }
+    let p = packet::pipeline(pk, meta)?;
+    if !p.disagreements.is_empty() {
+        return Err(format!("the packet and the metadata disagree: {}", p.disagreements.join(", ")));
+    }
+    let mut stream = packet::stream(&p);
+    stream[packet::STREAM_ROOT..packet::STREAM_ROOT + 8].copy_from_slice(&(word(0) as u64).to_le_bytes());
+    let mut containers = Vec::new();
+    for k in 0..6 {
+        let at = 0x28 + 0x20 * k;
+        if word(at) == 0 || word(at + 8) == 0 {
+            continue;
+        }
+        let hash = shader::store::layout_hash(blob(at + 0x10)?).ok_or_else(|| format!("stage {k}'s layout has no hash"))?;
+        let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        let c = layout_container(&name).ok_or_else(|| format!("stage {k}: no container {name} in the shader cache"))?;
+        let kind = shader::container::kind(&c).ok_or_else(|| format!("stage {k}: container {name} names no kind"))?.0;
+        let field = packet::stage_field(kind)?;
+        if stream[field..field + 8] != [0u8; 8] {
+            return Err(format!("two programs of kind {kind}"));
+        }
+        stream[field..field + 8].copy_from_slice(&(c.as_ptr() as u64).to_le_bytes());
+        stream[field + 8..field + 16].copy_from_slice(&(c.len() as u64).to_le_bytes());
+        containers.push(c);
+    }
+    if containers.is_empty() {
+        return Err("no stage is filled".into());
+    }
+    let names: Vec<std::ffi::CString> = p.layout.iter().map(|(n, _)| std::ffi::CString::new(n.as_str())).collect::<Result<_, _>>().map_err(|e| format!("an input element's name: {e}"))?;
+    let mut elements = vec![0u8; 32 * p.layout.len()];
+    for (i, ((_, f), name)) in p.layout.iter().zip(&names).enumerate() {
+        elements[32 * i..32 * i + 8].copy_from_slice(&(name.as_ptr() as u64).to_le_bytes());
+        for (j, v) in f.iter().enumerate() {
+            elements[32 * i + 8 + 4 * j..32 * i + 12 + 4 * j].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    if !elements.is_empty() {
+        stream[packet::STREAM_ELEMENTS..packet::STREAM_ELEMENTS + 8].copy_from_slice(&(elements.as_ptr() as u64).to_le_bytes());
+    }
+    Ok(CachedStream { stream, _containers: containers, _names: names, _elements: elements })
 }
 
 // exe: X-415

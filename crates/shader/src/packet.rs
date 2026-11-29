@@ -458,6 +458,66 @@ pub fn pipeline(packet: &[u8], meta: &[u8]) -> Res<Pipeline> {
     })
 }
 
+// ---- the pipeline as slot 86's stream ----
+
+/// The stream's pointer fields, for the caller to fill: the root signature, each stage's
+/// {pointer, length} by the container's kind, the input elements. // exe: X-160
+pub const STREAM_ROOT: usize = 0x08;
+pub const STREAM_ELEMENTS: usize = 0x268;
+
+/// Where a container of this kind (the DXIL chunk's: "vs", "ps", "ds", "hs", "gs") has its
+/// {pointer, length} in the stream. A mesh or amplification program is refused: the game gives
+/// those other subobject types (X-717), which this stream does not write.
+pub fn stage_field(kind: &str) -> Res<usize> {
+    Ok(match kind {
+        "vs" => 0x18,
+        "ps" => 0x30,
+        "ds" => 0x48,
+        "hs" => 0x60,
+        "gs" => 0x78,
+        k => return Err(format!("record: a program of kind {k} has no place in the stream written here")),
+    })
+}
+
+/// The pipeline as the 0x2b0-byte stream the game hands slot 86 (X-160: its subobject types at
+/// their fixed places), every pointer null and the input element count set. Padding is zero.
+pub fn stream(p: &Pipeline) -> Vec<u8> {
+    let mut s = vec![0u8; STREAM_BYTES];
+    let mut put = |o: usize, v: u32| s[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    for (at, ty) in [(0x00, 0), (0x10, 1), (0x28, 2), (0x40, 3), (0x58, 4), (0x70, 5), (0x88, 8), (0x1d8, 9), (0x1e0, 10), (0x210, 0x15), (0x250, 0x11), (0x260, 0x0c), (0x278, 0x0e), (0x280, 0x0f), (0x2a8, 0x10)] {
+        put(at, ty);
+    }
+    put(STREAM_BLEND, (p.alpha_to_coverage != 0) as u32);
+    put(STREAM_BLEND + 4, p.independent_blend as u32);
+    for (i, t) in p.targets.iter().enumerate() {
+        for (k, v) in [t.enable as u32, t.logic_op_enable as u32, t.src, t.dst, t.op, t.src_alpha, t.dst_alpha, t.op_alpha, t.logic_op, t.write_mask as u32].into_iter().enumerate() {
+            put(STREAM_BLEND + 8 + 40 * i + 4 * k, v);
+        }
+        put(STREAM_FORMATS + 4 * i, p.target_formats[i]);
+    }
+    put(STREAM_SAMPLE_MASK, p.sample_mask);
+    let r = &p.raster;
+    for (k, v) in [r.fill, r.cull, r.front_ccw as u32, r.depth_bias as u32, r.depth_bias_clamp, r.slope_scaled_depth_bias, r.depth_clip as u32, r.multisample as u32, r.antialiased_line as u32, r.forced_sample_count, r.conservative as u32].into_iter().enumerate() {
+        put(STREAM_RASTER + 4 * k, v);
+    }
+    let (d, at) = (&p.depth_stencil, STREAM_DEPTH_STENCIL);
+    for (o, v) in [(0, d.depth_enable as u32), (4, d.depth_write as u32), (8, d.depth_func), (12, d.stencil_enable as u32), (16, d.read_mask as u32 | (d.write_mask as u32) << 8), (52, d.depth_bounds as u32)] {
+        put(at + o, v);
+    }
+    for (f, o) in [(d.front, at + 20), (d.back, at + 36)] {
+        for (k, v) in [f.fail, f.depth_fail, f.pass, f.func].into_iter().enumerate() {
+            put(o + 4 * k, v);
+        }
+    }
+    put(STREAM_SAMPLE, p.sample_count);
+    put(STREAM_SAMPLE + 4, p.sample_quality);
+    put(STREAM_ELEMENTS + 8, p.layout.len() as u32);
+    put(STREAM_TOPOLOGY, p.topology_type);
+    put(STREAM_TARGET_COUNT, p.target_count);
+    put(STREAM_DEPTH_FORMAT, p.depth_format);
+    s
+}
+
 // ---- the check against recorded slot-86 streams ----
 
 /// The descriptions' places in the game's slot-86 stream. // exe: X-717
@@ -755,38 +815,6 @@ mod tests {
         [("POSITION", [0, 6, 0, 0, 0, 0]), ("TEXCOORD", [1, 16, 0, 12, 0, 0])]
     }
 
-    /// The slot-86 stream Direct3D 12's numbers give for `p`.
-    fn stream(p: &Pipeline) -> Vec<u8> {
-        let mut s = vec![0u8; STREAM_BYTES];
-        let (d, at) = (&p.depth_stencil, STREAM_DEPTH_STENCIL);
-        for (o, v) in [(0, d.depth_enable as u32), (4, d.depth_write as u32), (8, d.depth_func), (12, d.stencil_enable as u32), (52, d.depth_bounds as u32)] {
-            put(&mut s, at + o, v);
-        }
-        s[at + 16] = d.read_mask;
-        s[at + 17] = d.write_mask;
-        for (f, o) in [(d.front, at + 20), (d.back, at + 36)] {
-            for (k, v) in [f.fail, f.depth_fail, f.pass, f.func].into_iter().enumerate() {
-                put(&mut s, o + 4 * k, v);
-            }
-        }
-        let (r, at) = (&p.raster, STREAM_RASTER);
-        for (k, v) in [r.fill, r.cull, r.front_ccw as u32, r.depth_bias as u32, r.depth_bias_clamp, r.slope_scaled_depth_bias, r.depth_clip as u32, r.multisample as u32, r.antialiased_line as u32, r.forced_sample_count, r.conservative as u32].into_iter().enumerate() {
-            put(&mut s, at + 4 * k, v);
-        }
-        put(&mut s, STREAM_BLEND, (p.alpha_to_coverage != 0) as u32);
-        put(&mut s, STREAM_BLEND + 4, p.independent_blend as u32);
-        for (i, t) in p.targets.iter().enumerate() {
-            for (k, v) in [t.enable as u32, t.logic_op_enable as u32, t.src, t.dst, t.op, t.src_alpha, t.dst_alpha, t.op_alpha, t.logic_op, t.write_mask as u32].into_iter().enumerate() {
-                put(&mut s, STREAM_BLEND + 8 + 40 * i + 4 * k, v);
-            }
-            put(&mut s, STREAM_FORMATS + 4 * i, p.target_formats[i]);
-        }
-        for (o, v) in [(STREAM_SAMPLE_MASK, p.sample_mask), (STREAM_SAMPLE, p.sample_count), (STREAM_SAMPLE + 4, p.sample_quality), (STREAM_TOPOLOGY, p.topology_type), (STREAM_TARGET_COUNT, p.target_count), (STREAM_DEPTH_FORMAT, p.depth_format)] {
-            put(&mut s, o, v);
-        }
-        s
-    }
-
     /// The parts sit where the driver's deserialize puts them; X-713's offsets of both families
     /// (depth control at +0xb8 and +0x10c, blend at +0xd0 and +0x124, clip and mode at +0x9c,
     /// +0xa0 and +0xf0, +0xf4) are those of configurations 0 and 2.
@@ -1056,6 +1084,36 @@ mod tests {
         put(&mut m, 0x1c, 1);
         let st = pipeline(&p, &m).unwrap();
         assert_eq!(differences(&st, &stream(&st), &st.layout).unwrap(), ["packet against metadata: sample mask"]);
+    }
+
+    /// The stream is slot 86's: the game's subobject types at X-160's places, every field where
+    /// the check reads it, pointers null, padding zero.
+    #[test]
+    fn the_stream_carries_the_types_and_every_field_at_x160s_places() {
+        let mut p = packet(0, 1);
+        let c = ctx(&p);
+        put(&mut p, c + 0x60, 0x0070_07e7);
+        put(&mut p, c + 0x64, 0x0008_0080);
+        put(&mut p, c + 0x68, 0x01ee_dd00);
+        put(&mut p, c + 0x6c, 0x01ee_dd00);
+        put(&mut p, c + 0x78, 0xe501_0504);
+        put(&mut p, c + 0x5c, 7.0f32.to_bits());
+        let st = pipeline(&p, &meta(SO, &elements())).unwrap();
+        let s = stream(&st);
+        assert_eq!(s.len(), STREAM_BYTES);
+        assert_eq!(differences(&st, &s, &st.layout).unwrap(), Vec::<String>::new());
+        let u = |o: usize| u32::from_le_bytes(s[o..o + 4].try_into().unwrap());
+        assert_eq!([u(0), u(0x10), u(0x28), u(0x40), u(0x58), u(0x70), u(0x88)], [0, 1, 2, 3, 4, 5, 8]);
+        assert_eq!([u(0x1d8), u(0x1e0), u(0x210), u(0x250), u(0x260), u(0x278), u(0x280), u(0x2a8)], [9, 10, 0x15, 0x11, 0x0c, 0x0e, 0x0f, 0x10]);
+        // The stencil masks are two bytes, then padding; the bias an integer; the count of elements.
+        assert_eq!((s[STREAM_DEPTH_STENCIL + 16], s[STREAM_DEPTH_STENCIL + 17], &s[STREAM_DEPTH_STENCIL + 18..STREAM_DEPTH_STENCIL + 20]), (0xdd, 0xee, &[0u8, 0][..]));
+        assert_eq!((u(STREAM_RASTER + 12), u(STREAM_ELEMENTS + 8), u(STREAM_BLEND + 8 + 36)), (7, 2, 0xf));
+        // Every pointer field is null: the root, the five stages, the elements.
+        for o in [STREAM_ROOT, 0x18, 0x20, 0x30, 0x38, 0x48, 0x50, 0x60, 0x68, 0x78, 0x80, STREAM_ELEMENTS] {
+            assert_eq!(s[o..o + 8], [0u8; 8], "{o:#x}");
+        }
+        assert_eq!([stage_field("vs"), stage_field("ps"), stage_field("ds"), stage_field("hs"), stage_field("gs")].map(|r| r.unwrap()), [0x18, 0x30, 0x48, 0x60, 0x78]);
+        assert!(stage_field("ms").is_err() && stage_field("as").is_err() && stage_field("cs").is_err());
     }
 
     fn rec<'a>(id: u64, packet: &'a [u8], metadata: &'a [u8], stages: &[&str]) -> Record<'a> {
