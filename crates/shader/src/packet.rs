@@ -1,19 +1,27 @@
-//! The register packet of a store graphics record (the bytes slot 57's description names as its
-//! packet), read into Direct3D 12 state. // exe: X-648, X-709, X-713
+//! A store graphics record's packet and pipeline metadata (the two blobs slot 57's description
+//! names), read into the whole Direct3D 12 pipeline state. // exe: X-648, X-709, X-713
 //!
-//! - **The layout is the console driver's**, read from the kit's driver with symbols: its
-//!   deserialize (`CGraphicsPipelineState::DeserializeInternal`) for where the parts sit, its own
-//!   packet-to-description function (`ReverseAPIDescsFromPsoContext_2004`) for every state field,
-//!   and `PsoSecondaryBlockRTVDataHelper::ConstructFromRTVData` for the targets. Nothing here is
-//!   inferred from values; X-713's offsets, found by grouping the game's records, agree with it
-//!   in both families (depth, stencil, clip, mode and blend words).
+//! - **The layout is the console driver's**, read from the kit's driver with symbols. Nothing
+//!   here is inferred from values:
+//!   - its deserialize (`CGraphicsPipelineState::DeserializeInternal`) for where the packet's
+//!     parts sit;
+//!   - its packet-to-description function (`ReverseAPIDescsFromPsoContext_2004`) for the
+//!     depth-stencil, rasterizer and blend fields;
+//!   - the function its deserialize entry calls to rebuild a full
+//!     D3D12_GRAPHICS_PIPELINE_STATE_DESC from a serialized pipeline, for the metadata blob:
+//!     target and depth formats, topology type, sample description, the input layout, and the
+//!     fields with which it overrides the packet's (logic operation, sample mask, multisample,
+//!     line and conservative flags).
+//!   X-713's offsets, found by grouping the game's records, agree with the packet layout in
+//!   both families (depth, stencil, clip, mode and blend words).
 //! - **The packet:** a 0x1c-byte header (word +4: the configuration, bit 0 tessellation, bit 1
 //!   the geometry stage; byte +0xc: a count), the primary block (its size the u16 at +0x28), the
 //!   secondary block (size the u16 at +0x2a). In the primary block, after 0x3c bytes and the
 //!   configuration's own parts, sits the standard context: the register words.
-//! - **Not in the packet's parts read here:** the topology, the depth format, the input layout,
-//!   and Direct3D's own format of each target (the packet holds the hardware's format, number
-//!   type and component order). [`find`] and [`format_table`] are the instruments for them.
+//! - **The edition:** the driver takes a packet only with its own two edition words and
+//!   rebuilds only from metadata of its own version ([`KIT_EDITION`]). Whether the game's blobs
+//!   carry the same is for [`check`] to say; another edition is read by the same layout and
+//!   tallied, and stands unproven until the fields compare equal.
 //! - **The proof** is [`check`]: every record whose programs name exactly one recorded slot-86
 //!   stream (X-717), field by field. A field counts as decoded for the game's records only when
 //!   that reads zero.
@@ -36,6 +44,15 @@ fn bits(w: u32, lo: u32, n: u32) -> u32 {
 /// The configuration's bits (the header's word +4, its low two bits).
 pub const TESSELLATION: u32 = 1;
 pub const GEOMETRY: u32 = 2;
+
+/// What the kit's driver accepts: the packet's words +8 and +0x10 without their low four
+/// bits, and the metadata's version (its word +4).
+pub const KIT_EDITION: [u32; 3] = [0x0010_0060, 0xb505_16a0, 0x1000];
+
+/// A record's edition words, as [`KIT_EDITION`] orders them.
+pub fn edition(packet: &[u8], metadata: &[u8]) -> Option<[u32; 3]> {
+    Some([word(packet, 8)? & !0xf, word(packet, 0x10)? & !0xf, word(metadata, 4)?])
+}
 
 const HEADER: usize = 0x1c;
 /// The standard context's bytes read here (to its conservative-rasterization word).
@@ -89,7 +106,8 @@ pub struct DepthStencil {
     pub depth_bounds: bool,
 }
 
-/// D3D12_RASTERIZER_DESC's fields but the forced sample count (not in the packet's context).
+/// D3D12_RASTERIZER_DESC's fields. The packet's context has no forced sample count (0 from
+/// [`context`]; the metadata's in a [`Pipeline`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Raster {
     pub fill: u32,
@@ -102,6 +120,7 @@ pub struct Raster {
     pub depth_clip: bool,
     pub multisample: bool,
     pub antialiased_line: bool,
+    pub forced_sample_count: u32,
     pub conservative: bool,
 }
 
@@ -129,8 +148,9 @@ pub struct Surface {
     pub swap: u32,
 }
 
+/// What the packet alone says.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct State {
+pub struct Context {
     pub layout: Layout,
     pub depth_stencil: DepthStencil,
     pub raster: Raster,
@@ -237,6 +257,7 @@ fn raster(clip: u32, mode: u32, bias: [u32; 3], line: u32, conservative: u32) ->
         depth_clip: bits(clip, 26, 1) == 0,
         multisample: line == 0xb,
         antialiased_line: line == 0x10,
+        forced_sample_count: 0,
         conservative: conservative & 1 == 1,
     })
 }
@@ -253,9 +274,9 @@ fn target(w: u32, rop3: u8, write_mask: u8) -> Res<Target> {
     Ok(t)
 }
 
-/// A record's packet as state. Refused (never approximated): a packet too short for its parts,
-/// and any register value Direct3D 12 cannot say.
-pub fn decode(packet: &[u8]) -> Res<State> {
+/// A packet as state. Refused (never approximated): a packet too short for its parts, and any
+/// register value Direct3D 12 cannot say.
+pub fn context(packet: &[u8]) -> Res<Context> {
     let l = layout(packet)?;
     // In range by `layout`.
     let c = |o: usize| word(packet, l.context + o).unwrap();
@@ -271,7 +292,7 @@ pub fn decode(packet: &[u8]) -> Res<State> {
         number: bits(t(0), 3 * i, 3),
         swap: if i < 4 { bits(t(0), 24 + 2 * i, 2) } else { bits(t(1), 2 * (i - 4), 2) },
     };
-    Ok(State {
+    Ok(Context {
         layout: l,
         depth_stencil: depth_stencil(c(0x60), c(0x64), c(0x68), c(0x6c))?,
         raster: raster(c(0x44), c(0x48), [c(0x54), c(0x58), c(0x5c)], c(0x4c), c(0xc8))?,
@@ -284,6 +305,159 @@ pub fn decode(packet: &[u8]) -> Res<State> {
     })
 }
 
+// ---- the pipeline metadata ----
+
+/// An input element: its semantic name and D3D12_INPUT_ELEMENT_DESC's other six fields
+/// (semantic index, format, slot, byte offset, slot class, step rate).
+pub type Element = (String, [u32; 6]);
+
+/// What the metadata blob says, as the driver's rebuild reads it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Metadata {
+    /// DXGI formats, one byte each in the blob.
+    pub target_formats: [u32; 8],
+    pub depth_format: u32,
+    pub target_count: u32,
+    /// D3D12_PIPELINE_STATE_FLAGS.
+    pub flags: u32,
+    pub sample_mask: u32,
+    /// D3D12_PRIMITIVE_TOPOLOGY_TYPE and D3D12_INDEX_BUFFER_STRIP_CUT_VALUE.
+    pub topology_type: u32,
+    pub strip_cut: u32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub forced_sample_count: u32,
+    pub independent_blend: bool,
+    pub multisample: bool,
+    pub antialiased_line: bool,
+    pub conservative: bool,
+    pub logic_op_enable: [bool; 8],
+    pub logic_op: [u32; 8],
+    pub layout: Vec<Element>,
+}
+
+/// The metadata blob. Its fixed part ends at +0x40; then the stream-output section (its size
+/// the word at +0x3c, rounded up to four; its first word the entry count), the input element
+/// count, and the elements: {name length, name, six words}.
+pub fn metadata(m: &[u8]) -> Res<Metadata> {
+    let short = |what: &str| format!("metadata: {} bytes end before {what}", m.len());
+    if m.len() < 0x44 {
+        return Err(short("the fixed part"));
+    }
+    let w = |o: usize| word(m, o).unwrap();
+    if w(0x40) != 0 {
+        return Err(format!("metadata: {} stream-output entries: slot 86's stream carries none", w(0x40)));
+    }
+    let mut at = 0x40 + (w(0x3c) as usize + 3 & !3);
+    let count = word(m, at).ok_or_else(|| short("the input element count"))? as usize;
+    at += 4;
+    let mut layout = Vec::new();
+    for i in 0..count {
+        let n = word(m, at).ok_or_else(|| short("an input element"))? as usize;
+        let (name, rest) = (m.get(at + 4..at + 4 + n), m.get(at + 4 + n..at + 4 + n + 24));
+        let (Some(name), Some(rest)) = (name, rest) else { return Err(short(&format!("input element {i}"))) };
+        // The driver hands the name on as a C string.
+        let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(n)];
+        layout.push((String::from_utf8_lossy(name).into_owned(), std::array::from_fn(|k| word(rest, 4 * k).unwrap())));
+        at += 4 + n + 24;
+    }
+    let quality = match m[0x29] & 0xf {
+        0xf => 0xffff_ffff, // the standard pattern
+        0xe => 0xffff_fffe, // the centre pattern
+        q => q as u32,
+    };
+    Ok(Metadata {
+        target_formats: std::array::from_fn(|i| m[0x10 + i] as u32),
+        depth_format: m[0x24] as u32,
+        target_count: (m[0x25] & 0xf) as u32,
+        flags: w(0x18),
+        sample_mask: w(0x1c),
+        topology_type: (m[0x26] & 0x3f) as u32,
+        strip_cut: (m[0x27] & 3) as u32,
+        sample_count: (m[0x28] & 0xf) as u32,
+        sample_quality: quality,
+        forced_sample_count: (m[0x2a] & 0xf) as u32,
+        independent_blend: m[0x2c] & 1 != 0,
+        multisample: m[0x2c] & 2 != 0,
+        antialiased_line: m[0x2c] & 4 != 0,
+        conservative: m[0x2c] & 8 != 0,
+        logic_op_enable: std::array::from_fn(|i| m[0x2b] >> i & 1 != 0),
+        logic_op: std::array::from_fn(|i| m[0x2d + i] as u32),
+        layout,
+    })
+}
+
+/// A record's whole state: the packet's, with what the driver's rebuild takes from the
+/// metadata instead (each target's logic operation, the sample mask, the rasterizer's
+/// multisample, line and conservative flags and forced sample count) and what only the
+/// metadata holds.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Pipeline {
+    pub config: u32,
+    pub depth_stencil: DepthStencil,
+    pub raster: Raster,
+    pub alpha_to_coverage: u32,
+    pub independent_blend: bool,
+    pub targets: [Target; 8],
+    pub sample_mask: u32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub topology_type: u32,
+    pub strip_cut: u32,
+    pub target_count: u32,
+    pub target_formats: [u32; 8],
+    pub depth_format: u32,
+    pub flags: u32,
+    pub layout: Vec<Element>,
+    pub surfaces: [Surface; 8],
+    /// Where the packet and the metadata say one thing twice and differ, by name.
+    pub disagreements: Vec<&'static str>,
+}
+
+pub fn pipeline(packet: &[u8], meta: &[u8]) -> Res<Pipeline> {
+    let (c, m) = (context(packet)?, metadata(meta)?);
+    let used = m.target_count.min(8) as usize;
+    let mut disagreements = Vec::new();
+    for (name, differs) in [
+        ("target count", c.target_count != m.target_count),
+        ("sample mask", c.sample_mask != m.sample_mask),
+        ("sample count", c.samples[0] != m.sample_count),
+        ("multisample", c.raster.multisample != m.multisample),
+        ("antialiased line", c.raster.antialiased_line != m.antialiased_line),
+        ("conservative", c.raster.conservative != m.conservative),
+        ("logic operation enable", (0..used).any(|i| c.targets[i].logic_op_enable != m.logic_op_enable[i])),
+        ("logic operation", (0..used).any(|i| m.logic_op_enable[i] && c.targets[i].logic_op_enable && c.targets[i].logic_op != m.logic_op[i])),
+    ] {
+        if differs {
+            disagreements.push(name);
+        }
+    }
+    let mut targets = c.targets;
+    for (i, t) in targets.iter_mut().enumerate() {
+        (t.logic_op_enable, t.logic_op) = (m.logic_op_enable[i], m.logic_op[i]);
+    }
+    Ok(Pipeline {
+        config: c.layout.config,
+        depth_stencil: c.depth_stencil,
+        raster: Raster { multisample: m.multisample, antialiased_line: m.antialiased_line, conservative: m.conservative, forced_sample_count: m.forced_sample_count, ..c.raster },
+        alpha_to_coverage: c.alpha_to_coverage,
+        independent_blend: m.independent_blend,
+        targets,
+        sample_mask: m.sample_mask,
+        sample_count: m.sample_count,
+        sample_quality: m.sample_quality,
+        topology_type: m.topology_type,
+        strip_cut: m.strip_cut,
+        target_count: m.target_count,
+        target_formats: m.target_formats,
+        depth_format: m.depth_format,
+        flags: m.flags,
+        layout: m.layout,
+        surfaces: c.surfaces,
+        disagreements,
+    })
+}
+
 // ---- the check against recorded slot-86 streams ----
 
 /// The descriptions' places in the game's slot-86 stream. // exe: X-717
@@ -291,16 +465,18 @@ pub const STREAM_BLEND: usize = 0x8c;
 pub const STREAM_SAMPLE_MASK: usize = 0x1dc;
 pub const STREAM_RASTER: usize = 0x1e4;
 pub const STREAM_DEPTH_STENCIL: usize = 0x214;
-pub const STREAM_SAMPLE_COUNT: usize = 0x254;
+pub const STREAM_SAMPLE: usize = 0x254;
+pub const STREAM_TOPOLOGY: usize = 0x27c;
 pub const STREAM_FORMATS: usize = 0x284;
 pub const STREAM_TARGET_COUNT: usize = 0x2a4;
+pub const STREAM_DEPTH_FORMAT: usize = 0x2ac;
 pub const STREAM_BYTES: usize = 0x2b0;
 
-/// The decoded fields that differ from a recorded stream, by name. A field whose value cannot
-/// act (a face's test with stencil off, a depth function with depth off, the factors of a
-/// target with blending off, anything of a target past the count) is named with "(inert)":
-/// equal pictures, unequal bytes, so unequal keys.
-pub fn differences(st: &State, stream: &[u8]) -> Res<Vec<String>> {
+/// The fields that differ from a recorded stream and its input layout, by name. A field whose
+/// value cannot act (a face's test with stencil off, a depth function with depth off, the
+/// factors of a target with blending off, anything of a target past the count) is named with
+/// "(inert)": equal pictures, unequal bytes, so unequal keys.
+pub fn differences(p: &Pipeline, stream: &[u8], layout: &[Element]) -> Res<Vec<String>> {
     if stream.len() < STREAM_BYTES {
         return Err(format!("stream: {} bytes, not the slot-86 stream's {STREAM_BYTES:#x}", stream.len()));
     }
@@ -311,7 +487,7 @@ pub fn differences(st: &State, stream: &[u8]) -> Res<Vec<String>> {
             out.push(format!("{name}{}", if live { "" } else { " (inert)" }));
         }
     };
-    let (d, at) = (&st.depth_stencil, STREAM_DEPTH_STENCIL);
+    let (d, at) = (&p.depth_stencil, STREAM_DEPTH_STENCIL);
     cmp("depth.enable", d.depth_enable as u32, u(at), true);
     cmp("depth.write", d.depth_write as u32, u(at + 4), d.depth_enable);
     cmp("depth.func", d.depth_func, u(at + 8), d.depth_enable);
@@ -324,7 +500,7 @@ pub fn differences(st: &State, stream: &[u8]) -> Res<Vec<String>> {
         }
     }
     cmp("depth.bounds", d.depth_bounds as u32, u(at + 52), true);
-    let (r, at) = (&st.raster, STREAM_RASTER);
+    let (r, at) = (&p.raster, STREAM_RASTER);
     for (name, ours, o) in [
         ("raster.fill", r.fill, 0),
         ("raster.cull", r.cull, 4),
@@ -335,20 +511,26 @@ pub fn differences(st: &State, stream: &[u8]) -> Res<Vec<String>> {
         ("raster.depth_clip", r.depth_clip as u32, 24),
         ("raster.multisample", r.multisample as u32, 28),
         ("raster.antialiased_line", r.antialiased_line as u32, 32),
+        ("raster.forced_sample_count", r.forced_sample_count, 36),
         ("raster.conservative", r.conservative as u32, 40),
     ] {
         cmp(name, ours, u(at + o), true);
     }
-    cmp("blend.alpha_to_coverage", (st.alpha_to_coverage != 0) as u32, (u(STREAM_BLEND) != 0) as u32, true);
-    cmp("sample_mask", st.sample_mask, u(STREAM_SAMPLE_MASK), true);
-    cmp("sample.count", st.samples[0], u(STREAM_SAMPLE_COUNT), true);
-    cmp("target_count", st.target_count, u(STREAM_TARGET_COUNT), true);
+    cmp("blend.alpha_to_coverage", (p.alpha_to_coverage != 0) as u32, (u(STREAM_BLEND) != 0) as u32, true);
+    cmp("blend.independent", p.independent_blend as u32, (u(STREAM_BLEND + 4) != 0) as u32, true);
+    cmp("sample_mask", p.sample_mask, u(STREAM_SAMPLE_MASK), true);
+    cmp("sample.count", p.sample_count, u(STREAM_SAMPLE), true);
+    cmp("sample.quality", p.sample_quality, u(STREAM_SAMPLE + 4), true);
+    cmp("topology_type", p.topology_type, u(STREAM_TOPOLOGY), true);
+    cmp("target_count", p.target_count, u(STREAM_TARGET_COUNT), true);
+    cmp("depth_format", p.depth_format, u(STREAM_DEPTH_FORMAT), true);
     // Without independent blending Direct3D 12 reads target 0's description for every target.
     let independent = u(STREAM_BLEND + 4) != 0;
-    for (i, t) in st.targets.iter().enumerate() {
+    for (i, t) in p.targets.iter().enumerate() {
+        let used = (i as u32) < p.target_count;
+        cmp(&format!("target_format[{i}]"), p.target_formats[i], u(STREAM_FORMATS + 4 * i), used);
         let o = STREAM_BLEND + 8 + 40 * if independent { i } else { 0 };
         let name = if independent || i == 0 { format!("blend[{i}]") } else { format!("blend[{i}] against target 0") };
-        let used = (i as u32) < st.target_count;
         cmp(&format!("{name}.enable"), t.enable as u32, u(o), used);
         for (part, v, k) in [("src", t.src, 8), ("dst", t.dst, 12), ("op", t.op, 16), ("src_alpha", t.src_alpha, 20), ("dst_alpha", t.dst_alpha, 24), ("op_alpha", t.op_alpha, 28)] {
             cmp(&format!("{name}.{part}"), v, u(o + k), used && t.enable);
@@ -357,21 +539,41 @@ pub fn differences(st: &State, stream: &[u8]) -> Res<Vec<String>> {
         cmp(&format!("{name}.logic_op"), t.logic_op, u(o + 32), used && t.logic_op_enable);
         cmp(&format!("{name}.write_mask"), t.write_mask as u32, stream[o + 36] as u32, used);
     }
+    if p.layout.len() != layout.len() {
+        out.push("input_layout.count".into());
+    } else {
+        for (i, (ours, theirs)) in p.layout.iter().zip(layout).enumerate() {
+            if ours.0 != theirs.0 {
+                out.push(format!("input_layout[{i}].name"));
+            }
+            for (k, part) in ["index", "format", "slot", "offset", "class", "step"].into_iter().enumerate() {
+                if ours.1[k] != theirs.1[k] {
+                    out.push(format!("input_layout[{i}].{part}"));
+                }
+            }
+        }
+    }
+    for d in &p.disagreements {
+        out.push(format!("packet against metadata: {d}"));
+    }
     Ok(out)
 }
 
-/// A store graphics record as the check needs it: its id (K0), its packet, and each filled
+/// A store graphics record as the check needs it: its id (K0), its two blobs, and each filled
 /// stage's layout hash (the join to a container's HASH, X-328).
 pub struct Record<'a> {
     pub id: u64,
     pub packet: &'a [u8],
+    pub metadata: &'a [u8],
     pub stages: Vec<String>,
 }
 
-/// A recorded slot-86 description: each stage's container hash and the stream, pointers zeroed.
+/// A recorded slot-86 description: each stage's container hash, the stream with its pointers
+/// zeroed, and the input layout.
 pub struct Description {
     pub stages: Vec<String>,
     pub stream: Vec<u8>,
+    pub layout: Vec<Element>,
 }
 
 fn set(stages: &[String]) -> Vec<String> {
@@ -381,10 +583,23 @@ fn set(stages: &[String]) -> Vec<String> {
     v
 }
 
+/// The stream bytes [`differences`] reads.
+const READ: [std::ops::Range<usize>; 8] = [
+    STREAM_BLEND..STREAM_BLEND + 0x148,
+    STREAM_SAMPLE_MASK..STREAM_SAMPLE_MASK + 4,
+    STREAM_RASTER..STREAM_RASTER + 0x2c,
+    STREAM_DEPTH_STENCIL..STREAM_DEPTH_STENCIL + 0x38,
+    STREAM_SAMPLE..STREAM_SAMPLE + 8,
+    STREAM_TOPOLOGY..STREAM_TOPOLOGY + 4,
+    STREAM_FORMATS..STREAM_TARGET_COUNT + 4,
+    STREAM_DEPTH_FORMAT..STREAM_DEPTH_FORMAT + 4,
+];
+
 /// The pairs the proof stands on: a record that alone in the store names its set of programs,
-/// with the one stream every description of that set agrees on over `same` (byte ranges of the
-/// stream). A set with two records, or with two recorded values, says nothing and is left out.
-pub fn single<'r, 'd>(records: &'r [Record], descriptions: &'d [Description], same: &[std::ops::Range<usize>]) -> Vec<(&'r Record<'r>, &'d Description)> {
+/// with the one state every description of that set agrees on (the stream bytes the check
+/// reads, and the input layout). A set with two records, or with two recorded states, says
+/// nothing and is left out.
+pub fn single<'r, 'd>(records: &'r [Record], descriptions: &'d [Description]) -> Vec<(&'r Record<'r>, &'d Description)> {
     let mut by_set: HashMap<Vec<String>, Vec<&Description>> = HashMap::new();
     for d in descriptions.iter().filter(|d| d.stream.len() >= STREAM_BYTES) {
         by_set.entry(set(&d.stages)).or_default().push(d);
@@ -398,21 +613,9 @@ pub fn single<'r, 'd>(records: &'r [Record], descriptions: &'d [Description], sa
         .filter_map(|r| {
             let k = set(&r.stages);
             let ds = by_set.get(&k).filter(|_| owners[&k] == 1 && !k.is_empty())?;
-            ds.iter().all(|d| same.iter().all(|s| d.stream[s.clone()] == ds[0].stream[s.clone()])).then(|| (r, ds[0]))
+            ds.iter().all(|d| d.layout == ds[0].layout && READ.iter().all(|s| d.stream[s.clone()] == ds[0].stream[s.clone()])).then(|| (r, ds[0]))
         })
         .collect()
-}
-
-/// The stream bytes [`differences`] reads.
-pub fn state_ranges() -> [std::ops::Range<usize>; 6] {
-    [
-        STREAM_BLEND..STREAM_BLEND + 0x148,
-        STREAM_SAMPLE_MASK..STREAM_SAMPLE_MASK + 4,
-        STREAM_RASTER..STREAM_RASTER + 0x2c,
-        STREAM_DEPTH_STENCIL..STREAM_DEPTH_STENCIL + 0x38,
-        STREAM_SAMPLE_COUNT..STREAM_SAMPLE_COUNT + 4,
-        STREAM_TARGET_COUNT..STREAM_TARGET_COUNT + 4,
-    ]
 }
 
 /// What [`check`] found.
@@ -420,30 +623,33 @@ pub fn state_ranges() -> [std::ops::Range<usize>; 6] {
 pub struct Report {
     /// Records paired with one known state.
     pub pairs: usize,
-    /// Of those: every decoded field equal to the recorded one.
+    /// Of those: every field equal to the recorded one.
     pub equal: usize,
     /// Of those: equal but for inert fields.
     pub equal_but_inert: usize,
-    /// Refused packets, by reason.
+    /// Refused records, by reason.
     pub refused: BTreeMap<String, usize>,
     /// Differing fields, each with its count and the first record id showing it.
     pub fields: BTreeMap<String, (usize, u64)>,
-    /// Paired packets by configuration, and those whose two blocks do not end at the packet's end.
+    /// Paired records by configuration, and by edition words (`None`: a blob too short for them).
     pub configs: BTreeMap<u32, usize>,
+    pub editions: BTreeMap<Option<[u32; 3]>, usize>,
+    /// Paired packets whose two blocks do not end at the packet's end.
     pub loose_ends: usize,
 }
 
 /// The proof run: every single-state pair decoded and compared.
 pub fn check(records: &[Record], descriptions: &[Description]) -> Report {
     let mut rep = Report::default();
-    for (r, d) in single(records, descriptions, &state_ranges()) {
+    for (r, d) in single(records, descriptions) {
         rep.pairs += 1;
+        *rep.editions.entry(edition(r.packet, r.metadata)).or_default() += 1;
         if let Ok(l) = layout(r.packet) {
             *rep.configs.entry(l.config).or_default() += 1;
             let blocks = |o: usize| u16::from_le_bytes(r.packet[o..o + 2].try_into().unwrap()) as usize;
             rep.loose_ends += (HEADER + blocks(0x28) + blocks(0x2a) != r.packet.len()) as usize;
         }
-        let diffs = match decode(r.packet).and_then(|s| differences(&s, &d.stream)) {
+        let diffs = match pipeline(r.packet, r.metadata).and_then(|p| differences(&p, &d.stream, &d.layout)) {
             Ok(v) => v,
             Err(e) => {
                 *rep.refused.entry(e).or_default() += 1;
@@ -463,88 +669,17 @@ pub fn check(records: &[Record], descriptions: &[Description]) -> Report {
     rep
 }
 
-/// Each hardware surface (format, number type, component order) of a used target, with the
-/// Direct3D formats the recorded streams give it and their counts. One format per surface is
-/// the table that turns the packet's targets into Direct3D's; two is a surface the packet
-/// cannot tell apart.
-pub fn format_table(records: &[Record], descriptions: &[Description]) -> BTreeMap<Surface, BTreeMap<u32, usize>> {
-    let mut out: BTreeMap<Surface, BTreeMap<u32, usize>> = BTreeMap::new();
-    for (r, d) in single(records, descriptions, &[STREAM_FORMATS..STREAM_FORMATS + 32, STREAM_TARGET_COUNT..STREAM_TARGET_COUNT + 4]) {
-        let Ok(st) = decode(r.packet) else { continue };
-        for i in 0..st.target_count.min(8) as usize {
-            *out.entry(st.surfaces[i]).or_default().entry(word(&d.stream, STREAM_FORMATS + 4 * i).unwrap()).or_default() += 1;
-        }
-    }
-    out
-}
-
-// ---- the finder: where an undecoded stream field sits in the packet ----
-
-/// The stream fields the decode does not give: (name, offset, bytes). // exe: X-717
-pub const OPEN_FIELDS: [(&str, usize, usize); 6] = [
-    ("blend.independent", STREAM_BLEND + 4, 4),
-    ("raster.forced_sample_count", STREAM_RASTER + 36, 4),
-    ("sample.quality", 0x258, 4),
-    ("topology_type", 0x27c, 4),
-    ("the word between the topology and the formats", 0x280, 4),
-    ("depth_format", 0x2ac, 4),
-];
-
-/// One stream field over a configuration's single-valued pairs.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Found {
-    pub config: u32,
-    pub field: &'static str,
-    pub pairs: usize,
-    /// The field's values seen, with counts.
-    pub values: BTreeMap<u32, usize>,
-    /// Packet word offsets whose value fixes the field's (the fewest distinct words first, at
-    /// most four), each with its word -> field table. Empty when the field never varies (nothing
-    /// to tell words apart by) or when no word below the configuration's shortest packet fixes it.
-    pub places: Vec<(usize, BTreeMap<u32, u32>)>,
-}
-
-/// For every open field and configuration: the packet words that fix it. A word qualifies when
-/// no value of it is seen with two values of the field and it takes fewer distinct values than
-/// there are pairs (a word unique per record fixes everything and says nothing).
-pub fn find(records: &[Record], descriptions: &[Description]) -> Vec<Found> {
-    let mut out = Vec::new();
-    for config in 0..4 {
-        for (field, at, n) in OPEN_FIELDS {
-            let pairs: Vec<(&[u8], u32)> = single(records, descriptions, &[at..at + n])
-                .into_iter()
-                .filter(|(r, _)| word(r.packet, 4).map(|w| w & 3) == Some(config))
-                .map(|(r, d)| (r.packet, d.stream[at..at + n].iter().rev().fold(0u32, |a, &b| a << 8 | b as u32)))
-                .collect();
-            if pairs.is_empty() {
-                continue;
-            }
-            let mut values = BTreeMap::new();
-            for &(_, v) in &pairs {
-                *values.entry(v).or_default() += 1;
-            }
-            let shortest = pairs.iter().map(|p| p.0.len()).min().unwrap_or(0);
-            let mut places = Vec::new();
-            if values.len() > 1 {
-                for o in (0..shortest.saturating_sub(3)).step_by(4) {
-                    let mut table: BTreeMap<u32, u32> = BTreeMap::new();
-                    if pairs.iter().all(|&(p, v)| *table.entry(word(p, o).unwrap()).or_insert(v) == v) && table.len() < pairs.len() {
-                        places.push((o, table));
-                    }
-                }
-                places.sort_by_key(|(o, t)| (t.len(), *o));
-                places.truncate(4);
-            }
-            out.push(Found { config, field, pairs: pairs.len(), values, places });
-        }
-    }
-    out
-}
-
-/// The results as text for the hand-back: counts first.
-pub fn report_text(rep: &Report, formats: &BTreeMap<Surface, BTreeMap<u32, usize>>, found: &[Found]) -> String {
+/// The result as text for the hand-back: counts first.
+pub fn report_text(rep: &Report) -> String {
     use std::fmt::Write;
-    let mut t = format!("packet check: {} records paired with one known state; {} equal in every decoded field, {} more equal but for inert fields, {} refused\n", rep.pairs, rep.equal, rep.equal_but_inert, rep.refused.values().sum::<usize>());
+    let mut t = format!("packet check: {} records paired with one known state; {} equal in every field, {} more equal but for inert fields, {} refused\n", rep.pairs, rep.equal, rep.equal_but_inert, rep.refused.values().sum::<usize>());
+    writeln!(t, "  editions (packet word +8, word +0x10, metadata version; the kit driver's: {:#x}, {:#x}, {:#x}):", KIT_EDITION[0], KIT_EDITION[1], KIT_EDITION[2]).unwrap();
+    for (e, n) in &rep.editions {
+        match e {
+            Some(e) => writeln!(t, "    {:#x}, {:#x}, {:#x} x{n}{}", e[0], e[1], e[2], if *e == KIT_EDITION { "" } else { " (NOT the kit driver's: this layout is unproven for it)" }).unwrap(),
+            None => writeln!(t, "    a blob too short for its edition words x{n}").unwrap(),
+        }
+    }
     let configs: Vec<String> = rep.configs.iter().map(|(c, n)| format!("{c} x{n}")).collect();
     writeln!(t, "  configurations (1 tessellation, 2 geometry stage): {}; packets whose two blocks do not end at the packet's end: {}", configs.join(", "), rep.loose_ends).unwrap();
     for (why, n) in &rep.refused {
@@ -552,28 +687,6 @@ pub fn report_text(rep: &Report, formats: &BTreeMap<Surface, BTreeMap<u32, usize
     }
     for (f, (n, id)) in &rep.fields {
         writeln!(t, "  differs x{n}: {f} (first record {id:016x})").unwrap();
-    }
-    writeln!(t, "target surfaces (hardware format, number type, component order -> Direct3D format x count): {} surfaces, {} with more than one format", formats.len(), formats.values().filter(|v| v.len() > 1).count()).unwrap();
-    for (s, v) in formats {
-        let m: Vec<String> = v.iter().map(|(f, n)| format!("{f} x{n}")).collect();
-        writeln!(t, "  {:#x}, {}, {} -> {}", s.format, s.number, s.swap, m.join(", ")).unwrap();
-    }
-    t += "open fields (stream field: values seen; packet words that fix it):\n";
-    let mut config = None;
-    for f in found {
-        if config != Some(f.config) {
-            config = Some(f.config);
-            writeln!(t, " configuration {}", f.config).unwrap();
-        }
-        let vals: Vec<String> = f.values.iter().take(12).map(|(v, n)| format!("{v:#x} x{n}")).collect();
-        writeln!(t, "  {} over {} pairs: {}{}", f.field, f.pairs, vals.join(", "), if f.values.len() > 12 { ", ..." } else { "" }).unwrap();
-        for (o, table) in &f.places {
-            let m: Vec<String> = table.iter().take(16).map(|(w, v)| format!("{w:#010x}->{v:#x}")).collect();
-            writeln!(t, "    word +{o:#x} ({} values): {}{}", table.len(), m.join(" "), if table.len() > 16 { " ..." } else { "" }).unwrap();
-        }
-        if f.values.len() > 1 && f.places.is_empty() {
-            t += "    no fixed word fixes it (a part that moves, or not in the packet)\n";
-        }
     }
     t
 }
@@ -593,10 +706,11 @@ mod tests {
         let primary = context - HEADER + 0xf0;
         let mut p = vec![0u8; HEADER + primary + 4 * count as usize + 0x38 + 12];
         put(&mut p, 4, 4 | config);
+        put(&mut p, 8, KIT_EDITION[0] | 3);
         p[0xc] = count;
+        put(&mut p, 0x10, KIT_EDITION[1] | 5);
         p[0x28..0x2a].copy_from_slice(&(primary as u16).to_le_bytes());
         p[0x2a..0x2c].copy_from_slice(&(4 * count as u16 + 0x38 + 12).to_le_bytes());
-        p[context + 0x26] = 0xcc;
         put(&mut p, context + 0x44, 0x0008_0000);
         put(&mut p, context + 0x48, 0x0020_1a40);
         put(&mut p, context + 0x60, 0x0070_07f0);
@@ -607,6 +721,7 @@ mod tests {
             put(&mut p, context + 0x78 + 4 * i, 0x8000_0000);
         }
         put(&mut p, context + 0x98, 0xffff_ffff);
+        p[context + 0x26] = 0xcc;
         let t = p.len() - 12;
         put(&mut p, t + 4, 1 << 28 | 0x0a << 8);
         p
@@ -615,10 +730,35 @@ mod tests {
         layout(p).unwrap().context
     }
 
-    /// The slot-86 stream Direct3D 12's numbers would give for `st`, independent blending on.
-    fn stream(st: &State) -> Vec<u8> {
+    /// Metadata to go with [`packet`]: one R8G8B8A8_UNORM target, D32_FLOAT, triangles, one
+    /// sample, no logic operation, independent blending, and `elements` after a stream-output
+    /// section of `so` bytes.
+    fn meta(so: u32, elements: &[(&str, [u32; 6])]) -> Vec<u8> {
+        let mut m = vec![0u8; 0x40 + (so as usize + 3 & !3)];
+        put(&mut m, 4, KIT_EDITION[2]);
+        m[0x10] = 28;
+        put(&mut m, 0x1c, 0xffff_ffff);
+        (m[0x24], m[0x25], m[0x26], m[0x28], m[0x2c]) = (40, 1, 3, 1, 1);
+        m[0x2d..0x35].fill(4);
+        put(&mut m, 0x3c, so);
+        m.extend((elements.len() as u32).to_le_bytes());
+        for (name, f) in elements {
+            // A terminated name, as the driver expects, with a byte of padding in its length.
+            m.extend((name.len() as u32 + 2).to_le_bytes());
+            m.extend(name.bytes().chain([0, 0x55]));
+            m.extend(f.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        m
+    }
+    const SO: u32 = 12;
+    fn elements() -> [(&'static str, [u32; 6]); 2] {
+        [("POSITION", [0, 6, 0, 0, 0, 0]), ("TEXCOORD", [1, 16, 0, 12, 0, 0])]
+    }
+
+    /// The slot-86 stream Direct3D 12's numbers give for `p`.
+    fn stream(p: &Pipeline) -> Vec<u8> {
         let mut s = vec![0u8; STREAM_BYTES];
-        let (d, at) = (&st.depth_stencil, STREAM_DEPTH_STENCIL);
+        let (d, at) = (&p.depth_stencil, STREAM_DEPTH_STENCIL);
         for (o, v) in [(0, d.depth_enable as u32), (4, d.depth_write as u32), (8, d.depth_func), (12, d.stencil_enable as u32), (52, d.depth_bounds as u32)] {
             put(&mut s, at + o, v);
         }
@@ -629,20 +769,21 @@ mod tests {
                 put(&mut s, o + 4 * k, v);
             }
         }
-        let (r, at) = (&st.raster, STREAM_RASTER);
-        for (k, v) in [r.fill, r.cull, r.front_ccw as u32, r.depth_bias as u32, r.depth_bias_clamp, r.slope_scaled_depth_bias, r.depth_clip as u32, r.multisample as u32, r.antialiased_line as u32, 0, r.conservative as u32].into_iter().enumerate() {
+        let (r, at) = (&p.raster, STREAM_RASTER);
+        for (k, v) in [r.fill, r.cull, r.front_ccw as u32, r.depth_bias as u32, r.depth_bias_clamp, r.slope_scaled_depth_bias, r.depth_clip as u32, r.multisample as u32, r.antialiased_line as u32, r.forced_sample_count, r.conservative as u32].into_iter().enumerate() {
             put(&mut s, at + 4 * k, v);
         }
-        put(&mut s, STREAM_BLEND, (st.alpha_to_coverage != 0) as u32);
-        put(&mut s, STREAM_BLEND + 4, 1);
-        for (i, t) in st.targets.iter().enumerate() {
+        put(&mut s, STREAM_BLEND, (p.alpha_to_coverage != 0) as u32);
+        put(&mut s, STREAM_BLEND + 4, p.independent_blend as u32);
+        for (i, t) in p.targets.iter().enumerate() {
             for (k, v) in [t.enable as u32, t.logic_op_enable as u32, t.src, t.dst, t.op, t.src_alpha, t.dst_alpha, t.op_alpha, t.logic_op, t.write_mask as u32].into_iter().enumerate() {
                 put(&mut s, STREAM_BLEND + 8 + 40 * i + 4 * k, v);
             }
+            put(&mut s, STREAM_FORMATS + 4 * i, p.target_formats[i]);
         }
-        put(&mut s, STREAM_SAMPLE_MASK, st.sample_mask);
-        put(&mut s, STREAM_SAMPLE_COUNT, st.samples[0]);
-        put(&mut s, STREAM_TARGET_COUNT, st.target_count);
+        for (o, v) in [(STREAM_SAMPLE_MASK, p.sample_mask), (STREAM_SAMPLE, p.sample_count), (STREAM_SAMPLE + 4, p.sample_quality), (STREAM_TOPOLOGY, p.topology_type), (STREAM_TARGET_COUNT, p.target_count), (STREAM_DEPTH_FORMAT, p.depth_format)] {
+            put(&mut s, o, v);
+        }
         s
     }
 
@@ -665,6 +806,9 @@ mod tests {
         let mut q = p.clone();
         q[0x28..0x2a].copy_from_slice(&0x100u16.to_le_bytes());
         assert!(layout(&q).unwrap_err().contains("do not hold"));
+        // The edition words lose their low four bits.
+        assert_eq!(edition(&p, &meta(SO, &[])), Some(KIT_EDITION));
+        assert_eq!(edition(&p[..0x10], &meta(SO, &[])), None);
     }
 
     /// The register values X-713 lists from the game's records, each as the state its note names.
@@ -766,7 +910,7 @@ mod tests {
             put(&mut p, t, 6 << 3 | 1 << 6 | 5 << 12 | 1 << 24 | 2 << 28);
             put(&mut p, t + 4, 3 << 28 | 0x0a << 8 | 0x04 << 13 | 0x1f << 18 | 3);
             put(&mut p, t + 8, 0x11 | 2 << 20 | 1 << 23);
-            let s = decode(&p).unwrap();
+            let s = context(&p).unwrap();
             assert_eq!(s.layout.config, config);
             assert_eq!((s.depth_stencil.depth_write, s.depth_stencil.front.pass, s.raster.cull, s.raster.depth_clip, s.raster.depth_bias, s.raster.conservative), (true, 7, 3, false, 4, true));
             assert_eq!((s.alpha_to_coverage, s.sample_mask, s.target_count, s.samples), (1, 0xffff_ffff, 3, [4, 2]));
@@ -779,18 +923,18 @@ mod tests {
         let mut p = packet(0, 0);
         let c = ctx(&p);
         put(&mut p, c + 0x70, 1);
-        assert_eq!(decode(&p).unwrap().alpha_to_coverage, 2);
+        assert_eq!(context(&p).unwrap().alpha_to_coverage, 2);
     }
 
     #[test]
     fn what_direct3d_cannot_say_is_refused() {
         let base = packet(0, 0);
         let c = ctx(&base);
-        assert!(decode(&base).is_ok());
+        assert!(context(&base).is_ok());
         let bad = |o: usize, v: u32| {
             let mut p = base.clone();
             put(&mut p, c + o, v);
-            decode(&p).unwrap_err()
+            context(&p).unwrap_err()
         };
         assert!(bad(0x48, 0x0020_1a43).contains("both faces"));
         assert!(bad(0x64, 0x0000_00a0).contains("stencil operation")); // the console's AND
@@ -801,139 +945,168 @@ mod tests {
         // Masks that differ by face matter only with stencil on.
         let mut p = base.clone();
         put(&mut p, c + 0x6c, 0x01ff_ff00);
-        assert!(decode(&p).is_ok());
+        assert!(context(&p).is_ok());
         put(&mut p, c + 0x60, 0x0070_07f1);
-        assert!(decode(&p).unwrap_err().contains("differ by face"));
+        assert!(context(&p).unwrap_err().contains("differ by face"));
+    }
+
+    /// Every metadata field at the place the driver's rebuild reads it.
+    #[test]
+    fn the_metadata_is_read_as_the_drivers_rebuild_reads_it() {
+        let mut m = meta(SO, &elements());
+        m[0x10..0x18].copy_from_slice(&[28, 10, 24, 0, 0, 0, 0, 87]);
+        put(&mut m, 0x18, 0x0000_0004);
+        put(&mut m, 0x1c, 0x0000_00ff);
+        (m[0x24], m[0x25], m[0x26], m[0x27]) = (45, 0xf3, 0xc2, 0xfe);
+        (m[0x28], m[0x29], m[0x2a], m[0x2b], m[0x2c]) = (0xf4, 0xff, 0xf8, 0b0000_0101, 0b1111_1010);
+        m[0x2d..0x35].copy_from_slice(&[10, 4, 6, 4, 4, 4, 4, 15]);
+        let d = metadata(&m).unwrap();
+        assert_eq!((d.target_formats, d.depth_format, d.target_count), ([28, 10, 24, 0, 0, 0, 0, 87], 45, 3));
+        assert_eq!((d.flags, d.sample_mask, d.topology_type, d.strip_cut), (4, 0xff, 2, 2));
+        assert_eq!((d.sample_count, d.sample_quality, d.forced_sample_count), (4, 0xffff_ffff, 8));
+        assert_eq!((d.independent_blend, d.multisample, d.antialiased_line, d.conservative), (false, true, false, true));
+        assert_eq!((d.logic_op_enable, d.logic_op), ([true, false, true, false, false, false, false, false], [10, 4, 6, 4, 4, 4, 4, 15]));
+        // The elements, their names cut at the terminator, the six words in Direct3D's order.
+        assert_eq!(d.layout, [("POSITION".to_string(), [0, 6, 0, 0, 0, 0]), ("TEXCOORD".to_string(), [1, 16, 0, 12, 0, 0])]);
+        // The quality's other forms.
+        m[0x29] = 0x0e;
+        assert_eq!(metadata(&m).unwrap().sample_quality, 0xffff_fffe);
+        m[0x29] = 0x03;
+        assert_eq!(metadata(&m).unwrap().sample_quality, 3);
+        // The stream-output section's size is rounded up to four before the element count.
+        assert_eq!(metadata(&meta(13, &elements())).unwrap().layout.len(), 2);
+        assert_eq!(metadata(&meta(SO, &[])).unwrap().layout.len(), 0);
+        // Refused: stream-output entries, and a blob cut anywhere.
+        let mut so = m.clone();
+        put(&mut so, 0x40, 1);
+        assert!(metadata(&so).unwrap_err().contains("stream-output entries"));
+        assert!(metadata(&m[..0x43]).unwrap_err().contains("the fixed part"));
+        assert!(metadata(&m[..0x4e]).unwrap_err().contains("element count"));
+        assert!(metadata(&m[..m.len() - 1]).unwrap_err().contains("input element 1"));
+        assert!(metadata(&m[..0x52]).unwrap_err().contains("input element"));
+    }
+
+    /// The metadata's fields replace the packet's as in the driver's rebuild, and a pair of
+    /// blobs that say one thing two ways is named.
+    #[test]
+    fn a_pipeline_is_the_packet_with_the_metadatas_fields_over_it() {
+        let (p, mut m) = (packet(2, 1), meta(SO, &elements()));
+        let whole = pipeline(&p, &m).unwrap();
+        assert_eq!(whole.disagreements, Vec::<&str>::new());
+        assert_eq!((whole.config, whole.target_count, whole.target_formats[0], whole.depth_format, whole.topology_type, whole.sample_count), (2, 1, 28, 40, 3, 1));
+        assert_eq!((whole.independent_blend, whole.layout.len(), whole.raster.cull), (true, 2, 1));
+        // The metadata's logic operation, flags and forced sample count stand in the result.
+        (m[0x2a], m[0x2b], m[0x2c], m[0x2d]) = (4, 1, 1 | 2 | 8, 10);
+        m[0x25] = 2;
+        put(&mut m, 0x1c, 0xf);
+        let whole = pipeline(&p, &m).unwrap();
+        assert_eq!((whole.targets[0].logic_op_enable, whole.targets[0].logic_op, whole.targets[1].logic_op_enable), (true, 10, false));
+        assert_eq!((whole.raster.multisample, whole.raster.conservative, whole.raster.forced_sample_count, whole.sample_mask, whole.target_count), (true, true, 4, 0xf, 2));
+        assert_eq!(whole.disagreements, ["target count", "sample mask", "multisample", "conservative", "logic operation enable"]);
+        // The same said in the packet too: no disagreement left.
+        let (mut q, c) = (p.clone(), ctx(&p));
+        put(&mut q, c + 0x78, 0);
+        q[c + 0x26] = 0x66;
+        put(&mut q, c + 0x4c, 0xb);
+        put(&mut q, c + 0xc8, 1);
+        put(&mut q, c + 0x98, 0xf);
+        let t = q.len() - 12;
+        put(&mut q, t + 4, 2 << 28 | 0x0a << 8);
+        assert_eq!(pipeline(&q, &m).unwrap().disagreements, Vec::<&str>::new());
+        q[c + 0x26] = 0x88;
+        assert_eq!(pipeline(&q, &m).unwrap().disagreements, ["logic operation"]);
+        // Either blob refused refuses the pipeline.
+        assert!(pipeline(&p[..0x40], &m).is_err() && pipeline(&p, &m[..0x20]).is_err());
     }
 
     #[test]
-    fn a_decoded_state_is_equal_to_its_own_stream_and_differences_are_named() {
+    fn a_pipeline_is_equal_to_its_own_stream_and_differences_are_named() {
         let mut p = packet(2, 4);
         let c = ctx(&p);
         put(&mut p, c + 0x60, 0x0070_07e2);
         put(&mut p, c + 0x78, 0xe501_0504);
         put(&mut p, c + 0x58, 29.0f32.to_bits());
-        let st = decode(&p).unwrap();
-        let mut s = stream(&st);
-        assert_eq!(differences(&st, &s).unwrap(), Vec::<String>::new());
+        let st = pipeline(&p, &meta(SO, &elements())).unwrap();
+        let (mut s, mut l) = (stream(&st), st.layout.clone());
+        assert_eq!(differences(&st, &s, &l).unwrap(), Vec::<String>::new());
         put(&mut s, STREAM_RASTER + 4, 3);
         put(&mut s, STREAM_RASTER + 20, 2.0f32.to_bits());
         put(&mut s, STREAM_BLEND + 8 + 8, 2);
         put(&mut s, STREAM_BLEND + 8 + 36, 7);
         put(&mut s, STREAM_BLEND + 8 + 40 + 12, 9); // target 1 is past the count: inert
         put(&mut s, STREAM_DEPTH_STENCIL + 20, 2); // stencil is off: the face's operation is inert
-        assert_eq!(differences(&st, &s).unwrap(), ["stencil.front.fail (inert)", "raster.cull", "raster.slope_scaled_depth_bias", "blend[0].src", "blend[0].write_mask", "blend[1].dst (inert)"]);
+        put(&mut s, STREAM_TOPOLOGY, 2);
+        put(&mut s, STREAM_DEPTH_FORMAT, 45);
+        put(&mut s, STREAM_FORMATS, 29);
+        put(&mut s, STREAM_FORMATS + 4, 29);
+        l[1].0 = "COLOR".into();
+        l[1].1[3] = 16;
+        assert_eq!(
+            differences(&st, &s, &l).unwrap(),
+            ["stencil.front.fail (inert)", "raster.cull", "raster.slope_scaled_depth_bias", "topology_type", "depth_format", "target_format[0]", "blend[0].src", "blend[0].write_mask", "target_format[1] (inert)", "blend[1].dst (inert)", "input_layout[1].name", "input_layout[1].offset"]
+        );
+        assert_eq!(differences(&st, &stream(&st), &l[..1]).unwrap(), ["input_layout.count"]);
         // A shared blend: every register target is held against target 0's description.
         put(&mut s, STREAM_BLEND + 4, 0);
-        let d = differences(&st, &s).unwrap();
-        assert!(d.contains(&"blend[1] against target 0.enable (inert)".to_string()), "{d:?}");
-        assert!(differences(&st, &s[..0x200]).is_err());
+        let d = differences(&st, &s, &l).unwrap();
+        assert!(d.contains(&"blend.independent".to_string()) && d.contains(&"blend[1] against target 0.enable (inert)".to_string()), "{d:?}");
+        assert!(differences(&st, &s[..0x200], &l).is_err());
+        // The blobs' own disagreements come last.
+        let mut m = meta(SO, &elements());
+        put(&mut m, 0x1c, 1);
+        let st = pipeline(&p, &m).unwrap();
+        assert_eq!(differences(&st, &stream(&st), &st.layout).unwrap(), ["packet against metadata: sample mask"]);
     }
 
-    fn rec<'a>(id: u64, packet: &'a [u8], stages: &[&str]) -> Record<'a> {
-        Record { id, packet, stages: stages.iter().map(|s| s.to_string()).collect() }
+    fn rec<'a>(id: u64, packet: &'a [u8], metadata: &'a [u8], stages: &[&str]) -> Record<'a> {
+        Record { id, packet, metadata, stages: stages.iter().map(|s| s.to_string()).collect() }
     }
-    fn desc(stages: &[&str], stream: Vec<u8>) -> Description {
-        Description { stages: stages.iter().map(|s| s.to_string()).collect(), stream }
+    fn desc(stages: &[&str], stream: Vec<u8>, layout: &[Element]) -> Description {
+        Description { stages: stages.iter().map(|s| s.to_string()).collect(), stream, layout: layout.to_vec() }
     }
 
     #[test]
     fn only_a_record_alone_on_its_programs_with_one_recorded_state_is_a_pair() {
-        let a = packet(0, 1);
+        let (a, m) = (packet(0, 1), meta(SO, &elements()));
         let mut b = a.clone();
         put(&mut b, ctx(&a) + 0x48, 0x0020_1a42);
-        let (sa, sb) = (stream(&decode(&a).unwrap()), stream(&decode(&b).unwrap()));
-        let records = [rec(1, &a, &["ps1", "vs1"]), rec(2, &a, &["ps2", "vs2"]), rec(3, &b, &["ps2", "vs2"]), rec(4, &b, &["ps4", "vs4"]), rec(5, &a, &["ps5", "vs5"]), rec(6, &b, &["ps6", "vs6"])];
+        let (pa, pb) = (pipeline(&a, &m).unwrap(), pipeline(&b, &m).unwrap());
+        let (sa, sb, l) = (stream(&pa), stream(&pb), pa.layout.clone());
+        let records = [rec(1, &a, &m, &["ps1", "vs1"]), rec(2, &a, &m, &["ps2", "vs2"]), rec(3, &b, &m, &["ps2", "vs2"]), rec(4, &b, &m, &["ps4", "vs4"]), rec(5, &a, &m, &["ps5", "vs5"]), rec(6, &b, &m, &["ps6", "vs6"]), rec(7, &a, &m, &["ps7", "vs7"])];
         let mut again = sa.clone();
-        put(&mut again, 0x27c, 4); // another topology: not a byte the check reads
+        put(&mut again, 0x10, 4); // a byte the check does not read
         let descriptions = [
-            desc(&["vs1", "ps1"], sa.clone()),  // record 1: the order of stages does not matter
-            desc(&["ps1", "vs1"], again),       // the same state again
-            desc(&["ps2", "vs2"], sa.clone()),  // two records name these programs: no pair
-            desc(&["ps4", "vs4"], sa.clone()),  // record 4: paired, and its cull differs
-            desc(&["ps5", "vs5"], sa.clone()),  // record 5: two recorded states: no pair
-            desc(&["ps5", "vs5"], sb.clone()),
-            desc(&["ps6", "vs6"], vec![0; 16]), // a compute row's empty stream: not a description of state
+            desc(&["vs1", "ps1"], sa.clone(), &l),  // record 1: the order of stages does not matter
+            desc(&["ps1", "vs1"], again, &l),       // the same state again
+            desc(&["ps2", "vs2"], sa.clone(), &l),  // two records name these programs: no pair
+            desc(&["ps4", "vs4"], sa.clone(), &l),  // record 4: paired, and its cull differs
+            desc(&["ps5", "vs5"], sa.clone(), &l),  // record 5: two recorded states: no pair
+            desc(&["ps5", "vs5"], sb.clone(), &l),
+            desc(&["ps6", "vs6"], vec![0; 16], &l), // a compute row's empty stream: not a description of state
+            desc(&["ps7", "vs7"], sa.clone(), &l),  // record 7: two recorded input layouts: no pair
+            desc(&["ps7", "vs7"], sa.clone(), &l[..1]),
         ];
-        let pairs = single(&records, &descriptions, &state_ranges());
+        let pairs = single(&records, &descriptions);
         assert_eq!(pairs.iter().map(|p| p.0.id).collect::<Vec<_>>(), [1, 4]);
         let rep = check(&records, &descriptions);
         assert_eq!((rep.pairs, rep.equal, rep.equal_but_inert, rep.loose_ends), (2, 1, 0, 0));
-        assert_eq!((rep.fields.get("raster.cull"), rep.configs.get(&0)), (Some(&(1, 4)), Some(&2)));
-        let text = report_text(&rep, &BTreeMap::new(), &[]);
+        assert_eq!((rep.fields.get("raster.cull"), rep.configs.get(&0), rep.editions.get(&Some(KIT_EDITION))), (Some(&(1, 4)), Some(&2), Some(&2)));
+        let text = report_text(&rep);
         assert!(text.starts_with("packet check: 2 records paired with one known state; 1 equal"), "{text}");
         assert!(text.contains("differs x1: raster.cull (first record 0000000000000004)"), "{text}");
+        assert!(text.contains("0x100060, 0xb50516a0, 0x1000 x2\n"), "{text}");
     }
 
     #[test]
-    fn a_refused_packet_is_counted_by_its_reason() {
-        let mut a = packet(0, 0);
+    fn a_refused_record_and_another_edition_are_counted() {
+        let (mut a, mut m) = (packet(0, 0), meta(SO, &[]));
         let c = ctx(&a);
         put(&mut a, c + 0x48, 0x0020_1a43);
-        let rep = check(&[rec(1, &a, &["p", "v"])], &[desc(&["p", "v"], vec![0; STREAM_BYTES])]);
+        put(&mut m, 4, 0x0f00);
+        let rep = check(&[rec(1, &a, &m, &["p", "v"])], &[desc(&["p", "v"], vec![0; STREAM_BYTES], &[])]);
         assert_eq!((rep.pairs, rep.equal, rep.refused.len()), (1, 0, 1));
-    }
-
-    /// Each used target's hardware surface is tabled against the recorded Direct3D format; a
-    /// surface recorded with two formats shows both.
-    #[test]
-    fn the_format_table_joins_surfaces_to_recorded_formats() {
-        let mk = |fmt: u32, number: u32| {
-            let mut p = packet(0, 0);
-            let t = p.len() - 12;
-            put(&mut p, t, number);
-            put(&mut p, t + 4, 1 << 28 | fmt << 8);
-            p
-        };
-        let (a, b, c) = (mk(0x0a, 0), mk(0x0a, 6), mk(0x0a, 0));
-        let with = |p: &[u8], dxgi: u32| {
-            let mut s = stream(&decode(p).unwrap());
-            put(&mut s, STREAM_FORMATS, dxgi);
-            put(&mut s, STREAM_FORMATS + 4, 99); // past the count: not tabled
-            s
-        };
-        let records = [rec(1, &a, &["a"]), rec(2, &b, &["b"]), rec(3, &c, &["c"])];
-        let descriptions = [desc(&["a"], with(&a, 28)), desc(&["b"], with(&b, 29)), desc(&["c"], with(&c, 27))];
-        let t = format_table(&records, &descriptions);
-        assert_eq!(t.len(), 2);
-        assert_eq!(t[&Surface { format: 0x0a, number: 0, swap: 0 }], BTreeMap::from([(27, 1), (28, 1)]));
-        assert_eq!(t[&Surface { format: 0x0a, number: 6, swap: 0 }], BTreeMap::from([(29, 1)]));
-        let text = report_text(&Report::default(), &t, &[]);
-        assert!(text.contains("2 surfaces, 1 with more than one format") && text.contains("0xa, 6, 0 -> 29 x1"), "{text}");
-    }
-
-    /// A field planted in one packet word is found there, with its table; a word unique per
-    /// record is not offered; a field that never varies has no place.
-    #[test]
-    fn the_finder_names_the_word_that_fixes_a_field() {
-        let topo = [(0x11u32, 3u32), (0x12, 3), (0x21, 1), (0x22, 2)];
-        let mut packets = Vec::new();
-        for i in 0..40u32 {
-            let mut p = packet(2, (i % 2) as u8);
-            put(&mut p, 0x20, topo[i as usize % 4].0);
-            put(&mut p, 0x30, 0x1000 + i); // unique per record
-            put(&mut p, 0x40, i % 2); // fixes nothing: both values meet topology 3
-            packets.push(p);
-        }
-        let names: Vec<[String; 2]> = (0..40).map(|i| [format!("p{i}"), format!("g{i}")]).collect();
-        let records: Vec<Record> = packets.iter().enumerate().map(|(i, p)| Record { id: i as u64, packet: p, stages: names[i].to_vec() }).collect();
-        let descriptions: Vec<Description> = (0..40usize)
-            .map(|i| {
-                let mut s = vec![0u8; STREAM_BYTES];
-                put(&mut s, 0x27c, topo[i % 4].1);
-                put(&mut s, 0x2ac, 40);
-                Description { stages: names[i].to_vec(), stream: s }
-            })
-            .collect();
-        let found = find(&records, &descriptions);
-        assert!(found.iter().all(|f| f.config == 2));
-        let f = found.iter().find(|f| f.field == "topology_type").unwrap();
-        assert_eq!((f.pairs, f.values.len()), (40, 3));
-        assert_eq!(f.places.iter().map(|p| p.0).collect::<Vec<_>>(), [0x20]);
-        assert_eq!(f.places[0].1.iter().map(|(&w, &v)| (w, v)).collect::<Vec<_>>(), topo);
-        let c = found.iter().find(|f| f.field == "depth_format").unwrap();
-        assert_eq!((c.values.len(), c.places.len()), (1, 0));
-        let text = report_text(&Report::default(), &BTreeMap::new(), &found);
-        assert!(text.contains(" configuration 2\n") && text.contains("word +0x20 (4 values): 0x00000011->0x3"), "{text}");
+        let text = report_text(&rep);
+        assert!(text.contains("0x100060, 0xb50516a0, 0xf00 x1 (NOT the kit driver's"), "{text}");
+        assert!(text.contains("refused x1: packet: both faces culled"), "{text}");
     }
 }
