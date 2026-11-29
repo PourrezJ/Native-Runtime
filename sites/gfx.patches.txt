@@ -20,3 +20,10 @@ gfx_chunk_retire_c 0x607680 5 bc74b1ce0804b408 call-hook gfx_chunk_retired  # X-
 gfx_output_option 0x1e0fb69 12 ba1dc1752f8da660 inline-call gfx_output_option rdi rsi  # X-727
 gfx_output_size 0x2478130 16 1e7e7ab8964ea650 jmp  # X-727: the output size's one writer after start
 gfx_output_scale 0x28f1e78 10 3333fac98df70893 inline-call gfx_output_scale rcx  # X-728
+# The presented surfaces' block sized for the output (lane I1 r3m; run 41 trapped at boot at a 1440p output without it).
+# Verified by the orchestrator 2026-11-29: 8 bytes at +0x247ad59 are cmovne rcx,rax; mov [rdi+8],rcx (48 0f 45 c8 48
+# 89 4f 08); the next instruction sets rcx.
+gfx_output_block 0x247ad59 8 8b139ddd9f0363ed inline-call gfx_output_block rdi rcx rax flags  # X-730
+# The game's hang handler (FUN_1423cf620, set by the main loop's wait for the render thread, X-716) at its deliberate write to address 0
+# (c7 04 25 00000000 21d48b4d): not made on the PC; the handler returns (add rsp,0x48; ret follow). Bytes and hash checked by the orchestrator (run 46).
+gfx_hang_trap 0x23cf683 11 b2bf551c1d210ff0 inline-call gfx_hang_trap  # X-731
