@@ -1233,8 +1233,8 @@ mod tests {
     fn pool_up() -> &'static (usize, usize, Vec<u64>) {
         static POOL: std::sync::OnceLock<(usize, usize, Vec<u64>)> = std::sync::OnceLock::new();
         POOL.get_or_init(|| {
-            type Alloc = extern "system" fn(usize, usize, u32, u64, u32) -> usize;
-            type Pages = unsafe extern "system" fn(u64, *mut u64, *mut u64) -> i32;
+            type Alloc = extern "win64" fn(usize, usize, u32, u64, u32) -> usize;
+            type Pages = unsafe extern "win64" fn(u64, *mut u64, *mut u64) -> i32;
             let (alloc, pages): (Alloc, Pages) = unsafe { (std::mem::transmute(export("XMemVirtualAlloc")), std::mem::transmute(export("XMemAllocatePhysicalPages"))) };
             start();
             // exe: X-74, X-76 (the pair's classes and the pool's page allocation), as mem answers them.
@@ -1252,7 +1252,7 @@ mod tests {
     #[test]
     fn mem_events_page_list_completion_and_a_bind_reach_the_card_step() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        type Scatter = unsafe extern "system" fn(*const u64, usize, *const u64) -> i32;
+        type Scatter = unsafe extern "win64" fn(*const u64, usize, *const u64) -> i32;
         let scatter: Scatter = unsafe { std::mem::transmute(export("XMemMapPhysicalPagesScatter")) };
         let (cpu, gpu, p) = pool_up().clone();
         // Pages the other test of the pool left (back to system pages).

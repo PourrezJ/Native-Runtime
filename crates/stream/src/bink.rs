@@ -37,7 +37,7 @@ fn real(f: &AtomicUsize) -> usize {
     }
 }
 
-extern "C" fn nothing() -> usize {
+extern "win64" fn nothing() -> usize {
     0
 }
 
@@ -58,8 +58,8 @@ unsafe fn planes(fb: usize, set: u32) -> Vec<(u64, u32)> {
         .collect()
 }
 
-extern "system" fn register(bink: usize, fb: usize) -> usize {
-    let f: extern "system" fn(usize, usize) -> usize = unsafe { std::mem::transmute(real(&REGISTER)) };
+extern "win64" fn register(bink: usize, fb: usize) -> usize {
+    let f: extern "win64" fn(usize, usize) -> usize = unsafe { std::mem::transmute(real(&REGISTER)) };
     let r = f(bink, fb);
     if fb != 0 {
         let sets = unsafe { (fb as *const u32).read_unaligned() };
@@ -78,15 +78,15 @@ extern "system" fn register(bink: usize, fb: usize) -> usize {
     r
 }
 
-extern "system" fn wait(bink: usize, us: i32) -> usize {
-    let f: extern "system" fn(usize, i32) -> usize = unsafe { std::mem::transmute(real(&WAIT)) };
+extern "win64" fn wait(bink: usize, us: i32) -> usize {
+    let f: extern "win64" fn(usize, i32) -> usize = unsafe { std::mem::transmute(real(&WAIT)) };
     let r = f(bink, us);
     decoded(bink);
     r
 }
 
-extern "system" fn do_frame(bink: usize) -> usize {
-    let f: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(real(&DO_FRAME)) };
+extern "win64" fn do_frame(bink: usize) -> usize {
+    let f: extern "win64" fn(usize) -> usize = unsafe { std::mem::transmute(real(&DO_FRAME)) };
     let r = f(bink);
     decoded(bink);
     r
@@ -194,7 +194,7 @@ mod tests {
         assert_eq!(one.iter().map(|p| p.0).collect::<Vec<_>>(), [0x1010_0000, 0x1010_1000, 0x1010_2000, 0x1010_4000], "present planes of set 1, alpha left out");
         assert!(one.iter().all(|p| p.1 == 256));
         // Registration through the wrapper, with a stand-in real function.
-        extern "system" fn real_register(_: usize, _: usize) -> usize {
+        extern "win64" fn real_register(_: usize, _: usize) -> usize {
             7
         }
         REGISTER.store(real_register as *const () as usize, Ordering::Release);

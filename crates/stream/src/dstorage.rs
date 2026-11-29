@@ -8,8 +8,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs::File;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStringExt;
+#[cfg(windows)]
 use std::os::windows::fs::FileExt;
+// On Linux the standard library has no `std::os::windows`: the facade's stand-ins, same names.
+#[cfg(not(windows))]
+use windows::os_windows::ffi::OsStringExt;
+#[cfg(not(windows))]
+use windows::os_windows::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -78,7 +85,7 @@ pub(crate) fn run_now(r: &Request) -> Hr {
 macro_rules! slot_stop {
     ($name:literal) => {{
         // Goes on as E_NOTIMPL (a slot of the interface no call of the game's has reached).
-        extern "system" fn f() -> Hr {
+        extern "win64" fn f() -> Hr {
             crate::stub_called($name);
             host::stop!($name, 0x8000_4001u32 as Hr)
         }
@@ -113,7 +120,7 @@ fn listened(name: &str, v: [*const c_void; 16]) -> VTable {
     VTable(u.map(|p| p as *const c_void))
 }
 
-extern "system" fn query<T>(this: *mut c_void, _riid: *const Guid, out: *mut *mut c_void) -> Hr {
+extern "win64" fn query<T>(this: *mut c_void, _riid: *const Guid, out: *mut *mut c_void) -> Hr {
     host::stub!("stream: QueryInterface on a DirectStorage object (answered with itself)");
     unsafe {
         (*this.cast::<Obj<T>>()).refs.fetch_add(1, Ordering::Relaxed);
@@ -122,11 +129,11 @@ extern "system" fn query<T>(this: *mut c_void, _riid: *const Guid, out: *mut *mu
     S_OK
 }
 
-extern "system" fn add_ref<T>(this: *mut c_void) -> u32 {
+extern "win64" fn add_ref<T>(this: *mut c_void) -> u32 {
     unsafe { obj::<T>(this) }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-extern "system" fn release<T>(this: *mut c_void) -> u32 {
+extern "win64" fn release<T>(this: *mut c_void) -> u32 {
     let left = unsafe { obj::<T>(this) }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
         drop(unsafe { Box::from_raw(this.cast::<Obj<T>>()) });
@@ -170,7 +177,7 @@ fn factory_vt() -> &'static VTable {
 }
 
 /// `DStorageGetFactory(riid, out)`. exe: X-144.
-pub extern "system" fn get_factory(riid: *const Guid, out: *mut *mut c_void) -> Hr {
+pub extern "win64" fn get_factory(riid: *const Guid, out: *mut *mut c_void) -> Hr {
     if riid.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
@@ -182,7 +189,7 @@ pub extern "system" fn get_factory(riid: *const Guid, out: *mut *mut c_void) -> 
     S_OK
 }
 
-extern "system" fn set_staging_size(this: *mut c_void, bytes: u32) -> Hr {
+extern "win64" fn set_staging_size(this: *mut c_void, bytes: u32) -> Hr {
     // The console's staging buffer bounds compressed bytes in flight; ours reads straight into
     // each worker's own buffer, so the figure is kept and logged only.
     unsafe { obj::<Factory>(this) }.inner.staging.store(bytes, Ordering::Relaxed);
@@ -238,7 +245,7 @@ static FILE_CLOSES: host::Counter = host::Counter::new("stream: DirectStorage fi
 
 /// File +0x18 Close: requests in flight keep their reference, so the handle goes with the last
 /// release; nothing new should come for the file (counted).
-extern "system" fn file_close(_this: *mut c_void) {
+extern "win64" fn file_close(_this: *mut c_void) {
     FILE_CLOSES.hit();
 }
 
@@ -261,11 +268,14 @@ pub struct FileInformation {
 
 /// File +0x20 GetFileInformation(BY_HANDLE_FILE_INFORMATION*): attributes, times and size
 /// of the handle's file (volume serial, link count and file index 0: std does not give them).
-extern "system" fn file_information(this: *mut c_void, info: *mut FileInformation) -> Hr {
+extern "win64" fn file_information(this: *mut c_void, info: *mut FileInformation) -> Hr {
     if info.is_null() {
         return E_INVALIDARG;
     }
+    #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
+    #[cfg(not(windows))]
+    use windows::os_windows::fs::MetadataExt;
     let ft = |t: u64| [t as u32, (t >> 32) as u32];
     let f = &unsafe { obj::<DsFile>(this) }.inner;
     match f.file.metadata() {
@@ -276,17 +286,29 @@ extern "system" fn file_information(this: *mut c_void, info: *mut FileInformatio
             }
             S_OK
         }
-        Err(e) => e.raw_os_error().map_or(E_FAIL, |c| (0x8007_0000u32 | (c as u32 & 0xffff)) as i32),
+        Err(e) => win32_error(&e).map_or(E_FAIL, |c| (0x8007_0000u32 | (c as u32 & 0xffff)) as i32),
     }
 }
 
+/// The Win32 error code of a failed file call: the error's own on Windows; on Linux the error's
+/// own is an errno, so the Windows code for the same failure.
+#[cfg(windows)]
+fn win32_error(e: &std::io::Error) -> Option<i32> {
+    e.raw_os_error()
+}
+#[cfg(not(windows))]
+use windows::os_windows::io::win32_error;
+
 /// File +0x28 GetHandle: the Win32 handle (the file's own; the game must not close it).
-extern "system" fn file_handle(this: *mut c_void) -> *mut c_void {
+extern "win64" fn file_handle(this: *mut c_void) -> *mut c_void {
+    #[cfg(windows)]
     use std::os::windows::io::AsRawHandle;
+    #[cfg(not(windows))]
+    use windows::os_windows::io::AsRawHandle;
     unsafe { obj::<DsFile>(this) }.inner.file.as_raw_handle()
 }
 
-extern "system" fn open_file(_this: *mut c_void, path: *const u16, riid: *const Guid, out: *mut *mut c_void) -> Hr {
+extern "win64" fn open_file(_this: *mut c_void, path: *const u16, riid: *const Guid, out: *mut *mut c_void) -> Hr {
     if path.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
@@ -301,6 +323,9 @@ extern "system" fn open_file(_this: *mut c_void, path: *const u16, riid: *const 
         std::slice::from_raw_parts(path, n)
     };
     let p = host_path(wide);
+    // Linux tells a file name's upper case from its lower and has no `\`: found as Windows would find it.
+    #[cfg(not(windows))]
+    let p = windows::os_windows::locate(&p);
     let bvh = p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("_bvh"));
     static NEXT_ID: AtomicU32 = AtomicU32::new(1);
     match File::open(&p) {
@@ -314,7 +339,7 @@ extern "system" fn open_file(_this: *mut c_void, path: *const u16, riid: *const 
         }
         Err(e) => {
             host::log!("stream: DirectStorage OpenFile {}: {e}", p.display());
-            let hr = e.raw_os_error().map_or(E_FAIL, |c| (0x8007_0000u32 | (c as u32 & 0xffff)) as i32);
+            let hr = win32_error(&e).map_or(E_FAIL, |c| (0x8007_0000u32 | (c as u32 & 0xffff)) as i32);
             host::archlog::first_open("DirectStorage OpenFile", &p.to_string_lossy(), false, hr as u32);
             host::archlog::open("dstorage", &p.to_string_lossy(), 0, false, hr as u32);
             hr
@@ -345,7 +370,7 @@ fn status_vt() -> &'static VTable {
     })
 }
 
-extern "system" fn create_status_array(_this: *mut c_void, capacity: u32, _name: *const u8, riid: *const Guid, out: *mut *mut c_void) -> Hr {
+extern "win64" fn create_status_array(_this: *mut c_void, capacity: u32, _name: *const u8, riid: *const Guid, out: *mut *mut c_void) -> Hr {
     if out.is_null() || capacity == 0 {
         return E_INVALIDARG;
     }
@@ -363,12 +388,12 @@ extern "system" fn create_status_array(_this: *mut c_void, capacity: u32, _name:
     S_OK
 }
 
-extern "system" fn is_complete(this: *mut c_void, index: u32) -> u32 {
+extern "win64" fn is_complete(this: *mut c_void, index: u32) -> u32 {
     let a = &unsafe { obj::<Arc<StatusArray>>(this) }.inner;
     a.done.get(index as usize).map_or(1, |d| u32::from(d.load(Ordering::Acquire)))
 }
 
-extern "system" fn get_hresult(this: *mut c_void, index: u32) -> Hr {
+extern "win64" fn get_hresult(this: *mut c_void, index: u32) -> Hr {
     host::stub!("stream: DirectStorage status array +0x20 (no call to it was found in the exe)");
     crate::stub_called("DirectStorage status array +0x20 (GetHResult)");
     let a = &unsafe { obj::<Arc<StatusArray>>(this) }.inner;
@@ -425,7 +450,7 @@ fn queue_vt() -> &'static VTable {
     })
 }
 
-extern "system" fn create_queue(_this: *mut c_void, _desc: *const c_void, riid: *const Guid, out: *mut *mut c_void) -> Hr {
+extern "win64" fn create_queue(_this: *mut c_void, _desc: *const c_void, riid: *const Guid, out: *mut *mut c_void) -> Hr {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -439,7 +464,7 @@ extern "system" fn create_queue(_this: *mut c_void, _desc: *const c_void, riid: 
     S_OK
 }
 
-extern "system" fn enqueue_request(this: *mut c_void, req: *const Request) {
+extern "win64" fn enqueue_request(this: *mut c_void, req: *const Request) {
     let q = &unsafe { obj::<Queue>(this) }.inner;
     let r = unsafe { *req };
     let mut log = 0;
@@ -476,7 +501,7 @@ extern "system" fn enqueue_request(this: *mut c_void, req: *const Request) {
     }
 }
 
-extern "system" fn enqueue_status(this: *mut c_void, array: *mut c_void, index: u32) {
+extern "win64" fn enqueue_status(this: *mut c_void, array: *mut c_void, index: u32) {
     let q = &unsafe { obj::<Queue>(this) }.inner;
     let a = unsafe { obj::<Arc<StatusArray>>(array) }.inner.clone();
     let Some(gen) = a.generation.get(index as usize) else {
@@ -502,13 +527,13 @@ const E_ABORT: Hr = 0x8000_4004u32 as Hr;
 /// Queue +0x28 EnqueueSignal(fence, value): the game's fence (gfx's object: slot 1 AddRef,
 /// 2 Release, 10 Signal) signalled on the processor once everything enqueued before it is
 /// done, in queue order with the statuses.
-extern "system" fn enqueue_signal(this: *mut c_void, fence: *mut c_void, value: u64) {
+extern "win64" fn enqueue_signal(this: *mut c_void, fence: *mut c_void, value: u64) {
     if fence.is_null() {
         host::log!("stream: a DirectStorage signal on no fence");
         return;
     }
     let q = &unsafe { obj::<Queue>(this) }.inner;
-    unsafe { com_call::<extern "system" fn(*mut c_void) -> u32>(fence, 1)(fence) };
+    unsafe { com_call::<extern "win64" fn(*mut c_void) -> u32>(fence, 1)(fence) };
     let mut o = q.order.lock().unwrap_or_else(|e| e.into_inner());
     let at = o.next;
     o.signals.push_back((at, fence as usize, value));
@@ -518,7 +543,7 @@ extern "system" fn enqueue_signal(this: *mut c_void, fence: *mut c_void, value: 
 
 /// Queue +0x38 CancelRequestsWithTag(mask, value): requests enqueued so far whose tag & mask is
 /// value and that have not run finish unrun, reported E_ABORT by their statuses.
-extern "system" fn cancel_with_tag(this: *mut c_void, mask: u64, value: u64) {
+extern "win64" fn cancel_with_tag(this: *mut c_void, mask: u64, value: u64) {
     let q = &unsafe { obj::<Queue>(this) }.inner;
     let mut o = q.order.lock().unwrap_or_else(|e| e.into_inner());
     let before = o.next;
@@ -534,7 +559,7 @@ unsafe fn com_call<F: Copy>(obj: *mut c_void, k: usize) -> F {
     unsafe { std::mem::transmute_copy(&*(*(obj as *const *const *const c_void)).add(k)) }
 }
 
-extern "system" fn submit(this: *mut c_void) {
+extern "win64" fn submit(this: *mut c_void) {
     let q = &unsafe { obj::<Queue>(this) }.inner;
     let batch = std::mem::take(&mut *q.pending.lock().unwrap_or_else(|e| e.into_inner()));
     {
@@ -555,7 +580,7 @@ extern "system" fn submit(this: *mut c_void) {
     w.ready.notify_all();
 }
 
-extern "system" fn close(this: *mut c_void) {
+extern "win64" fn close(this: *mut c_void) {
     let q = &unsafe { obj::<Queue>(this) }.inner;
     let n = q.pending.lock().unwrap_or_else(|e| e.into_inner()).len();
     if n > 0 {
@@ -603,11 +628,11 @@ fn settle(o: &mut Order) {
         let (_, fence, value) = o.signals.pop_front().unwrap();
         let fence = fence as *mut c_void;
         unsafe {
-            let hr = com_call::<extern "system" fn(*mut c_void, u64) -> Hr>(fence, 10)(fence, value);
+            let hr = com_call::<extern "win64" fn(*mut c_void, u64) -> Hr>(fence, 10)(fence, value);
             if hr < 0 {
                 host::log!("stream: a DirectStorage fence signal to {value} failed: {hr:#x}");
             }
-            com_call::<extern "system" fn(*mut c_void) -> u32>(fence, 2)(fence);
+            com_call::<extern "win64" fn(*mut c_void) -> u32>(fence, 2)(fence);
         }
     }
 }
@@ -1109,22 +1134,22 @@ mod tests {
         unsafe {
             let mut factory = std::ptr::null_mut();
             assert_eq!(get_factory(&IID_FACTORY, &mut factory), S_OK);
-            let staging: extern "system" fn(*mut c_void, u32) -> Hr = std::mem::transmute(slot(factory, 0x40));
+            let staging: extern "win64" fn(*mut c_void, u32) -> Hr = std::mem::transmute(slot(factory, 0x40));
             assert_eq!(staging(factory, 32 << 20), S_OK);
-            let open: extern "system" fn(*mut c_void, *const u16, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x20));
+            let open: extern "win64" fn(*mut c_void, *const u16, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x20));
             let mut file = std::ptr::null_mut();
             assert_eq!(open(factory, wide.as_ptr(), &IID_FILE, &mut file), S_OK);
-            let mk_status: extern "system" fn(*mut c_void, u32, *const u8, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x28));
+            let mk_status: extern "win64" fn(*mut c_void, u32, *const u8, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x28));
             let mut status = std::ptr::null_mut();
             assert_eq!(mk_status(factory, 1, b"fiDeviceDirectStorage\0".as_ptr(), &IID_STATUS, &mut status), S_OK);
-            let mk_queue: extern "system" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x50));
+            let mk_queue: extern "win64" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x50));
             let mut queue = std::ptr::null_mut();
             assert_eq!(mk_queue(factory, [0u64; 4].as_ptr().cast(), &IID_QUEUE, &mut queue), S_OK);
 
-            let enqueue: extern "system" fn(*mut c_void, *const Request) = std::mem::transmute(slot(queue, 0x18));
-            let enqueue_status: extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(slot(queue, 0x20));
-            let submit: extern "system" fn(*mut c_void) = std::mem::transmute(slot(queue, 0x30));
-            let is_complete: extern "system" fn(*mut c_void, u32) -> u32 = std::mem::transmute(slot(status, 0x18));
+            let enqueue: extern "win64" fn(*mut c_void, *const Request) = std::mem::transmute(slot(queue, 0x18));
+            let enqueue_status: extern "win64" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(slot(queue, 0x20));
+            let submit: extern "win64" fn(*mut c_void) = std::mem::transmute(slot(queue, 0x30));
+            let is_complete: extern "win64" fn(*mut c_void, u32) -> u32 = std::mem::transmute(slot(status, 0x18));
 
             let mut plain = [0u8; 10];
             let mut out1 = vec![0u8; 65536];
@@ -1155,7 +1180,7 @@ mod tests {
             }
             assert_eq!(&plain, b"0123456789");
             assert!(out1 == data && out2 == data);
-            let hr: extern "system" fn(*mut c_void, u32) -> Hr = std::mem::transmute(slot(status, 0x20));
+            let hr: extern "win64" fn(*mut c_void, u32) -> Hr = std::mem::transmute(slot(status, 0x20));
             assert_eq!(hr(status, 0), S_OK);
             assert!(BVH_REQUESTS.get() >= 2 && BVH_BYTES.get() >= 10 + z.len() as u64);
             // Gate 3's instruments fire: by codec, from memory, and each worker's own time.
@@ -1187,7 +1212,7 @@ mod tests {
             assert!(q.order.lock().unwrap().open.is_empty());
 
             for o in [queue, status, file, factory] {
-                let rel: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(slot(o, 0x10));
+                let rel: extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute(slot(o, 0x10));
                 rel(o);
             }
         }
@@ -1198,14 +1223,14 @@ mod tests {
     /// The game's queue and status array, made through the factory as it makes them: (queue,
     /// status, enqueue, enqueue status, submit, is complete, close).
     #[allow(clippy::type_complexity)]
-    unsafe fn game_queue() -> (*mut c_void, *mut c_void, extern "system" fn(*mut c_void, *const Request), extern "system" fn(*mut c_void, *mut c_void, u32), extern "system" fn(*mut c_void), extern "system" fn(*mut c_void, u32) -> u32, extern "system" fn(*mut c_void)) {
+    unsafe fn game_queue() -> (*mut c_void, *mut c_void, extern "win64" fn(*mut c_void, *const Request), extern "win64" fn(*mut c_void, *mut c_void, u32), extern "win64" fn(*mut c_void), extern "win64" fn(*mut c_void, u32) -> u32, extern "win64" fn(*mut c_void)) {
         unsafe {
             let mut factory = std::ptr::null_mut();
             assert_eq!(get_factory(&IID_FACTORY, &mut factory), S_OK);
-            let mk_status: extern "system" fn(*mut c_void, u32, *const u8, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x28));
+            let mk_status: extern "win64" fn(*mut c_void, u32, *const u8, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x28));
             let mut status = std::ptr::null_mut();
             assert_eq!(mk_status(factory, 1, b"fiDeviceDirectStorage\0".as_ptr(), &IID_STATUS, &mut status), S_OK);
-            let mk_queue: extern "system" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x50));
+            let mk_queue: extern "win64" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x50));
             let mut queue = std::ptr::null_mut();
             assert_eq!(mk_queue(factory, [0u64; 4].as_ptr().cast(), &IID_QUEUE, &mut queue), S_OK);
             (
@@ -1225,7 +1250,7 @@ mod tests {
     /// no time limit on the completion itself. It fails at once when the completion is lost:
     /// every request before the status finished and the entry not set, or a request neither
     /// finished, queued nor running; and when no request of any queue finished for 120 s.
-    unsafe fn wait_complete(queue: *mut c_void, status: *mut c_void, is_complete: extern "system" fn(*mut c_void, u32) -> u32, what: &str) {
+    unsafe fn wait_complete(queue: *mut c_void, status: *mut c_void, is_complete: extern "win64" fn(*mut c_void, u32) -> u32, what: &str) {
         let order = unsafe { obj::<Queue>(queue) }.inner.order.clone();
         let mut progress = (FINISHED.get(), std::time::Instant::now());
         let mut looked = std::time::Instant::now();
@@ -1278,7 +1303,7 @@ mod tests {
         assert_eq!(status_early(3, &open), None);
         // A stub slot (GetHResult has no call in the exe): the site's mismatch line.
         let (_, status, ..) = unsafe { game_queue() };
-        let hr: extern "system" fn(*mut c_void, u32) -> Hr = unsafe { std::mem::transmute(slot(status, 0x20)) };
+        let hr: extern "win64" fn(*mut c_void, u32) -> Hr = unsafe { std::mem::transmute(slot(status, 0x20)) };
         hr(status, 0);
         assert!(host::contract::mismatches().iter().any(|l| l.starts_with("contract: stream: a DirectStorage or XG slot with no answer of ours is called: DirectStorage status array +0x20")), "{:?}", host::contract::mismatches());
     }
@@ -1482,13 +1507,13 @@ mod tests {
         use std::sync::atomic::AtomicU64;
         static SIGNALLED: AtomicU64 = AtomicU64::new(0);
         static REFS: AtomicU32 = AtomicU32::new(1);
-        extern "system" fn add(_: *mut c_void) -> u32 {
+        extern "win64" fn add(_: *mut c_void) -> u32 {
             REFS.fetch_add(1, Ordering::AcqRel) + 1
         }
-        extern "system" fn rel(_: *mut c_void) -> u32 {
+        extern "win64" fn rel(_: *mut c_void) -> u32 {
             REFS.fetch_sub(1, Ordering::AcqRel) - 1
         }
-        extern "system" fn sig(_: *mut c_void, v: u64) -> Hr {
+        extern "win64" fn sig(_: *mut c_void, v: u64) -> Hr {
             SIGNALLED.store(v, Ordering::Release);
             S_OK
         }
@@ -1500,9 +1525,9 @@ mod tests {
         let fence = fence_obj as *mut *const *const c_void as *mut c_void;
         unsafe {
             let (queue, status, enqueue, enqueue_status, submit_fn, is_complete, _) = game_queue();
-            let signal: extern "system" fn(*mut c_void, *mut c_void, u64) = std::mem::transmute(slot(queue, 0x28));
-            let cancel: extern "system" fn(*mut c_void, u64, u64) = std::mem::transmute(slot(queue, 0x38));
-            let get_hr: extern "system" fn(*mut c_void, u32) -> Hr = std::mem::transmute(slot(status, 0x20));
+            let signal: extern "win64" fn(*mut c_void, *mut c_void, u64) = std::mem::transmute(slot(queue, 0x28));
+            let cancel: extern "win64" fn(*mut c_void, u64, u64) = std::mem::transmute(slot(queue, 0x38));
+            let get_hr: extern "win64" fn(*mut c_void, u32) -> Hr = std::mem::transmute(slot(status, 0x20));
             let src = vec![9u8; 4096];
             let mut dst = vec![0u8; 4096];
             enqueue(queue, &memory_request(&src, &mut dst));
@@ -1542,14 +1567,14 @@ mod tests {
         unsafe {
             let mut factory = std::ptr::null_mut();
             assert_eq!(get_factory(&IID_FACTORY, &mut factory), S_OK);
-            let open: extern "system" fn(*mut c_void, *const u16, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x20));
+            let open: extern "win64" fn(*mut c_void, *const u16, *const Guid, *mut *mut c_void) -> Hr = std::mem::transmute(slot(factory, 0x20));
             let path = std::env::current_exe().unwrap();
             let wide = path.as_os_str().encode_wide_z();
             let mut file = std::ptr::null_mut();
             assert_eq!(open(factory, wide.as_ptr(), std::ptr::null(), &mut file), S_OK);
-            let info: extern "system" fn(*mut c_void, *mut FileInformation) -> Hr = std::mem::transmute(slot(file, 0x20));
-            let handle: extern "system" fn(*mut c_void) -> *mut c_void = std::mem::transmute(slot(file, 0x28));
-            let close: extern "system" fn(*mut c_void) = std::mem::transmute(slot(file, 0x18));
+            let info: extern "win64" fn(*mut c_void, *mut FileInformation) -> Hr = std::mem::transmute(slot(file, 0x20));
+            let handle: extern "win64" fn(*mut c_void) -> *mut c_void = std::mem::transmute(slot(file, 0x28));
+            let close: extern "win64" fn(*mut c_void) = std::mem::transmute(slot(file, 0x18));
             let mut i = FileInformation::default();
             assert_eq!(info(file, &mut i), S_OK);
             let size = (u64::from(i.size_high) << 32) | u64::from(i.size_low);
@@ -1568,7 +1593,10 @@ mod tests {
     }
     impl WideZ for std::ffi::OsStr {
         fn encode_wide_z(&self) -> Vec<u16> {
+            #[cfg(windows)]
             use std::os::windows::ffi::OsStrExt;
+            #[cfg(not(windows))]
+            use windows::os_windows::ffi::OsStrExt;
             self.encode_wide().chain([0]).collect()
         }
     }

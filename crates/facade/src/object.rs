@@ -6,50 +6,60 @@
 //! for the kinds that have it (`Interface::cast` is QueryInterface over that), and a cheap
 //! clone is one more reference, as AddRef is.
 //!
-//! What is real here is bookkeeping: kinds, descriptions, the device an object came from, the
-//! private data put on it. The work on the card is not written: the device's kind holds the
-//! opened Vulkan card (`vk::Card`), which is where a later change answers CreateHeap and the
-//! rest; until then nothing public makes an object, and the constructors below are reached
-//! only by this crate's tests.
+//! What is real here: kinds, descriptions, the device an object came from, the private data
+//! put on it; and what stands behind an object on the card: the process's Vulkan card behind
+//! a device and an adapter, a heap's memory, a buffer or a texture in it (`card.rs`), a
+//! descriptor heap's records (`descriptors.rs`), a fence, a queue's thread, an allocator's
+//! pool and a list's recording (`work.rs`), a swap chain's window surface (`swap.rs`). Root
+//! signatures, pipelines, command signatures, query heaps, pipeline libraries and outputs are
+//! records only: nothing makes one yet.
 
 use crate::core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT};
 use crate::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_HEAP_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_QUERY_HEAP_DESC, D3D12_RESOURCE_DESC, ID3D12Device};
-use crate::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
-/// What an object is, with what it was made with. (Nothing public makes any of them yet:
-/// outside this crate's tests they are not constructed, hence the allowance.)
+/// What an object is, with what it was made with. (Nothing public makes some of them yet:
+/// outside this crate's tests those are not constructed, hence the allowance.)
 #[allow(dead_code)]
 pub(crate) enum Kind {
-    /// A device: the card it draws with.
-    Device { card: vk::Card },
-    /// A heap, as described at its creation.
-    Heap { device: ID3D12Device, desc: D3D12_HEAP_DESC },
-    /// A resource: its description, and the properties and flags of the heap it lives in.
-    Resource { device: ID3D12Device, desc: D3D12_RESOURCE_DESC, heap: D3D12_HEAP_PROPERTIES, heap_flags: D3D12_HEAP_FLAGS },
-    DescriptorHeap { device: ID3D12Device, desc: D3D12_DESCRIPTOR_HEAP_DESC },
-    Fence { device: ID3D12Device },
+    /// A device: the process's card, which it shares with every other device and adapter.
+    Device { card: Arc<vk::Card> },
+    /// A heap, as described at its creation, and the memory behind it (None: a record made
+    /// by this crate's tests, with nothing on the card).
+    Heap { device: ID3D12Device, desc: D3D12_HEAP_DESC, memory: Option<Arc<crate::card::HeapMemory>> },
+    /// A resource: its description, the properties and flags of the heap it lives in, the
+    /// buffer or the texture on the card (neither: a record made by this crate's tests), and
+    /// the number descriptors name it by.
+    Resource { device: ID3D12Device, desc: D3D12_RESOURCE_DESC, heap: D3D12_HEAP_PROPERTIES, heap_flags: D3D12_HEAP_FLAGS, buffer: Option<crate::card::Buffer>, texture: Option<crate::card::Texture>, id: crate::descriptors::Registered },
+    /// A descriptor heap, as described at its creation, and its slots' records.
+    DescriptorHeap { device: ID3D12Device, desc: D3D12_DESCRIPTOR_HEAP_DESC, slots: crate::descriptors::Slots },
+    Fence { device: ID3D12Device, fence: crate::work::Fence },
     /// A root signature and a pipeline state: nothing makes either yet (CreateRootSignature and
     /// CreateGraphicsPipelineState are not written over Vulkan), so they hold only their device.
     RootSignature { device: ID3D12Device },
     PipelineState { device: ID3D12Device },
-    /// A command queue, as described at its creation.
-    CommandQueue { device: ID3D12Device, desc: D3D12_COMMAND_QUEUE_DESC },
-    /// A command allocator and a command list: the type of list they were made for.
-    CommandAllocator { device: ID3D12Device, list_type: D3D12_COMMAND_LIST_TYPE },
-    CommandList { device: ID3D12Device, list_type: D3D12_COMMAND_LIST_TYPE },
+    /// A command queue, as described at its creation, and the thread that runs its calls
+    /// (None: a record made by this crate's tests).
+    CommandQueue { device: ID3D12Device, desc: D3D12_COMMAND_QUEUE_DESC, queue: Option<crate::work::Queue> },
+    /// A command allocator and a command list: the type of list they were made for, the
+    /// allocator's Vulkan pool, and what records a list's calls (None: a record made by this
+    /// crate's tests).
+    CommandAllocator { device: ID3D12Device, list_type: D3D12_COMMAND_LIST_TYPE, pool: crate::work::Allocator },
+    CommandList { device: ID3D12Device, list_type: D3D12_COMMAND_LIST_TYPE, list: Option<crate::work::List> },
     CommandSignature { device: ID3D12Device },
     /// A query heap, as described at its creation.
     QueryHeap { device: ID3D12Device, desc: D3D12_QUERY_HEAP_DESC },
     PipelineLibrary { device: ID3D12Device },
     Factory,
-    Adapter,
+    /// An adapter: the process's card, and the events registered on it for a change of the
+    /// memory budget (handles of `win`'s table, by their registration's number).
+    Adapter { card: Arc<vk::Card>, budget_events: Mutex<Vec<(u32, isize)>> },
     Output,
-    /// A swap chain, as described at its creation.
-    SwapChain { desc: DXGI_SWAP_CHAIN_DESC1 },
+    /// A swap chain on a window.
+    SwapChain { chain: crate::swap::Chain },
     /// The audio endpoint enumerator (`IMMDeviceEnumerator`): it holds nothing, since no
     /// endpoint is known to it yet (sound output is not written for Linux).
     AudioEndpoints,
@@ -107,9 +117,9 @@ impl Object {
     /// The device a child object was made by; None for a device itself and for DXGI's objects.
     pub(crate) fn device(&self) -> Option<&ID3D12Device> {
         match &self.kind {
-            Kind::Heap { device, .. } | Kind::Resource { device, .. } | Kind::DescriptorHeap { device, .. } | Kind::Fence { device } | Kind::RootSignature { device } | Kind::PipelineState { device } => Some(device),
+            Kind::Heap { device, .. } | Kind::Resource { device, .. } | Kind::DescriptorHeap { device, .. } | Kind::Fence { device, .. } | Kind::RootSignature { device } | Kind::PipelineState { device } => Some(device),
             Kind::CommandQueue { device, .. } | Kind::CommandAllocator { device, .. } | Kind::CommandList { device, .. } | Kind::CommandSignature { device } | Kind::QueryHeap { device, .. } | Kind::PipelineLibrary { device } => Some(device),
-            Kind::Device { .. } | Kind::Factory | Kind::Adapter | Kind::Output | Kind::SwapChain { .. } | Kind::AudioEndpoints => None,
+            Kind::Device { .. } | Kind::Factory | Kind::Adapter { .. } | Kind::Output | Kind::SwapChain { .. } | Kind::AudioEndpoints => None,
         }
     }
 
@@ -175,7 +185,7 @@ impl std::fmt::Debug for Object {
             Kind::QueryHeap { .. } => "query heap",
             Kind::PipelineLibrary { .. } => "pipeline library",
             Kind::Factory => "factory",
-            Kind::Adapter => "adapter",
+            Kind::Adapter { .. } => "adapter",
             Kind::Output => "output",
             Kind::SwapChain { .. } => "swap chain",
             Kind::AudioEndpoints => "audio endpoint enumerator",
@@ -202,6 +212,16 @@ impl Ref {
     /// The COM pointer.
     pub(crate) fn as_raw(&self) -> *mut c_void {
         self.0.as_ptr() as *mut c_void
+    }
+    /// A hold on the object that does not keep it alive: how the one device of the process
+    /// is found again while it lives, and made anew once it is gone.
+    pub(crate) fn weak(&self) -> Weak<Object> {
+        let a = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(self.0.as_ptr() as *const Object) });
+        Arc::downgrade(&a)
+    }
+    /// One more reference to the object behind `weak`, while it still lives.
+    pub(crate) fn alive(weak: &Weak<Object>) -> Option<Ref> {
+        weak.upgrade().map(|a| Ref(unsafe { NonNull::new_unchecked(Arc::into_raw(a) as *mut Object) }))
     }
     /// The same object?
     pub(crate) fn same(&self, other: &Ref) -> bool {
@@ -355,22 +375,27 @@ macro_rules! unspelled {
 }
 pub(crate) use unspelled;
 
-/// A spelled slot's function for a method not yet written over Vulkan: it does nothing, and
-/// answers E_NOTIMPL where the method has a result code, else a zero value, which claims
-/// nothing (no address, no size, nothing completed).
+/// A spelled slot's function for a method not yet written over Vulkan, named `$name`: it
+/// does nothing but say so once on the error stream (`work::owed`), and answers E_NOTIMPL
+/// where the method has a result code, else a zero value, which claims nothing (no address,
+/// no size, nothing completed).
 macro_rules! not_written {
-    (($($t:ty),*)) => {{
-        unsafe extern "system" fn f($(_: $t),*) {}
+    ($name:literal, ($($t:ty),*)) => {{
+        unsafe extern "system" fn f($(_: $t),*) {
+            $crate::work::owed!($name);
+        }
         f
     }};
-    (($($t:ty),*) -> HRESULT) => {{
+    ($name:literal, ($($t:ty),*) -> HRESULT) => {{
         unsafe extern "system" fn f($(_: $t),*) -> $crate::core::HRESULT {
+            $crate::work::owed!($name);
             $crate::core::HRESULT(0x8000_4001u32 as i32)
         }
         f
     }};
-    (($($t:ty),*) -> $r:ty) => {{
+    ($name:literal, ($($t:ty),*) -> $r:ty) => {{
         unsafe extern "system" fn f($(_: $t),*) -> $r {
+            $crate::work::owed!($name);
             unsafe { std::mem::zeroed() }
         }
         f

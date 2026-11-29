@@ -31,7 +31,7 @@ fn thread_of(handle: isize) -> Option<i32> {
         return Some(0);
     }
     let id = crate::files::with_object(handle, |o| match o {
-        Some(crate::files::Object::Thread { id, exit: None, .. }) if *id != 0 => Some(*id as i32),
+        Some(crate::files::Object::Thread(t)) if !t.ended() => Some(t.id.load(std::sync::atomic::Ordering::Acquire) as i32).filter(|id| *id != 0),
         _ => None,
     });
     if id.is_none() {

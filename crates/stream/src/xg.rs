@@ -36,7 +36,7 @@ fn shape(d: &D3D12_RESOURCE_DESC) -> Option<Shape> {
 /// exe: X-389. `HRESULT (desc being built, 0, u32* Layout)`: called only when the texture's
 /// header leaves the mode to XG; XG writes the final Layout itself. 4KB_S (0x105): the mode
 /// every streamed texture of the game's is in.
-pub extern "system" fn suggest_swizzle_mode(d: *const c_void, _flags: u32, out: *mut u32) -> Hr {
+pub extern "win64" fn suggest_swizzle_mode(d: *const c_void, _flags: u32, out: *mut u32) -> Hr {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -59,7 +59,7 @@ struct Computer {
 macro_rules! slot_stop {
     ($name:literal) => {{
         // Goes on as E_NOTIMPL (a slot of the interface no call of the game's has reached).
-        extern "system" fn f() -> Hr {
+        extern "win64" fn f() -> Hr {
             crate::stub_called($name);
             host::stop!($name, 0x8000_4001u32 as Hr)
         }
@@ -104,7 +104,7 @@ fn vtbl() -> &'static VTable {
 }
 
 /// exe: X-377, X-390. `HRESULT (desc, computer** out)`.
-pub extern "system" fn create_texture_computer(d: *const c_void, out: *mut *mut c_void) -> Hr {
+pub extern "win64" fn create_texture_computer(d: *const c_void, out: *mut *mut c_void) -> Hr {
     if d.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
@@ -133,11 +133,11 @@ unsafe fn this<'a>(p: *mut c_void) -> &'a Computer {
     unsafe { &*p.cast::<Computer>() }
 }
 
-extern "system" fn add_ref(p: *mut c_void) -> u32 {
+extern "win64" fn add_ref(p: *mut c_void) -> u32 {
     unsafe { this(p) }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-extern "system" fn release(p: *mut c_void) -> u32 {
+extern "win64" fn release(p: *mut c_void) -> u32 {
     let left = unsafe { this(p) }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
         // SAFETY: made by `Box::into_raw` in create_texture_computer; the last reference is gone.
@@ -147,19 +147,19 @@ extern "system" fn release(p: *mut c_void) -> u32 {
 }
 
 /// +0x18 (kit xg_xs.h GetResourceSizeBytes): the texture's bytes in the console layout.
-extern "system" fn size_bytes(p: *mut c_void) -> u64 {
+extern "win64" fn size_bytes(p: *mut c_void) -> u64 {
     let s = &unsafe { this(p) }.shape;
     (s.slice * s.arrays as usize) as u64
 }
 
 /// +0x20 (GetResourceBaseAlignmentBytes): a block's bytes (linear's 256-byte line).
-extern "system" fn base_alignment(p: *mut c_void) -> u64 {
+extern "win64" fn base_alignment(p: *mut c_void) -> u64 {
     unsafe { this(p) }.shape.pattern.block_bytes() as u64
 }
 
 /// +0x28 (GetMipLevelOffsetBytes(plane, level)): the level's offset as the kit gives it
 /// (`Shape::mip_offset`); 0 for a plane or level the texture does not have.
-extern "system" fn mip_offset(p: *mut c_void, plane: u32, mip: u32) -> u64 {
+extern "win64" fn mip_offset(p: *mut c_void, plane: u32, mip: u32) -> u64 {
     let s = &unsafe { this(p) }.shape;
     if plane != 0 || mip >= s.mips {
         return 0;
@@ -170,7 +170,7 @@ extern "system" fn mip_offset(p: *mut c_void, plane: u32, mip: u32) -> u64 {
 /// +0x38 (GetTexelCoordinate(offset, plane, level, x, y, z or slice, sample out)): the element
 /// whose bytes start at `offset`; E_INVALIDARG for one inside the texture that starts none, or
 /// outside it.
-extern "system" fn coordinate(p: *mut c_void, off: u64, plane: *mut u32, mip: *mut u32, x: *mut u64, y: *mut u32, z: *mut u32, sample: *mut u32) -> Hr {
+extern "win64" fn coordinate(p: *mut c_void, off: u64, plane: *mut u32, mip: *mut u32, x: *mut u64, y: *mut u32, z: *mut u32, sample: *mut u32) -> Hr {
     let s = &unsafe { this(p) }.shape;
     let Some((m, cx, cy, cz)) = usize::try_from(off).ok().and_then(|o| s.coordinate(o)) else { return E_INVALIDARG };
     // SAFETY: each out pointer is the caller's or null.
@@ -193,7 +193,7 @@ static VIEW_DESCRIPTORS: host::Counter = host::Counter::new("xg: texture view de
 /// texture. ponytail: not made (no run has asked; the game's own views come through gfx's
 /// descriptors): zeros and E_NOTIMPL, counted and the first logged; make it from the kit's
 /// answers if one shows.
-extern "system" fn view_descriptor(p: *mut c_void, plane: u32, out: *mut [u32; 8]) -> Hr {
+extern "win64" fn view_descriptor(p: *mut c_void, plane: u32, out: *mut [u32; 8]) -> Hr {
     let c = unsafe { this(p) };
     if VIEW_DESCRIPTORS.hit() == 1 {
         host::log!("xg: a view descriptor of plane {plane} asked of a computer (format {}, {} levels x {} slices): not made", c.format, c.shape.mips, c.shape.arrays);
@@ -205,13 +205,13 @@ extern "system" fn view_descriptor(p: *mut c_void, plane: u32, out: *mut [u32; 8
 }
 
 /// +0x60 (IsTiledResource): false; a description reaches the computer without XG's tiled flag.
-extern "system" fn is_tiled(_p: *mut c_void) -> bool {
+extern "win64" fn is_tiled(_p: *mut c_void) -> bool {
     false
 }
 
 /// +0x68 (GetSwizzlePatternInfo(plane, out)): the block's size in elements; the equation index
 /// is the kit's internal number, not ours (0xffffffff).
-extern "system" fn pattern_info(p: *mut c_void, plane: u32, out: *mut [u32; 4]) -> Hr {
+extern "win64" fn pattern_info(p: *mut c_void, plane: u32, out: *mut [u32; 4]) -> Hr {
     if plane != 0 || out.is_null() {
         return E_INVALIDARG;
     }
@@ -225,7 +225,7 @@ extern "system" fn pattern_info(p: *mut c_void, plane: u32, out: *mut [u32; 4]) 
 /// the console layout; z is the depth of a volume, the slice of an array. Elements are blocks
 /// for BC formats. The bit position is 0 (every format here is whole bytes an element). Outside
 /// the texture: 0, as the old layer answered.
-extern "system" fn element_offset(p: *mut c_void, plane: u32, mip: u32, x: u64, y: u32, z: u32, sample: u32, bit: *mut u32) -> u64 {
+extern "win64" fn element_offset(p: *mut c_void, plane: u32, mip: u32, x: u64, y: u32, z: u32, sample: u32, bit: *mut u32) -> u64 {
     let s = &unsafe { this(p) }.shape;
     if !bit.is_null() {
         unsafe { bit.write(0) };
@@ -259,7 +259,7 @@ const LEVEL: usize = 0x38;
 const LEVEL_BYTES: usize = 0x70;
 
 /// Fills plane 0 of the layout (the game reads no other field; the rest is zero).
-extern "system" fn get_layout(p: *mut c_void, out: *mut u8) -> Hr {
+extern "win64" fn get_layout(p: *mut c_void, out: *mut u8) -> Hr {
     let c = unsafe { this(p) };
     LAYOUTS.hit();
     let s = &c.shape;
@@ -303,7 +303,7 @@ fn write(s: &Shape, sub: usize, dst: *mut u8, src: *const u8, pitch: usize, plan
 /// +0x40 (X-391): (texture base, plane 0, subresource, linear source, row pitch, slice pitch):
 /// the subresource written into its place in the whole texture. The row pitch is the bytes
 /// of a row of elements (block rows for BC: inferred from the game's x4).
-extern "system" fn copy_into(p: *mut c_void, base: *mut u8, plane: u32, sub: u32, src: *const u8, row_pitch: u32, slice_pitch: u32) -> Hr {
+extern "win64" fn copy_into(p: *mut c_void, base: *mut u8, plane: u32, sub: u32, src: *const u8, row_pitch: u32, slice_pitch: u32) -> Hr {
     let c = unsafe { this(p) };
     let Some((level, off)) = place(&c.shape, sub).filter(|_| plane == 0) else {
         host::log!("xg: copy of plane {plane} subresource {sub} into a texture of {} levels x {} slices", c.shape.mips, c.shape.arrays);
@@ -325,7 +325,7 @@ extern "system" fn copy_into(p: *mut c_void, base: *mut u8, plane: u32, sub: u32
 /// texture as rows at those pitches. The game reads them on the processor (FUN_140979e30 copies
 /// them on into its own buffer). The source is the texture's base, as +0x40's destination is
 /// (inferred from +0x40 and XG's pair of copies).
-extern "system" fn copy_level(p: *mut c_void, dst: *mut u8, plane: u32, sub: u32, sample: u32, src: *const u8, row_pitch: u32, slice_pitch: u32) -> Hr {
+extern "win64" fn copy_level(p: *mut c_void, dst: *mut u8, plane: u32, sub: u32, sample: u32, src: *const u8, row_pitch: u32, slice_pitch: u32) -> Hr {
     let c = unsafe { this(p) };
     let Some((level, off)) = place(&c.shape, sub).filter(|_| plane == 0) else {
         host::log!("xg: read of plane {plane} subresource {sub} from a texture of {} levels x {} slices", c.shape.mips, c.shape.arrays);
@@ -353,7 +353,7 @@ extern "system" fn copy_level(p: *mut c_void, dst: *mut u8, plane: u32, sub: u32
 
 /// +0x50 (X-392): GetResourceTiling's shape, in 64 KiB tiles: the tail block is the packed
 /// levels, the others one entry each. A texture whose blocks are not 64 KiB has no tiling.
-extern "system" fn tiling(p: *mut c_void, total: *mut u32, packed: *mut D3D12_PACKED_MIP_INFO, tile: *mut D3D12_TILE_SHAPE, count: *mut u32, first: u32, out: *mut D3D12_SUBRESOURCE_TILING) -> Hr {
+extern "win64" fn tiling(p: *mut c_void, total: *mut u32, packed: *mut D3D12_PACKED_MIP_INFO, tile: *mut D3D12_TILE_SHAPE, count: *mut u32, first: u32, out: *mut D3D12_SUBRESOURCE_TILING) -> Hr {
     let c = unsafe { this(p) };
     let s = &c.shape;
     let pat = s.pattern;
@@ -888,7 +888,7 @@ mod tests {
         assert_eq!(create_texture_computer((&d as *const D3D12_RESOURCE_DESC).cast(), &mut c), S_OK);
         let mut lay = vec![0u8; PLANE + PLANE_BYTES];
         unsafe {
-            let get: extern "system" fn(*mut c_void, *mut u8) -> Hr = slot(c, 0x10);
+            let get: extern "win64" fn(*mut c_void, *mut u8) -> Hr = slot(c, 0x10);
             assert_eq!(get(c, lay.as_mut_ptr()), S_OK);
         }
         let at = |o: usize| u64::from_le_bytes(lay[o..o + 8].try_into().unwrap());
@@ -915,7 +915,7 @@ mod tests {
             })
             .collect();
         unsafe {
-            let copy: extern "system" fn(*mut c_void, *mut u8, u32, u32, *const u8, u32, u32) -> Hr = slot(c, 0x40);
+            let copy: extern "win64" fn(*mut c_void, *mut u8, u32, u32, *const u8, u32, u32) -> Hr = slot(c, 0x40);
             for (i, l) in levels.iter().enumerate() {
                 assert_eq!(copy(c, tex.as_mut_ptr(), 0, i as u32, lin[i].as_ptr(), (l.w * 8) as u32, 0), S_OK);
             }
@@ -931,7 +931,7 @@ mod tests {
             let pitch = l.w * 8 + 16;
             let mut rows = vec![0xeeu8; (l.h - 1) * pitch + l.w * 8];
             unsafe {
-                let read: extern "system" fn(*mut c_void, *mut u8, u32, u32, usize, *const u8, u32, u32) -> Hr = slot(c, 0x48);
+                let read: extern "win64" fn(*mut c_void, *mut u8, u32, u32, usize, *const u8, u32, u32) -> Hr = slot(c, 0x48);
                 assert_eq!(read(c, rows.as_mut_ptr(), 0, i as u32, 0, tex.as_ptr(), pitch as u32, 0), S_OK);
             }
             for y in 0..l.h {
@@ -939,7 +939,7 @@ mod tests {
             }
         }
         unsafe {
-            let rel: extern "system" fn(*mut c_void) -> u32 = slot(c, 0x08);
+            let rel: extern "win64" fn(*mut c_void) -> u32 = slot(c, 0x08);
             rel(c);
         }
     }
@@ -952,14 +952,14 @@ mod tests {
         let mut c = std::ptr::null_mut();
         assert_eq!(create_texture_computer((&d as *const D3D12_RESOURCE_DESC).cast(), &mut c), S_OK);
         let s = shape(&d).unwrap();
-        type Offset = extern "system" fn(*mut c_void, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
-        let (add, rel, off): (extern "system" fn(*mut c_void) -> u32, extern "system" fn(*mut c_void) -> u32, Offset) = unsafe { (slot(c, 0x00), slot(c, 0x08), slot(c, 0x30)) };
+        type Offset = extern "win64" fn(*mut c_void, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        let (add, rel, off): (extern "win64" fn(*mut c_void) -> u32, extern "win64" fn(*mut c_void) -> u32, Offset) = unsafe { (slot(c, 0x00), slot(c, 0x08), slot(c, 0x30)) };
         assert_eq!(add(c), 2);
         assert_eq!(rel(c), 1);
         // Mark every element of every level and slice with its own index, written through +0x40,
         // and find each again at the offset +0x30 gives.
         let mut tex = vec![0u8; s.slice * 3];
-        let copy: extern "system" fn(*mut c_void, *mut u8, u32, u32, *const u8, u32, u32) -> Hr = unsafe { slot(c, 0x40) };
+        let copy: extern "win64" fn(*mut c_void, *mut u8, u32, u32, *const u8, u32, u32) -> Hr = unsafe { slot(c, 0x40) };
         for z in 0..3u32 {
             for (i, l) in s.levels.iter().enumerate() {
                 let lin: Vec<u8> = (0..l.w * l.h).flat_map(|e| ((e as u64) << 16 | (z as u64) << 8 | i as u64).to_le_bytes()).collect();
@@ -997,7 +997,7 @@ mod tests {
         let (mut total, mut packed, mut tile, mut count) = (0u32, D3D12_PACKED_MIP_INFO::default(), D3D12_TILE_SHAPE::default(), 16u32);
         let mut subs = [D3D12_SUBRESOURCE_TILING::default(); 16];
         unsafe {
-            let f: extern "system" fn(*mut c_void, *mut u32, *mut D3D12_PACKED_MIP_INFO, *mut D3D12_TILE_SHAPE, *mut u32, u32, *mut D3D12_SUBRESOURCE_TILING) -> Hr = slot(c, 0x50);
+            let f: extern "win64" fn(*mut c_void, *mut u32, *mut D3D12_PACKED_MIP_INFO, *mut D3D12_TILE_SHAPE, *mut u32, u32, *mut D3D12_SUBRESOURCE_TILING) -> Hr = slot(c, 0x50);
             assert_eq!(f(c, &mut total, &mut packed, &mut tile, &mut count, 0, subs.as_mut_ptr()), S_OK);
         }
         assert_eq!(total as usize, s.slice >> 16);
@@ -1008,7 +1008,7 @@ mod tests {
         assert_eq!((subs[0].WidthInTiles, subs[0].HeightInTiles, subs[0].StartTileIndexInOverallResource as usize), (4, 8, s.levels[0].start >> 16));
         assert_eq!(subs[11].StartTileIndexInOverallResource, u32::MAX);
         unsafe {
-            let rel: extern "system" fn(*mut c_void) -> u32 = slot(c, 0x08);
+            let rel: extern "win64" fn(*mut c_void) -> u32 = slot(c, 0x08);
             rel(c);
         }
     }

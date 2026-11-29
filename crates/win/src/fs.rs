@@ -83,6 +83,20 @@ fn attributes(m: &Metadata) -> u32 {
     kind | if m.permissions().readonly() { READONLY } else { 0 }
 }
 
+/// The Windows error code of a failed file call of this system's, for a caller outside this
+/// crate that holds the error itself (the facade's stand-ins for `std::os::windows`): "not
+/// found" is 2, "access denied" 5, and so on as `error` maps them.
+pub fn win32_error(e: &std::io::Error) -> u32 {
+    error(e, None)
+}
+
+/// What Windows records of a file, read from this system's record of it: (attributes, creation
+/// time, last access time, last write time), the times as FILETIMEs. The same figures
+/// `GetFileInformationByHandle` gives.
+pub fn record(m: &Metadata) -> (u32, u64, u64, u64) {
+    (attributes(m), created(m), filetime(m.accessed()), filetime(m.modified()))
+}
+
 #[no_mangle]
 pub unsafe extern "win64" fn CreateFileW(path: *const u16, access: u32, _share: u32, _sa: usize, disposition: u32, _flags: u32, _template: isize) -> isize {
     let p = locate(&unsafe { crate::wide(path) });
@@ -124,6 +138,13 @@ fn file<T>(h: isize, bad: T, f: impl FnOnce(&mut File) -> T) -> T {
     })
 }
 
+/// `VICTORY_WIN_FILES=1`: every read and write is said on standard error (handle, bytes asked,
+/// the overlapped offset if any, bytes moved).
+fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIN_FILES").is_some())
+}
+
 /// OVERLAPPED: (status, bytes moved, the offset's two halves, an event).
 #[repr(C)]
 pub struct Overlapped {
@@ -148,6 +169,9 @@ unsafe fn transfer(h: isize, n: u32, done: *mut u32, ov: *mut Overlapped, mut io
             return 0;
         }
     };
+    if trace() {
+        eprintln!("win: {} handle {h:#x}: {n} bytes asked at {:?}, {moved} moved", if reading { "ReadFile" } else { "WriteFile" }, at);
+    }
     if !done.is_null() {
         unsafe { *done = moved as u32 };
     }
@@ -547,5 +571,35 @@ mod tests {
         }
         assert!(matches(&['*', '.', 'D', 'L', 'L'], &"bink2scarlett.dll".chars().collect::<Vec<_>>()));
         assert!(!matches(&['a', '?'], &['a']));
+    }
+
+    /// The record and the error code given to callers outside the crate are the ones the
+    /// Windows calls here give: one file asked both ways answers the same.
+    #[test]
+    fn a_files_record_and_a_failures_code_are_given_as_the_calls_give_them() {
+        let path = std::env::temp_dir().join(format!("win-fs-record-{}.bin", std::process::id()));
+        std::fs::write(&path, b"twelve bytes").unwrap();
+        let (attrs, created, accessed, written) = record(&std::fs::metadata(&path).unwrap());
+        unsafe {
+            let h = CreateFileW(w(&path.to_string_lossy()).as_ptr(), 0x8000_0000, 1, 0, 3, 0, 0);
+            let mut info = [0u32; 13];
+            assert_eq!(GetFileInformationByHandle(h, &mut info), 1);
+            let two = |lo: u32, hi: u32| (hi as u64) << 32 | lo as u64;
+            assert_eq!((attrs, created, written), (info[0], two(info[1], info[2]), two(info[5], info[6])));
+            assert_eq!((attrs & DIRECTORY, attrs & ARCHIVE), (0, ARCHIVE));
+            assert!(accessed > 0x01d0_0000_0000_0000 && written > 0x01d0_0000_0000_0000, "times of this century");
+            crate::files::CloseHandle(h);
+            // A second handle onto an open file reads the same bytes, and outlives nothing it should not.
+            let f = File::open(&path).unwrap();
+            let h = crate::files::handle_onto(&f).unwrap();
+            let (mut buf, mut n) = ([0u8; 12], 0);
+            assert_eq!((ReadFile(h, buf.as_mut_ptr(), 12, &mut n, std::ptr::null_mut()), n, &buf), (1, 12, b"twelve bytes"));
+            assert_eq!(crate::files::CloseHandle(h), 1);
+            let mut again = [0u8; 6];
+            assert_eq!((f.read_at(&mut again, 7).unwrap(), &again[..5]), (5, &b"bytes"[..]), "the file itself is still open");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(win32_error(&File::open(&path).unwrap_err()), 2, "not found");
+        assert_eq!(win32_error(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)), crate::ERROR_ACCESS_DENIED);
     }
 }

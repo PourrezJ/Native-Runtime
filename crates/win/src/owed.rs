@@ -19,20 +19,17 @@ owed! {
     AddVectoredExceptionHandler BeginPaint CreateCompatibleBitmap CreateCompatibleDC 
     CreateFontW 
     CreateSolidBrush CreateToolhelp32Snapshot
-    CreateWindowExW DefWindowProcW DeleteDC DeleteObject
-    DisableThreadLibraryCalls DispatchMessageW DrawTextW DwmGetCompositionTimingInfo EndPaint
-    EnumWindows FillRect GetClientRect GetDC
+    DeleteDC DeleteObject
+    DisableThreadLibraryCalls DrawTextW DwmGetCompositionTimingInfo EndPaint
+    FillRect GetDC
     GetDIBits 
     GetMessageW GetModuleFileNameA GetModuleFileNameW GetModuleHandleExW
-    GetStockObject GetThreadContext GetWindowThreadProcessId
-    InvalidateRect IsWindowVisible NtQueryInformationThread 
-    OpenThread PeekMessageW PrintWindow ReadProcessMemory
-    RegCloseKey RegOpenKeyW RegQueryValueExW RegisterClassW ReleaseDC
+    GetStockObject GetThreadContext InvalidateRect NtQueryInformationThread 
+    PrintWindow     RegCloseKey RegOpenKeyW RegQueryValueExW ReleaseDC
     RtlCaptureContext 
     RtlPcToFileHeader RtlVirtualUnwind SelectObject SetBkMode
     SetLayeredWindowAttributes 
-    SetTextColor SetUnhandledExceptionFilter SetWindowPos SuspendThread SystemParametersInfoW
-    Thread32First Thread32Next TranslateMessage 
+    SetTextColor SetUnhandledExceptionFilter SuspendThread Thread32First Thread32Next 
     _wstat64 
     RaiseException
 }

@@ -9,9 +9,21 @@
 //!
 //! `VICTORY_VK_CARD=<part of a name>` picks the card; unset, the discrete card with the most
 //! memory of its own, else whatever there is (a software renderer included).
+//!
+//! Beside that: what the card is and can do, read once (`Facts`); its memory by kind (`Place`),
+//! allocated, mapped, measured (`budget`) and taken from the processor's own (`import_host`,
+//! VK_EXT_external_memory_host); and buffers of any use with their card address
+//! (VK_KHR_buffer_device_address); what the card says of a format; the one queue shared by
+//! every caller under a lock (`submit`); and a window's surface with its swap chain
+//! (VK_KHR_surface, VK_KHR_xlib_surface, VK_KHR_swapchain: `xlib_surface`, `chain`, `acquire`,
+//! `present`). The Direct3D 12 names of the Linux build (`crates/facade`) are answered with these.
 
+/// Vulkan's own names, for a caller that records commands itself (`Card::run`) or holds the
+/// handles this crate gives.
+pub use ash;
 use ash::vk;
 use std::ffi::{c_void, CStr};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub type Res<T> = Result<T, String>;
 
@@ -25,14 +37,138 @@ pub struct Card {
     instance: ash::Instance,
     physical: vk::PhysicalDevice,
     pub device: ash::Device,
+    /// The one queue. Vulkan lets one thread at a time use a queue: every use of it goes
+    /// through `submit`, `run`, `acquire`'s partner `present`, or holds `queue_lock` itself.
     pub queue: vk::Queue,
+    queue_lock: std::sync::Mutex<()>,
     pub family: u32,
     memory: vk::PhysicalDeviceMemoryProperties,
     name: String,
-    /// VK_KHR_map_memory2 with VK_EXT_map_memory_placed, when the card has both.
+    /// VK_KHR_map_memory2 with VK_EXT_map_memory_placed, when the card has both and can also
+    /// end a mapping leaving its range reserved (memoryUnmapReserve): only then can a mapping
+    /// take a held range's place and give it back held.
     placed: Option<ash::khr::map_memory2::Device>,
     /// The line a placed mapping's address and size sit on (the card's own answer).
     placed_alignment: u64,
+    facts: Facts,
+    /// VK_EXT_external_memory_host when the card has it, with the line an imported range sits on.
+    host: Option<(ash::ext::external_memory_host::Device, u64)>,
+    /// VK_EXT_memory_budget is there: the heaps' budget and use can be asked.
+    budget: bool,
+    /// The memory types a buffer made by `buffer` may be bound to (the card's answer for one).
+    buffer_types: u32,
+    /// VK_KHR_surface and VK_KHR_xlib_surface, when the system's Vulkan has both: a window's surface can be made.
+    surface: Option<(ash::khr::surface::Instance, ash::khr::xlib_surface::Instance)>,
+    /// VK_KHR_swapchain, when the card has it (and surfaces can be made): pictures can be shown.
+    swapchain: Option<ash::khr::swapchain::Device>,
+    /// Bytes allocated through `allocate_type` and `import_host` and not yet given to `free`,
+    /// by heap: what `budget` says is in use on a card that cannot say it itself.
+    in_use: [AtomicU64; vk::MAX_MEMORY_HEAPS],
+}
+
+/// What the card is and can do, read once when it is opened: Vulkan's own properties and
+/// features, as plain values. What a caller derives from them (Direct3D's feature answers) is
+/// the caller's; nothing here is a judgement.
+#[derive(Clone, Debug, Default)]
+pub struct Facts {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    /// The Vulkan version the card speaks (VK_MAKE_API_VERSION).
+    pub api_version: u32,
+    /// A discrete card (its own memory), and a software renderer (the processor draws).
+    pub discrete: bool,
+    pub software: bool,
+    /// The card's identifier, and Windows' locally unique one where the driver has one (on
+    /// Linux, drivers usually have none).
+    pub uuid: [u8; 16],
+    pub luid: Option<[u8; 8]>,
+    /// Vulkan 1.0's features.
+    pub core: vk::PhysicalDeviceFeatures,
+    /// Subgroups (Vulkan 1.1): the size, the stages and the operations; and the smallest and
+    /// largest size a program may ask (Vulkan 1.3; 0 when the card is older).
+    pub subgroup_size: u32,
+    pub subgroup_stages: vk::ShaderStageFlags,
+    pub subgroup_operations: vk::SubgroupFeatureFlags,
+    pub min_subgroup_size: u32,
+    pub max_subgroup_size: u32,
+    /// Vulkan 1.2's: a buffer's card address (enabled on the device when true), layer and
+    /// viewport written by a vertex program, and arrays of descriptors indexed freely at run
+    /// time, partly bound and updated after binding, for every kind of descriptor.
+    pub buffer_device_address: bool,
+    pub shader_output_layer: bool,
+    pub shader_output_viewport_index: bool,
+    pub descriptor_indexing: bool,
+    /// How many update-after-bind descriptors all pools may hold together.
+    pub max_update_after_bind_descriptors: u32,
+    /// Vulkan 1.3's synchronization2 (stages, accesses and layouts given per barrier).
+    pub synchronization2: bool,
+    /// VK_EXT_mesh_shader's mesh and task programs.
+    pub mesh_shader: bool,
+    pub task_shader: bool,
+    /// Ray tracing: VK_KHR_acceleration_structure, VK_KHR_ray_tracing_pipeline (and its
+    /// indirect trace), VK_KHR_ray_query.
+    pub acceleration_structure: bool,
+    pub ray_tracing_pipeline: bool,
+    pub trace_rays_indirect: bool,
+    pub ray_query: bool,
+    /// VK_EXT_shader_stencil_export: a fragment program writes the stencil reference.
+    pub stencil_export: bool,
+    /// How many descriptors of each kind one set updated after binding may hold (Vulkan 1.2's
+    /// maxDescriptorSetUpdateAfterBind*; 0 when the card is older): sampled pictures, storage
+    /// pictures, uniform buffers, storage buffers, samplers.
+    pub max_set_sampled_images: u32,
+    pub max_set_storage_images: u32,
+    pub max_set_uniform_buffers: u32,
+    pub max_set_storage_buffers: u32,
+    pub max_set_samplers: u32,
+    /// The largest anisotropy a sampler may ask (maxSamplerAnisotropy).
+    pub max_sampler_anisotropy: f32,
+}
+
+/// A window's swap chain: the pictures the system shows, their format and size, and whether
+/// they can be copied from (for a test's read-back).
+pub struct Chain {
+    pub swapchain: vk::SwapchainKHR,
+    pub images: Vec<vk::Image>,
+    pub format: vk::Format,
+    pub extent: vk::Extent2D,
+    pub readable: bool,
+    /// Shown without waiting for the display's refresh (IMMEDIATE or MAILBOX); else FIFO.
+    pub immediate: bool,
+}
+
+/// What `acquire` and `present` answer beside an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// Done; `stale`: the surface has changed (its size), and the chain should be made anew.
+    Ok { stale: bool },
+    /// Nothing done: the chain no longer fits the surface and must be made anew.
+    OutOfDate,
+}
+
+/// A kind of memory asked of the card, by who reaches it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The card's own memory, which the processor need not reach (a type it cannot reach is
+    /// preferred: the card's memory proper).
+    Card,
+    /// The card's own memory that the processor writes and reads directly.
+    CardWritable,
+    /// Memory the processor writes and the card reads: system memory where the card has a heap
+    /// of it, else the card's own.
+    System,
+    /// As `System`, for memory the processor reads back: a type the processor caches is preferred.
+    SystemCached,
+}
+
+/// One of the card's memory heaps: its size, whether it is the card's own, and how much of it
+/// this process may use and does use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapUse {
+    pub size: u64,
+    pub device_local: bool,
+    pub budget: u64,
+    pub usage: u64,
 }
 
 /// A card as the choice sees it: (name, discrete, bytes of its own memory).
@@ -61,7 +197,11 @@ impl Card {
     pub fn open_named(want: Option<&str>) -> Res<Card> {
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("vk: no Vulkan loader on this system: {e}"))?;
         let app = vk::ApplicationInfo::default().application_name(c"victory-native").api_version(vk::API_VERSION_1_3);
-        let instance = said("the instance", unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) })?;
+        // A window's surface needs two instance extensions; asked for where the system has both.
+        let instance_has = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+        let surface_named = cfg!(target_os = "linux") && [ash::khr::surface::NAME, ash::khr::xlib_surface::NAME].iter().all(|n| instance_has.iter().any(|e| e.extension_name_as_c_str() == Ok(*n)));
+        let instance_names = if surface_named { vec![ash::khr::surface::NAME.as_ptr(), ash::khr::xlib_surface::NAME.as_ptr()] } else { Vec::new() };
+        let instance = said("the instance", unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&instance_names), None) })?;
         let physicals = said("the cards' list", unsafe { instance.enumerate_physical_devices() })?;
         let cards: Vec<_> = physicals.iter().map(|&p| seen(&instance, p)).collect();
         let Some(i) = choose(&cards, want) else {
@@ -75,17 +215,144 @@ impl Card {
         let family = families.iter().position(|f| f.queue_flags.contains(need)).ok_or("vk: the card has no queue that draws and computes")? as u32;
         let have = said("the card's extensions", unsafe { instance.enumerate_device_extension_properties(physical) })?;
         let has = |n: &CStr| have.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
-        let placed = has(ash::khr::map_memory2::NAME) && has(ash::ext::map_memory_placed::NAME);
+        let props = unsafe { instance.get_physical_device_properties(physical) };
+        let (v12, v13) = (props.api_version >= vk::API_VERSION_1_2, props.api_version >= vk::API_VERSION_1_3);
+        let placed_named = has(ash::khr::map_memory2::NAME) && has(ash::ext::map_memory_placed::NAME);
+        let (mesh_named, host_named) = (has(ash::ext::mesh_shader::NAME), has(ash::ext::external_memory_host::NAME));
+        let (accel_named, pipeline_named, query_named) = (has(ash::khr::acceleration_structure::NAME), has(ash::khr::ray_tracing_pipeline::NAME), has(ash::khr::ray_query::NAME));
+
+        // What the card can do: each structure is asked only where the card knows it (its
+        // version, or the extension that defines it).
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut placed_has = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default();
+        let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+        let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+        let mut pipeline = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
+        let mut query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+        let core = {
+            let mut f = vk::PhysicalDeviceFeatures2::default();
+            if v12 {
+                f = f.push_next(&mut f12);
+            }
+            if v13 {
+                f = f.push_next(&mut f13);
+            }
+            if placed_named {
+                f = f.push_next(&mut placed_has);
+            }
+            if mesh_named {
+                f = f.push_next(&mut mesh);
+            }
+            if accel_named {
+                f = f.push_next(&mut accel);
+            }
+            if pipeline_named {
+                f = f.push_next(&mut pipeline);
+            }
+            if query_named {
+                f = f.push_next(&mut query);
+            }
+            unsafe { instance.get_physical_device_features2(physical, &mut f) };
+            f.features
+        };
+        let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
+        let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut id = vk::PhysicalDeviceIDProperties::default();
+        let mut placed_props = vk::PhysicalDeviceMapMemoryPlacedPropertiesEXT::default();
+        let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+        {
+            let mut p = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+            if v12 {
+                p = p.push_next(&mut p11).push_next(&mut p12);
+            }
+            if v13 {
+                p = p.push_next(&mut p13);
+            }
+            if placed_named {
+                p = p.push_next(&mut placed_props);
+            }
+            if host_named {
+                p = p.push_next(&mut host_props);
+            }
+            unsafe { instance.get_physical_device_properties2(physical, &mut p) };
+        }
+        let on = |b: vk::Bool32| b == vk::TRUE;
+        // Every kind of descriptor in arrays indexed at run time, partly bound, updated after binding.
+        let descriptor_indexing = [
+            f12.descriptor_indexing, f12.runtime_descriptor_array, f12.descriptor_binding_partially_bound, f12.descriptor_binding_variable_descriptor_count,
+            f12.shader_sampled_image_array_non_uniform_indexing, f12.shader_storage_image_array_non_uniform_indexing, f12.shader_uniform_buffer_array_non_uniform_indexing,
+            f12.shader_storage_buffer_array_non_uniform_indexing, f12.shader_uniform_texel_buffer_array_non_uniform_indexing, f12.shader_storage_texel_buffer_array_non_uniform_indexing,
+            f12.descriptor_binding_sampled_image_update_after_bind, f12.descriptor_binding_storage_image_update_after_bind, f12.descriptor_binding_uniform_buffer_update_after_bind,
+            f12.descriptor_binding_storage_buffer_update_after_bind, f12.descriptor_binding_uniform_texel_buffer_update_after_bind, f12.descriptor_binding_storage_texel_buffer_update_after_bind,
+        ]
+        .into_iter()
+        .all(on);
+        let facts = Facts {
+            vendor_id: props.vendor_id,
+            device_id: props.device_id,
+            api_version: props.api_version,
+            discrete: props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
+            software: props.device_type == vk::PhysicalDeviceType::CPU,
+            uuid: id.device_uuid,
+            luid: on(id.device_luid_valid).then_some(id.device_luid),
+            core,
+            subgroup_size: p11.subgroup_size,
+            subgroup_stages: p11.subgroup_supported_stages,
+            subgroup_operations: p11.subgroup_supported_operations,
+            min_subgroup_size: p13.min_subgroup_size,
+            max_subgroup_size: p13.max_subgroup_size,
+            buffer_device_address: on(f12.buffer_device_address),
+            shader_output_layer: on(f12.shader_output_layer),
+            shader_output_viewport_index: on(f12.shader_output_viewport_index),
+            descriptor_indexing,
+            max_update_after_bind_descriptors: p12.max_update_after_bind_descriptors_in_all_pools,
+            synchronization2: on(f13.synchronization2),
+            mesh_shader: on(mesh.mesh_shader),
+            task_shader: on(mesh.task_shader),
+            acceleration_structure: on(accel.acceleration_structure),
+            ray_tracing_pipeline: on(pipeline.ray_tracing_pipeline),
+            trace_rays_indirect: on(pipeline.ray_tracing_pipeline_trace_rays_indirect),
+            ray_query: on(query.ray_query),
+            stencil_export: has(ash::ext::shader_stencil_export::NAME),
+            max_set_sampled_images: p12.max_descriptor_set_update_after_bind_sampled_images,
+            max_set_storage_images: p12.max_descriptor_set_update_after_bind_storage_images,
+            max_set_uniform_buffers: p12.max_descriptor_set_update_after_bind_uniform_buffers,
+            max_set_storage_buffers: p12.max_descriptor_set_update_after_bind_storage_buffers,
+            max_set_samplers: p12.max_descriptor_set_update_after_bind_samplers,
+            max_sampler_anisotropy: props.limits.max_sampler_anisotropy,
+        };
+
+        // What is turned on: placed mappings (with the unmap that leaves the range reserved),
+        // buffers' card addresses, the heaps' budget and the import of processor memory, each
+        // where the card has it; BC-compressed pictures (a picture of such a format cannot be
+        // made without the feature on); and the swap chain. Nothing else yet: no call that
+        // would use more is written.
+        let placed = placed_named && on(placed_has.memory_map_placed) && on(placed_has.memory_unmap_reserve);
+        let budget = has(ash::ext::memory_budget::NAME);
         let mut names = Vec::new();
         let mut placed_features = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default().memory_map_placed(true).memory_unmap_reserve(true);
-        let mut placed_props = vk::PhysicalDeviceMapMemoryPlacedPropertiesEXT::default();
+        let mut on12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0])];
-        let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        let features = vk::PhysicalDeviceFeatures::default().texture_compression_bc(on(facts.core.texture_compression_bc));
+        let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&features);
+        let swapchain_named = surface_named && has(ash::khr::swapchain::NAME);
+        if swapchain_named {
+            names.push(ash::khr::swapchain::NAME.as_ptr());
+        }
         if placed {
             names.extend([ash::khr::map_memory2::NAME.as_ptr(), ash::ext::map_memory_placed::NAME.as_ptr()]);
-            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut placed_props);
-            unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
             info = info.push_next(&mut placed_features);
+        }
+        if facts.buffer_device_address {
+            info = info.push_next(&mut on12);
+        }
+        if budget {
+            names.push(ash::ext::memory_budget::NAME.as_ptr());
+        }
+        if host_named {
+            names.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
         let info = info.enabled_extension_names(&names);
         let device = said("the device", unsafe { instance.create_device(physical, &info, None) })?;
@@ -93,7 +360,15 @@ impl Card {
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let placed_alignment = placed_props.min_placed_memory_map_alignment;
         let placed = placed.then(|| ash::khr::map_memory2::Device::new(&instance, &device));
-        Ok(Card { _entry: entry, instance, physical, device, queue, family, memory, name: cards[i].0.clone(), placed, placed_alignment })
+        let host = host_named.then(|| (ash::ext::external_memory_host::Device::new(&instance, &device), host_props.min_imported_host_pointer_alignment.max(1)));
+        let surface = surface_named.then(|| (ash::khr::surface::Instance::new(&entry, &instance), ash::khr::xlib_surface::Instance::new(&entry, &instance)));
+        let swapchain = swapchain_named.then(|| ash::khr::swapchain::Device::new(&instance, &device));
+        let mut card = Card { surface, swapchain, queue_lock: std::sync::Mutex::new(()), _entry: entry, instance, physical, device, queue, family, memory, name: cards[i].0.clone(), placed, placed_alignment, facts, host, budget, buffer_types: 0, in_use: Default::default() };
+        // The memory types a buffer of ours may live in: asked once, of a buffer of one page.
+        let (probe, needs) = card.buffer(4096, false)?;
+        unsafe { card.device.destroy_buffer(probe, None) };
+        card.buffer_types = needs.memory_type_bits;
+        Ok(card)
     }
 
     pub fn name(&self) -> &str {
@@ -140,6 +415,346 @@ impl Card {
         }
     }
 
+    /// What the card is and can do, as read when it was opened.
+    pub fn facts(&self) -> &Facts {
+        &self.facts
+    }
+
+    /// The memory type for `place` among the types a buffer may live in; None when the card has
+    /// no memory of that kind (a card whose own memory the processor cannot reach has no
+    /// `CardWritable`).
+    pub fn memory_type_for(&self, place: Place) -> Option<u32> {
+        use vk::MemoryPropertyFlags as F;
+        let seen = F::HOST_VISIBLE | F::HOST_COHERENT;
+        let types = &self.memory.memory_types[..self.memory.memory_type_count as usize];
+        let own = |i: usize| self.memory.memory_heaps[types[i].heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+        // The first type that has `need` and, when one does, `like` and none of `unlike`:
+        // Vulkan lists a type before any other that has all its properties and more, so the
+        // first match is the plainest.
+        let pick = |need: F, like: F, unlike: F, in_own_heap: Option<bool>| {
+            let fits = |i: &usize| self.buffer_types & (1 << *i) != 0 && types[*i].property_flags.contains(need) && in_own_heap.is_none_or(|o| own(*i) == o);
+            let all = || (0..types.len()).filter(fits);
+            all().find(|&i| types[i].property_flags.contains(like) && !types[i].property_flags.intersects(unlike)).or_else(|| all().next()).map(|i| i as u32)
+        };
+        match place {
+            Place::Card => pick(F::DEVICE_LOCAL, F::empty(), F::HOST_VISIBLE, Some(true)),
+            Place::CardWritable => pick(F::DEVICE_LOCAL | seen, F::empty(), F::empty(), Some(true)),
+            Place::System => pick(seen, F::empty(), F::HOST_CACHED, Some(false)).or_else(|| pick(seen, F::empty(), F::HOST_CACHED, None)),
+            Place::SystemCached => pick(seen, F::HOST_CACHED, F::empty(), Some(false)).or_else(|| pick(seen, F::HOST_CACHED, F::empty(), None)),
+        }
+    }
+
+    /// Whether memory of type `ty` is the card's own (its heap is), and whether the processor
+    /// reaches it.
+    pub fn type_is(&self, ty: u32) -> (bool, bool) {
+        let t = self.memory.memory_types[ty as usize];
+        (self.memory.memory_heaps[t.heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL), t.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE))
+    }
+
+    /// `size` bytes of memory of type `ty`, counted as in use until `free`. A buffer in it has a
+    /// card address when the card gives those (`address`).
+    pub fn allocate_type(&self, ty: u32, size: u64) -> Res<vk::DeviceMemory> {
+        let mut addressed = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut info = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
+        if self.facts.buffer_device_address {
+            info = info.push_next(&mut addressed);
+        }
+        let m = said("memory", unsafe { self.device.allocate_memory(&info, None) })?;
+        self.in_use[self.memory.memory_types[ty as usize].heap_index as usize].fetch_add(size, Ordering::Relaxed);
+        Ok(m)
+    }
+
+    /// Memory from `allocate_type` or `import_host` given back, with the type and size it was made with.
+    ///
+    /// # Safety
+    /// Nothing may use `memory` any more: no buffer bound to it is used again, no mapping read.
+    pub unsafe fn free(&self, memory: vk::DeviceMemory, ty: u32, size: u64) {
+        unsafe { self.device.free_memory(memory, None) };
+        self.in_use[self.memory.memory_types[ty as usize].heap_index as usize].fetch_sub(size, Ordering::Relaxed);
+    }
+
+    /// A buffer of `size` bytes for any use Direct3D 12 puts a buffer to (copies, constants,
+    /// storage, indices, vertices, indirect arguments, typed views), with a card address when
+    /// the card gives those, and what memory it needs. `imported`: it will be bound to memory
+    /// from `import_host`.
+    pub fn buffer(&self, size: u64, imported: bool) -> Res<(vk::Buffer, vk::MemoryRequirements)> {
+        use vk::BufferUsageFlags as U;
+        let mut usage = U::TRANSFER_SRC | U::TRANSFER_DST | U::UNIFORM_BUFFER | U::STORAGE_BUFFER | U::INDEX_BUFFER | U::VERTEX_BUFFER | U::INDIRECT_BUFFER | U::UNIFORM_TEXEL_BUFFER | U::STORAGE_TEXEL_BUFFER;
+        if self.facts.buffer_device_address {
+            usage |= U::SHADER_DEVICE_ADDRESS;
+        }
+        let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let mut info = vk::BufferCreateInfo::default().size(size).usage(usage);
+        if imported {
+            info = info.push_next(&mut external);
+        }
+        let b = said("a buffer", unsafe { self.device.create_buffer(&info, None) })?;
+        Ok((b, unsafe { self.device.get_buffer_memory_requirements(b) }))
+    }
+
+    /// The address the card reads `buffer` at (bound to memory already); 0 when the card gives
+    /// no such address (no bufferDeviceAddress).
+    pub fn address(&self, buffer: vk::Buffer) -> u64 {
+        if !self.facts.buffer_device_address {
+            return 0;
+        }
+        unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) }
+    }
+
+    /// All of `memory` mapped where the driver chooses.
+    pub fn map(&self, memory: vk::DeviceMemory) -> Res<*mut c_void> {
+        said("a mapping", unsafe { self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) })
+    }
+
+    /// The end of `map`'s mapping: its range is free again.
+    pub fn unmap(&self, memory: vk::DeviceMemory) {
+        unsafe { self.device.unmap_memory(memory) };
+    }
+
+    /// The end of `map_at`'s mapping, its range left reserved (no access, nothing behind it)
+    /// and the caller's again, as it was before the mapping: no other thread's allocation can
+    /// land there between the unmapping and what the caller does with the range next.
+    pub fn unmap_reserving(&self, memory: vk::DeviceMemory) -> Res<()> {
+        let Some(m) = &self.placed else {
+            return Err(format!("vk: {} has no placed mappings to end", self.name));
+        };
+        let info = vk::MemoryUnmapInfoKHR::default().flags(vk::MemoryUnmapFlagsKHR::RESERVE_EXT).memory(memory);
+        match unsafe { (m.fp().unmap_memory2_khr)(m.device(), &info) } {
+            vk::Result::SUCCESS => Ok(()),
+            e => Err(format!("vk: the end of a placed mapping: {e:?}")),
+        }
+    }
+
+    /// The first `size` bytes of `memory` set to zero by the card itself (a fill it runs and is
+    /// waited for), whatever the memory's type and whether or not it is mapped: Vulkan promises
+    /// nothing about new memory's bytes, and Direct3D promises zeros.
+    pub fn zero(&self, memory: vk::DeviceMemory, size: u64) -> Res<()> {
+        let (over, _) = self.buffer(size, false)?;
+        let d = &self.device;
+        let r = said("a buffer's place in memory", unsafe { d.bind_buffer_memory(over, memory, 0) }).and_then(|()| self.run(|list| unsafe { d.cmd_fill_buffer(list, over, 0, vk::WHOLE_SIZE, 0) }));
+        unsafe { d.destroy_buffer(over, None) };
+        r
+    }
+
+    /// The line the address and size of processor memory given to the card sit on
+    /// (VK_EXT_external_memory_host); None when the card takes no such memory.
+    pub fn host_import_alignment(&self) -> Option<u64> {
+        self.host.as_ref().map(|h| h.1)
+    }
+
+    /// The `size` bytes of this process's memory at `at` as memory of the card, which then
+    /// reads and writes those very pages: the memory and its type, counted as in use until
+    /// `free`. The driver decides what it takes (which mappings, which protections); a refusal
+    /// is an error with Vulkan's own code in it, and nothing is changed.
+    ///
+    /// # Safety
+    /// `[at, at + size)` must stay mapped, as it is, until the memory is freed.
+    pub unsafe fn import_host(&self, at: *mut c_void, size: u64) -> Res<(vk::DeviceMemory, u32)> {
+        let Some((h, line)) = &self.host else {
+            return Err(format!("vk: {} takes no processor memory (VK_EXT_external_memory_host)", self.name));
+        };
+        if at as u64 % line != 0 || size % line != 0 || size == 0 {
+            return Err(format!("vk: processor memory of {size:#x} bytes at {at:p} is off the card's {line:#x} line"));
+        }
+        let kind = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+        let mut found = vk::MemoryHostPointerPropertiesEXT::default();
+        match unsafe { (h.fp().get_memory_host_pointer_properties_ext)(h.device(), kind, at, &mut found) } {
+            vk::Result::SUCCESS => {}
+            e => return Err(format!("vk: processor memory at {at:p} is not the card's to take: {e:?}")),
+        }
+        let allowed = found.memory_type_bits & self.buffer_types;
+        let ty = (0..self.memory.memory_type_count).find(|i| allowed & (1 << i) != 0).ok_or_else(|| format!("vk: no memory type takes processor memory at {at:p} (the card allows {:#x}, buffers {:#x})", found.memory_type_bits, self.buffer_types))?;
+        let mut import = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(kind).host_pointer(at);
+        let mut addressed = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut info = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty).push_next(&mut import);
+        if self.facts.buffer_device_address {
+            info = info.push_next(&mut addressed);
+        }
+        let m = unsafe { self.device.allocate_memory(&info, None) }.map_err(|e| format!("vk: the card refused {size:#x} bytes of processor memory at {at:p}: {e:?}"))?;
+        self.in_use[self.memory.memory_types[ty as usize].heap_index as usize].fetch_add(size, Ordering::Relaxed);
+        Ok((m, ty))
+    }
+
+    /// Each heap's size, budget and use for this process: the driver's own figures
+    /// (VK_EXT_memory_budget) where it gives them; else the heap's size as the budget, and as
+    /// the use what was allocated through `allocate_type` and `import_host` and not freed.
+    pub fn budget(&self) -> Vec<HeapUse> {
+        let mut said = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut m = vk::PhysicalDeviceMemoryProperties2::default();
+        if self.budget {
+            m = m.push_next(&mut said);
+        }
+        unsafe { self.instance.get_physical_device_memory_properties2(self.physical, &mut m) };
+        let heaps = m.memory_properties.memory_heaps;
+        let n = m.memory_properties.memory_heap_count as usize;
+        (0..n)
+            .map(|i| HeapUse {
+                size: heaps[i].size,
+                device_local: heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL),
+                budget: if self.budget { said.heap_budget[i] } else { heaps[i].size },
+                usage: if self.budget { said.heap_usage[i] } else { self.in_use[i].load(Ordering::Relaxed) },
+            })
+            .collect()
+    }
+
+    /// The queue, held: for a caller that must do several things on it with nothing between.
+    pub fn queue_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.queue_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `lists` given to the queue, in order, as one submission: it starts once every one of
+    /// `wait` is signalled (each at the stage given), and when it is done `signal` are
+    /// signalled and so is `fence` (null: none). With no list, `fence` is signalled when all
+    /// that was submitted before is done.
+    pub fn submit(&self, lists: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Res<()> {
+        let (semaphores, stages): (Vec<_>, Vec<_>) = wait.iter().copied().unzip();
+        let batch = vk::SubmitInfo::default().command_buffers(lists).wait_semaphores(&semaphores).wait_dst_stage_mask(&stages).signal_semaphores(signal);
+        let batches = [batch];
+        let _held = self.queue_lock();
+        // With nothing to run and nothing to signal but the fence, no batch at all: the fence then follows all earlier work.
+        let batches = if lists.is_empty() && wait.is_empty() && signal.is_empty() { &batches[..0] } else { &batches[..] };
+        said("submit", unsafe { self.device.queue_submit(self.queue, batches, fence) })
+    }
+
+    /// What the card says of a format: what a picture of it may be used for (linear and
+    /// optimal tiling) and what a buffer of it may.
+    pub fn format_properties(&self, format: vk::Format) -> vk::FormatProperties {
+        unsafe { self.instance.get_physical_device_format_properties(self.physical, format) }
+    }
+
+    /// What a picture of this format, type, use and flags may be on the card (its largest
+    /// size, levels, layers and sample counts); None when the card makes no such picture.
+    pub fn image_format_properties(&self, format: vk::Format, ty: vk::ImageType, usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags) -> Option<vk::ImageFormatProperties> {
+        unsafe { self.instance.get_physical_device_image_format_properties(self.physical, format, ty, vk::ImageTiling::OPTIMAL, usage, flags) }.ok()
+    }
+
+    /// Whether pictures can be shown on a window at all: the system's Vulkan makes surfaces
+    /// and the card has swap chains.
+    pub fn shows(&self) -> bool {
+        self.swapchain.is_some()
+    }
+
+    /// The surface of an X window (Xlib's display and window), when the card's queue can show
+    /// on it.
+    ///
+    /// # Safety
+    /// `display` must be an open Xlib display and `window` a window of it, both alive for as
+    /// long as the surface is.
+    #[cfg(target_os = "linux")]
+    pub unsafe fn xlib_surface(&self, display: *mut c_void, window: u64) -> Res<vk::SurfaceKHR> {
+        let (Some((s, x)), Some(_)) = (&self.surface, &self.swapchain) else {
+            return Err(format!("vk: {} cannot show on a window (VK_KHR_surface, VK_KHR_xlib_surface and VK_KHR_swapchain are needed)", self.name));
+        };
+        let surface = said("a window's surface", unsafe { x.create_xlib_surface(&vk::XlibSurfaceCreateInfoKHR::default().dpy(display as *mut _).window(window as _), None) })?;
+        match unsafe { s.get_physical_device_surface_support(self.physical, self.family, surface) } {
+            Ok(true) => Ok(surface),
+            other => {
+                unsafe { s.destroy_surface(surface, None) };
+                Err(format!("vk: {} cannot show on this window's surface ({other:?})", self.name))
+            }
+        }
+    }
+
+    /// A surface given back; its chain must be gone already.
+    ///
+    /// # Safety
+    /// Nothing may use `surface` any more.
+    pub unsafe fn destroy_surface(&self, surface: vk::SurfaceKHR) {
+        if let Some((s, _)) = &self.surface {
+            unsafe { s.destroy_surface(surface, None) };
+        }
+    }
+
+    /// A swap chain on `surface`, at the surface's own size (`size` where the surface leaves
+    /// it open). `srgb`: its pictures are of a format that encodes what is written to them
+    /// with the sRGB curve (for linear content); else of a plain 8-bit format (for content
+    /// that is already encoded). `immediate`: shown without waiting for the refresh where the
+    /// surface can (IMMEDIATE, else MAILBOX), else in refresh order (FIFO, which every surface
+    /// has). `old`: the chain this one replaces, which is then retired but not destroyed.
+    /// An error names what the surface lacks.
+    pub fn chain(&self, surface: vk::SurfaceKHR, size: (u32, u32), srgb: bool, immediate: bool, old: Option<&Chain>) -> Res<Chain> {
+        let (Some((s, _)), Some(sw)) = (&self.surface, &self.swapchain) else { return Err(format!("vk: {} has no swap chains", self.name)) };
+        unsafe {
+            let caps = said("the surface's capabilities", s.get_physical_device_surface_capabilities(self.physical, surface))?;
+            let formats = said("the surface's formats", s.get_physical_device_surface_formats(self.physical, surface))?;
+            let modes = said("the surface's present modes", s.get_physical_device_surface_present_modes(self.physical, surface))?;
+            let wanted: &[vk::Format] = if srgb { &[vk::Format::B8G8R8A8_SRGB, vk::Format::R8G8B8A8_SRGB] } else { &[vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM] };
+            let format = wanted.iter().find_map(|w| formats.iter().find(|f| f.format == *w && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)).ok_or_else(|| format!("vk: the surface shows none of {wanted:?} (it has {:?})", formats.iter().map(|f| f.format).collect::<Vec<_>>()))?;
+            let extent = if caps.current_extent.width == u32::MAX {
+                vk::Extent2D { width: size.0.clamp(caps.min_image_extent.width, caps.max_image_extent.width), height: size.1.clamp(caps.min_image_extent.height, caps.max_image_extent.height) }
+            } else {
+                caps.current_extent
+            };
+            if extent.width == 0 || extent.height == 0 {
+                return Err("vk: the surface has no size (its window is minimised or gone)".to_string());
+            }
+            let mode = if immediate { [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX].into_iter().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO) } else { vk::PresentModeKHR::FIFO };
+            let readable = caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+            if !caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_DST) {
+                return Err("vk: the surface's pictures cannot be copied to".to_string());
+            }
+            let count = (caps.min_image_count + 1).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
+            let alpha = [vk::CompositeAlphaFlagsKHR::OPAQUE, vk::CompositeAlphaFlagsKHR::INHERIT].into_iter().find(|a| caps.supported_composite_alpha.contains(*a)).unwrap_or(vk::CompositeAlphaFlagsKHR::OPAQUE);
+            let info = vk::SwapchainCreateInfoKHR::default()
+                .surface(surface)
+                .min_image_count(count)
+                .image_format(format.format)
+                .image_color_space(format.color_space)
+                .image_extent(extent)
+                .image_array_layers(1)
+                .image_usage(vk::ImageUsageFlags::TRANSFER_DST | if readable { vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::empty() })
+                .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .pre_transform(caps.current_transform)
+                .composite_alpha(alpha)
+                .present_mode(mode)
+                .clipped(true)
+                .old_swapchain(old.map_or(vk::SwapchainKHR::null(), |o| o.swapchain));
+            let swapchain = said("a swap chain", sw.create_swapchain(&info, None))?;
+            let images = match sw.get_swapchain_images(swapchain) {
+                Ok(i) => i,
+                Err(e) => {
+                    sw.destroy_swapchain(swapchain, None);
+                    return Err(format!("vk: the swap chain's pictures: {e:?}"));
+                }
+            };
+            Ok(Chain { swapchain, images, format: format.format, extent, readable, immediate: mode != vk::PresentModeKHR::FIFO })
+        }
+    }
+
+    /// A chain given back.
+    ///
+    /// # Safety
+    /// The card must be done with the chain's pictures, and nothing may use them any more.
+    pub unsafe fn destroy_chain(&self, chain: &Chain) {
+        if let Some(sw) = &self.swapchain {
+            unsafe { sw.destroy_swapchain(chain.swapchain, None) };
+        }
+    }
+
+    /// The chain's next picture to draw to: its index, and `signal` is signalled when the
+    /// picture may be written. Waits for one to be free.
+    pub fn acquire(&self, chain: &Chain, signal: vk::Semaphore) -> Res<(u32, Shown)> {
+        let Some(sw) = &self.swapchain else { return Err(format!("vk: {} has no swap chains", self.name)) };
+        match unsafe { sw.acquire_next_image(chain.swapchain, u64::MAX, signal, vk::Fence::null()) } {
+            Ok((index, stale)) => Ok((index, Shown::Ok { stale })),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok((0, Shown::OutOfDate)),
+            Err(e) => Err(format!("vk: the swap chain's next picture: {e:?}")),
+        }
+    }
+
+    /// Picture `index` of the chain handed to the system to show, once `wait` is signalled.
+    pub fn present(&self, chain: &Chain, index: u32, wait: vk::Semaphore) -> Res<Shown> {
+        let Some(sw) = &self.swapchain else { return Err(format!("vk: {} has no swap chains", self.name)) };
+        let (chains, indices, waits) = ([chain.swapchain], [index], [wait]);
+        let info = vk::PresentInfoKHR::default().swapchains(&chains).image_indices(&indices).wait_semaphores(&waits);
+        let _held = self.queue_lock();
+        match unsafe { sw.queue_present(self.queue, &info) } {
+            Ok(stale) => Ok(Shown::Ok { stale }),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(Shown::OutOfDate),
+            Err(e) => Err(format!("vk: the present: {e:?}")),
+        }
+    }
+
     /// Record with `record`, submit, and wait until the card is done.
     pub fn run(&self, record: impl FnOnce(vk::CommandBuffer)) -> Res<()> {
         let d = &self.device;
@@ -152,7 +767,7 @@ impl Card {
                 said("end", d.end_command_buffer(list))?;
                 let fence = said("a fence", d.create_fence(&vk::FenceCreateInfo::default(), None))?;
                 let lists = [list];
-                let r = said("submit", d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&lists)], fence)).and_then(|()| said("the wait for the card", d.wait_for_fences(&[fence], true, 10_000_000_000)));
+                let r = self.submit(&lists, &[], &[], fence).and_then(|()| said("the wait for the card", d.wait_for_fences(&[fence], true, 10_000_000_000)));
                 d.destroy_fence(fence, None);
                 r
             })();
@@ -169,7 +784,6 @@ impl Drop for Card {
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
-        let _ = self.physical;
     }
 }
 

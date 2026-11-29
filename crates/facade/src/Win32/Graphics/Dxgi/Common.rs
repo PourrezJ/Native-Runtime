@@ -68,3 +68,27 @@ pub struct DXGI_RATIONAL {
     pub Denominator: u32,
 }
 // ---- The end of the graphics crate's definitions. ----
+
+// ---- What the ray-tracing crate names beyond the above (the formats of a geometry's vertices and indices). ----
+
+values! { DXGI_FORMAT:
+    DXGI_FORMAT_R32G32B32_TYPELESS = 5,
+    DXGI_FORMAT_R16G16B16A16_UNORM = 11,
+    DXGI_FORMAT_R16G16B16A16_SNORM = 13,
+    DXGI_FORMAT_R32G32_TYPELESS = 15,
+    DXGI_FORMAT_R32G32_FLOAT = 16,
+    DXGI_FORMAT_R8G8B8A8_SNORM = 31,
+    DXGI_FORMAT_R16G16_FLOAT = 34,
+    DXGI_FORMAT_R16G16_UNORM = 35,
+    DXGI_FORMAT_R16G16_SNORM = 37,
+    DXGI_FORMAT_R8G8_UNORM = 49,
+    DXGI_FORMAT_R8G8_SNORM = 51,
+    DXGI_FORMAT_R16_UINT = 57,
+}
+
+// ---- What the streaming and ray-tracing crates' own tests name beyond the above. ----
+
+values! { DXGI_FORMAT:
+    DXGI_FORMAT_R8_UNORM = 61,
+    DXGI_FORMAT_BC1_UNORM = 71,
+}

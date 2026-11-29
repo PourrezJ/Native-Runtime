@@ -14,8 +14,8 @@ pub(crate) enum Object {
     Mutex { name: String, owner: u32, depth: u32 },
     Event { manual: bool, set: bool },
     Semaphore { count: i32, max: i32 },
-    /// A thread: its id, its exit code once it ended, and whether it still waits to be resumed.
-    Thread { id: u32, exit: Option<u32>, suspended: bool },
+    /// A thread. Several handles may be onto one thread (CreateThread's, and each OpenThread's).
+    Thread(std::sync::Arc<Thread>),
     File(std::fs::File),
     /// A listing: the entries found, and the next to give.
     Find(Vec<(String, std::fs::Metadata)>, usize),
@@ -27,6 +27,47 @@ pub(crate) enum Object {
 /// Look at (and change) the object behind a handle, under the table's lock.
 pub(crate) fn with_object<T>(h: isize, f: impl FnOnce(Option<&mut Object>) -> T) -> T {
     f(table().open.get_mut(&h))
+}
+
+/// What is kept of a thread: this system's id for it (0 until it has started), whether it has
+/// ended and with what code, whether it still waits to be resumed, and the priority it was
+/// given (kept and given back; not applied to this system's scheduler, which lets a plain
+/// process raise nothing).
+pub(crate) struct Thread {
+    pub(crate) id: std::sync::atomic::AtomicU32,
+    done: std::sync::atomic::AtomicBool,
+    code: std::sync::atomic::AtomicU32,
+    suspended: std::sync::atomic::AtomicBool,
+    priority: std::sync::atomic::AtomicI32,
+}
+impl Thread {
+    fn new(id: u32, suspended: bool) -> std::sync::Arc<Thread> {
+        use std::sync::atomic::*;
+        std::sync::Arc::new(Thread { id: AtomicU32::new(id), done: AtomicBool::new(false), code: AtomicU32::new(0), suspended: AtomicBool::new(suspended), priority: AtomicI32::new(0) })
+    }
+    pub(crate) fn ended(&self) -> bool {
+        self.done.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+/// The threads known by id: those CreateThread made that still run, and any other thread of
+/// the process once a handle was opened onto it.
+static THREADS: Mutex<Vec<std::sync::Arc<Thread>>> = Mutex::new(Vec::new());
+
+/// The record of the thread with this system's id `id`: the known one, or a new one when a
+/// thread with that id runs in this process (the main thread, a thread the runtime itself
+/// made). None: no such thread.
+fn thread_by_id(id: u32) -> Option<std::sync::Arc<Thread>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut all = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = all.iter().find(|t| t.id.load(Relaxed) == id) {
+        return Some(t.clone());
+    }
+    if id == 0 || !std::path::Path::new(&format!("/proc/self/task/{id}")).exists() {
+        return None;
+    }
+    let t = Thread::new(id, false);
+    all.push(t.clone());
+    Some(t)
 }
 
 pub(crate) struct Handles {
@@ -48,6 +89,14 @@ pub(crate) fn open(o: Object) -> isize {
     let k = h.next;
     h.open.insert(k, o);
     k
+}
+
+/// A new handle onto the open file behind `file`: a duplicate of its descriptor, so the two
+/// are one open file (one position, one set of locks), as two handles to one file object are
+/// on Windows. The handle is closed by `CloseHandle` like any other; closing it leaves `file`
+/// open, and the other way round.
+pub fn handle_onto(file: &std::fs::File) -> std::io::Result<isize> {
+    Ok(open(Object::File(file.try_clone()?)))
 }
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -279,7 +328,7 @@ fn take(t: &mut Handles, h: isize, me: u32) -> Option<bool> {
             }
             free
         }
-        Object::Thread { exit, .. } => exit.is_some(),
+        Object::Thread(t) => t.ended(),
         // A file is always signalled (its transfers are complete at their return).
         Object::File(_) | Object::Find(..) => true,
         // A section is nothing a thread can wait on: its handle is refused, as on Windows.
@@ -293,7 +342,7 @@ fn ready(t: &Handles, h: isize, me: u32) -> Option<bool> {
         Object::Event { set, .. } => *set,
         Object::Semaphore { count, .. } => *count > 0,
         Object::Mutex { owner, .. } => *owner == 0 || *owner == me,
-        Object::Thread { exit, .. } => exit.is_some(),
+        Object::Thread(t) => t.ended(),
         Object::File(_) | Object::Find(..) => true,
         Object::Section { .. } => return None,
     })
@@ -365,29 +414,32 @@ type Start = unsafe extern "win64" fn(*mut c_void) -> u32;
 const CREATE_SUSPENDED: u32 = 4;
 
 /// A thread of this system that enters Windows' world first (its thread block, `teb::enter`),
-/// waits if it was made suspended, runs `start`, and leaves its exit code in its handle.
+/// waits if it was made suspended, runs `start`, and leaves its exit code for every handle onto it.
 #[no_mangle]
 pub unsafe extern "win64" fn CreateThread(_attr: usize, stack: usize, start: Start, arg: *mut c_void, flags: u32, id: *mut u32) -> isize {
-    let h = open(Object::Thread { id: 0, exit: None, suspended: flags & CREATE_SUSPENDED != 0 });
+    use std::sync::atomic::Ordering::*;
+    let thread = Thread::new(0, flags & CREATE_SUSPENDED != 0);
+    let h = open(Object::Thread(thread.clone()));
     let arg = arg as usize;
     let (told, hear) = std::sync::mpsc::channel();
     let made = std::thread::Builder::new().stack_size(if stack == 0 { 1 << 20 } else { stack.max(64 << 10) }).spawn(move || {
         crate::teb::enter();
         let me = unsafe { crate::process::GetCurrentThreadId() };
+        thread.id.store(me, Release);
+        THREADS.lock().unwrap_or_else(|e| e.into_inner()).push(thread.clone());
+        let _ = told.send(me);
         {
             let mut t = table();
-            if let Some(Object::Thread { id, .. }) = t.open.get_mut(&h) {
-                *id = me;
-            }
-            let _ = told.send(me);
-            while matches!(t.open.get(&h), Some(Object::Thread { suspended: true, .. })) {
+            while thread.suspended.load(Acquire) {
                 t = SIGNAL.wait(t).unwrap_or_else(|e| e.into_inner());
             }
         }
         let code = unsafe { start(arg as *mut c_void) };
-        if let Some(Object::Thread { exit, .. }) = table().open.get_mut(&h) {
-            *exit = Some(code);
-        }
+        THREADS.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| !std::sync::Arc::ptr_eq(t, &thread));
+        // Under the table's lock, so a waiter cannot look, miss this and sleep past the wake.
+        let _t = table();
+        thread.code.store(code, Release);
+        thread.done.store(true, Release);
         SIGNAL.notify_all();
     });
     if made.is_err() {
@@ -402,46 +454,78 @@ pub unsafe extern "win64" fn CreateThread(_attr: usize, stack: usize, start: Sta
     h
 }
 
+/// The thread behind a handle: the pseudo-handle -2 is the calling thread.
+fn thread_of(h: isize) -> Option<std::sync::Arc<Thread>> {
+    let t = if h == -2 {
+        thread_by_id(unsafe { crate::process::GetCurrentThreadId() })
+    } else {
+        match table().open.get(&h) {
+            Some(Object::Thread(t)) => Some(t.clone()),
+            _ => None,
+        }
+    };
+    if t.is_none() {
+        crate::fail(crate::ERROR_INVALID_HANDLE);
+    }
+    t
+}
+
+/// A new handle onto the thread with that id (the access asked is not checked: every handle
+/// here can do everything). 0, "invalid parameter", when the process has no such thread.
+#[no_mangle]
+pub unsafe extern "win64" fn OpenThread(_access: u32, _inherit: i32, id: u32) -> isize {
+    match thread_by_id(id) {
+        Some(t) => open(Object::Thread(t)),
+        None => {
+            crate::fail(crate::ERROR_INVALID_PARAMETER);
+            0
+        }
+    }
+}
+
 /// A thread made suspended starts; any other is answered "was not suspended" (suspending a
 /// running thread is not written).
 #[no_mangle]
 pub unsafe extern "win64" fn ResumeThread(h: isize) -> u32 {
-    match table().open.get_mut(&h) {
-        Some(Object::Thread { suspended, .. }) => {
-            let was = *suspended as u32;
-            *suspended = false;
-            SIGNAL.notify_all();
-            was
-        }
-        _ => {
-            crate::fail(crate::ERROR_INVALID_HANDLE);
-            u32::MAX
-        }
-    }
+    let Some(t) = thread_of(h) else { return u32::MAX };
+    let _lock = table();
+    let was = t.suspended.swap(false, std::sync::atomic::Ordering::AcqRel) as u32;
+    SIGNAL.notify_all();
+    was
 }
 const STILL_ACTIVE: u32 = 259;
 #[no_mangle]
 pub unsafe extern "win64" fn GetExitCodeThread(h: isize, code: *mut u32) -> i32 {
-    match table().open.get(&h) {
-        Some(Object::Thread { exit, .. }) => {
-            unsafe { *code = exit.unwrap_or(STILL_ACTIVE) };
-            1
-        }
-        _ => {
-            crate::fail(crate::ERROR_INVALID_HANDLE);
-            0
-        }
-    }
+    let Some(t) = thread_of(h) else { return 0 };
+    unsafe { *code = if t.ended() { t.code.load(std::sync::atomic::Ordering::Acquire) } else { STILL_ACTIVE } };
+    1
 }
 #[no_mangle]
 pub unsafe extern "win64" fn GetThreadId(h: isize) -> u32 {
-    match table().open.get(&h) {
-        Some(Object::Thread { id, .. }) => *id,
-        _ => {
-            crate::fail(crate::ERROR_INVALID_HANDLE);
-            0
-        }
+    thread_of(h).map_or(0, |t| t.id.load(std::sync::atomic::Ordering::Acquire))
+}
+/// The priority is kept for the thread and given back by GetThreadPriority. It is not applied:
+/// this system gives every thread of a plain process the same standing, and raising one needs
+/// rights the process does not have.
+#[no_mangle]
+pub unsafe extern "win64" fn SetThreadPriority(h: isize, priority: i32) -> i32 {
+    // Windows' levels: -15 (idle), -2..=2, and 15 (time critical).
+    if !matches!(priority, -15 | -2..=2 | 15) {
+        crate::fail(crate::ERROR_INVALID_PARAMETER);
+        return 0;
     }
+    match thread_of(h) {
+        Some(t) => {
+            t.priority.store(priority, std::sync::atomic::Ordering::Release);
+            1
+        }
+        None => 0,
+    }
+}
+/// The priority last set (0, normal, when none was); 0x7fffffff for a bad handle, as on Windows.
+#[no_mangle]
+pub unsafe extern "win64" fn GetThreadPriority(h: isize) -> i32 {
+    thread_of(h).map_or(0x7fff_ffff, |t| t.priority.load(std::sync::atomic::Ordering::Acquire))
 }
 
 #[cfg(test)]
@@ -508,6 +592,28 @@ mod tests {
             SetEvent(go);
             assert_eq!(WaitForMultipleObjects(2, [auto, th].as_ptr(), 0, 5000), WAIT_OBJECT_0 + 1, "the second of the two");
             assert_eq!((GetExitCodeThread(th, &mut code), code), (1, 42));
+            // A second handle onto a thread, by its id: the calling thread's own here. It is
+            // not signalled while the thread runs; its priority is kept; the pseudo-handle is
+            // the same thread.
+            let me = OpenThread(0x1f_ffff, 0, crate::process::GetCurrentThreadId());
+            assert!(me != 0 && GetThreadId(me) == crate::process::GetCurrentThreadId());
+            assert_eq!(WaitForSingleObject(me, 0), WAIT_TIMEOUT);
+            assert_eq!((GetThreadPriority(me), SetThreadPriority(-2, 2), GetThreadPriority(me), SetThreadPriority(me, 7)), (0, 1, 2, 0));
+            assert_eq!((OpenThread(0, 0, 0x7fff_fff0), GetThreadPriority(0x7777_0000)), (0, 0x7fff_ffff));
+            // A handle opened onto a running thread is signalled when it ends, even after
+            // the first handle was closed.
+            let go2 = CreateEventW(0, 0, 0, std::ptr::null());
+            let mut id2 = 0;
+            let first = CreateThread(0, 0, body, go2 as *mut c_void, 0, &mut id2);
+            let second = OpenThread(0, 0, id2);
+            assert!(second != 0 && second != first && CloseHandle(first) == 1);
+            assert_eq!(WaitForSingleObject(second, 20), WAIT_TIMEOUT);
+            SetEvent(go2);
+            assert_eq!(WaitForSingleObject(second, 5000), WAIT_OBJECT_0);
+            assert_eq!((GetExitCodeThread(second, &mut code), code), (1, 42));
+            for h in [me, second, go2] {
+                CloseHandle(h);
+            }
             // All of two: only when both are ready, and both are taken together.
             SetEvent(auto);
             assert_eq!(WaitForMultipleObjects(2, [auto, s].as_ptr(), 1, 0), WAIT_TIMEOUT);

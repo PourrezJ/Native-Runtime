@@ -2,5 +2,5 @@
 //! crate that builds for Linux so far (the Windows program, `app`, hands all of them).
 
 fn main() {
-    host::run(&[mem::exports(), sys::exports(), gfx::exports()])
+    host::run(&[mem::exports(), sys::exports(), gfx::exports(), stream::exports(), rt::exports()])
 }

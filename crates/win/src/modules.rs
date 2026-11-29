@@ -131,13 +131,22 @@ pub fn written() -> &'static [(&'static str, usize)] {
             ("CoTaskMemAlloc", crate::com::CoTaskMemAlloc as *const () as usize),
             ("CoTaskMemFree", crate::com::CoTaskMemFree as *const () as usize),
             ("LoadLibraryW", LoadLibraryW as *const () as usize),
+            ("MultiByteToWideChar", crate::text::MultiByteToWideChar as *const () as usize),
+            ("WideCharToMultiByte", crate::text::WideCharToMultiByte as *const () as usize),
+            ("GetUserDefaultLocaleName", crate::system::GetUserDefaultLocaleName as *const () as usize),
+            ("GetUserDefaultGeoName", crate::system::GetUserDefaultGeoName as *const () as usize),
+            ("OpenThread", f::OpenThread as *const () as usize),
+            ("SetThreadPriority", f::SetThreadPriority as *const () as usize),
+            ("GetThreadPriority", f::GetThreadPriority as *const () as usize),
             ("LoadLibraryExW", LoadLibraryExW as *const () as usize),
             ("LoadLibraryExA", LoadLibraryExA as *const () as usize),
             ("GetModuleHandleW", GetModuleHandleW as *const () as usize),
             ("GetModuleHandleA", GetModuleHandleA as *const () as usize),
             ("GetProcAddress", GetProcAddress as *const () as usize),
             ("FreeLibrary", FreeLibrary as *const () as usize),
+            ("ReadProcessMemory", p::ReadProcessMemory as *const () as usize),
         ]);
+        all.extend(crate::window::written());
         all
     })
 }

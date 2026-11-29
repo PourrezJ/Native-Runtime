@@ -198,3 +198,53 @@ mod tests {
         }
     }
 }
+
+/// ReadProcessMemory, for this process only (its pseudo-handle): `n` bytes at `at` copied to
+/// `out`, read through the system (process_vm_readv) so that an address with nothing behind
+/// it is an answer and not a fault, which is what its callers use it for. All read: TRUE.
+/// Not all readable: FALSE with ERROR_PARTIAL_COPY, as Windows; `got` is the bytes read
+/// either way. Another process's handle is ERROR_INVALID_HANDLE (none is ever opened here).
+#[no_mangle]
+pub unsafe extern "win64" fn ReadProcessMemory(process: isize, at: usize, out: *mut u8, n: usize, got: *mut usize) -> i32 {
+    #[repr(C)]
+    struct IoVec {
+        base: *mut u8,
+        len: usize,
+    }
+    extern "C" {
+        fn process_vm_readv(pid: i32, local: *const IoVec, local_count: u64, remote: *const IoVec, remote_count: u64, flags: u64) -> isize;
+    }
+    const ERROR_PARTIAL_COPY: u32 = 299;
+    if process != -1 {
+        crate::fail(crate::ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    let (to, from) = (IoVec { base: out, len: n }, IoVec { base: at as *mut u8, len: n });
+    let read = if n == 0 { 0 } else { unsafe { process_vm_readv(getpid(), &to, 1, &from, 1, 0) } };
+    if !got.is_null() {
+        unsafe { *got = read.max(0) as usize };
+    }
+    if read == n as isize {
+        1
+    } else {
+        crate::fail(ERROR_PARTIAL_COPY);
+        0
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+    #[test]
+    fn this_process_memory_is_read_and_an_address_with_nothing_behind_it_is_an_answer() {
+        unsafe {
+            let (here, mut out, mut got) = (0x1122_3344_5566_7788u64, 0u64, 0usize);
+            assert_eq!(ReadProcessMemory(GetCurrentProcess(), &here as *const u64 as usize, &mut out as *mut u64 as *mut u8, 8, &mut got), 1);
+            assert_eq!((out, got), (here, 8));
+            // Nothing is mapped in the first page: no fault, FALSE, and Windows' word for it.
+            assert_eq!(ReadProcessMemory(GetCurrentProcess(), 0x10, &mut out as *mut u64 as *mut u8, 8, &mut got), 0);
+            assert_eq!((got, GetLastError()), (0, 299));
+            assert_eq!((ReadProcessMemory(0x1234, &here as *const u64 as usize, &mut out as *mut u64 as *mut u8, 8, &mut got), GetLastError()), (0, crate::ERROR_INVALID_HANDLE));
+        }
+    }
+}

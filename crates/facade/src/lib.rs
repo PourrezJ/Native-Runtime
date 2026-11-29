@@ -3,27 +3,40 @@
 //! one under that name (`extern crate facade as windows`), and find the same paths, types and
 //! signatures, so their own code stays as it is.
 //!
-//! Six kinds of answer, and each function says which it is:
+//! Eight kinds of answer, and each function says which it is:
 //! - Win32 memory, handles and system figures: real, forwarded to `win` (Windows' functions
 //!   written over Linux), with the typed arguments of the bindings turned into its plain ones.
 //! - Data: structures with Windows' layouts and constants with their true values.
 //! - Direct3D 12 and DXGI: the interfaces exist as references to objects of ours (`object.rs`),
-//!   laid out as COM objects with Direct3D's tables, with what is bookkeeping written (casts,
-//!   counts, descriptions, names, private data) and every call that needs the card answered
-//!   E_NOTIMPL, "not yet written over Vulkan", by method and by table slot alike. No device can
-//!   be made yet (`D3D12CreateDevice` says so), so none of those calls is reached by a run.
+//!   laid out as COM objects with Direct3D's tables. Written over Vulkan: the device and the
+//!   adapter over the process's one card, the card's description and memory figures, the
+//!   feature questions the runtime asks (`features.rs`); the card's memory: heaps, buffers and
+//!   textures, their sizes, mappings and card addresses, processor memory given to the card
+//!   (`card.rs`, with the table of formats in `formats.rs`); descriptor heaps and the views
+//!   written into them (`descriptors.rs`); fences, command queues, allocators and lists as
+//!   far as barriers, copies and clears (`work.rs`); a swap chain on a window (`swap.rs`).
+//!   Bookkeeping is written too (casts, counts, descriptions, names, private data). Every
+//!   other call that needs the card (draws, dispatches, pipelines, root signatures, command
+//!   signatures, queries, reserved resources, ray tracing) is "not yet written over Vulkan":
+//!   E_NOTIMPL by name, or, where Direct3D gives no result, nothing done and said once on
+//!   the error stream, by method and by table slot alike.
 //! - Sound output (WASAPI), sound decoding (Media Foundation) and speech (WinRT): not yet
 //!   written for Linux. Each answers what Windows itself answers where the device or the
 //!   component is missing (no audio endpoint, no decoder, no voice, class not registered), so the
 //!   callers' own "this PC has none" paths run; their interfaces exist as names only
 //!   (`object::absent_interface`). The thread pool and a thread's COM apartment are real (`win`).
-//! - Windows (`UI::WindowsAndMessaging`), waitable timers and thread priorities: not yet written
-//!   for Linux. No window exists in a run, and each call answers as Windows does where there
-//!   is none or where the call fails.
+//! - Windows (`UI::WindowsAndMessaging`): real, over `win::window` (a Windows window is a
+//!   top-level X11 window there), as far as the runtime's crates name them.
+//! - Waitable timers and thread priorities: not yet written for Linux; each call answers as
+//!   Windows does where the call fails.
 //! - The shader tools (the DXC compiler and validator, Direct3D's root-signature serializer and
 //!   debug layer): not written for Linux. Their libraries are files of Windows code, which
 //!   `LoadLibraryW` does not find, as on a Windows machine without them; their interfaces
 //!   exist as names only.
+//!
+//! - Not Microsoft's bindings at all: `os_windows`, stand-ins for the standard library's
+//!   `std::os::windows` extensions (a file read at an offset, Windows' record and handle of a
+//!   file, UTF-16 names), real over this system, for the crates that call those on `std`'s types.
 //!
 //! Only what the runtime's crates name is here; a name is added when a crate needs it.
 #![cfg(not(windows))]
@@ -86,8 +99,15 @@ macro_rules! values {
     };
 }
 
+mod card;
 pub mod core;
+mod descriptors;
+mod features;
+mod formats;
 mod object;
+pub mod os_windows;
+mod swap;
+mod work;
 
 pub mod Foundation;
 pub mod Media {

@@ -115,6 +115,8 @@ pub fn enter() -> usize {
     drop(s);
     unsafe { syscall(SYS_ARCH_PRCTL, ARCH_SET_GS, at) };
     MINE.with(|m| m.set(at));
+    // A thread that runs Windows-built code can fault in it: its fault report needs a stack.
+    crate::fault::enter_thread();
     at
 }
 

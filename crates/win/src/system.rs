@@ -257,6 +257,50 @@ pub unsafe extern "win64" fn GetLogicalProcessorInformation(out: *mut ProcessorR
     1
 }
 
+/// The user's language and region from this system's own setting (`LC_ALL`, `LC_MESSAGES`,
+/// `LANG`, in that order, as "ll_RR.encoding"), as Windows names a locale ("ll-RR"). With no
+/// setting, or the "C" or "POSIX" one, the answer is Windows' own default, en-US.
+pub fn user_locale() -> (String, String) {
+    let set = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
+    locale_of(set.as_deref().unwrap_or(""))
+}
+fn locale_of(setting: &str) -> (String, String) {
+    let name = setting.split(['.', '@']).next().unwrap_or("");
+    let (language, region) = name.split_once('_').unwrap_or((name, ""));
+    let letters = |s: &str, n: std::ops::RangeInclusive<usize>| n.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphabetic());
+    if !letters(language, 2..=3) || matches!(name, "C" | "POSIX") {
+        return ("en-US".into(), "US".into());
+    }
+    let language = language.to_lowercase();
+    if letters(region, 2..=2) {
+        let region = region.to_uppercase();
+        (format!("{language}-{region}"), region)
+    } else {
+        // A language with no region said: the language alone, and no region to give (Windows'
+        // word for "the world").
+        (language, "001".into())
+    }
+}
+/// A name into the caller's buffer of 16-bit characters with its NUL: the count written, or 0
+/// and "insufficient buffer".
+unsafe fn name_out(name: &str, out: *mut u16, room: i32) -> i32 {
+    let w: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    if out.is_null() || (room as usize) < w.len() {
+        crate::fail(122);
+        return 0;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(w.as_ptr(), out, w.len()) };
+    w.len() as i32
+}
+#[no_mangle]
+pub unsafe extern "win64" fn GetUserDefaultLocaleName(out: *mut u16, room: i32) -> i32 {
+    unsafe { name_out(&user_locale().0, out, room) }
+}
+#[no_mangle]
+pub unsafe extern "win64" fn GetUserDefaultGeoName(out: *mut u16, room: i32) -> i32 {
+    unsafe { name_out(&user_locale().1, out, room) }
+}
+
 /// A processor feature by Windows' number: the ones every x86-64 processor has, and the ones
 /// this processor reports.
 #[no_mangle]
@@ -422,6 +466,18 @@ mod tests {
             assert_eq!(GlobalMemoryStatusEx(&mut m), 1);
             assert!(m[1] > 1 << 30 && m[2] <= m[1] && (m[0] >> 32) <= 100);
             assert_eq!((IsProcessorFeaturePresent(10), IsProcessorFeaturePresent(9999)), (1, 0));
+            // The user's locale, from the system's setting, as Windows names it.
+            assert_eq!(locale_of("fr_FR.UTF-8"), ("fr-FR".to_string(), "FR".to_string()));
+            assert_eq!(locale_of("pt_br@euro"), ("pt-BR".to_string(), "BR".to_string()));
+            assert_eq!(locale_of("de"), ("de".to_string(), "001".to_string()));
+            for none in ["", "C", "POSIX", "C.UTF-8", "12_34"] {
+                assert_eq!(locale_of(none).0, "en-US", "{none:?}");
+            }
+            let mut name = [0xffffu16; 16];
+            let n = GetUserDefaultLocaleName(name.as_mut_ptr(), 16);
+            assert!(n >= 3 && name[n as usize - 1] == 0 && String::from_utf16_lossy(&name[..n as usize - 1]) == user_locale().0);
+            assert_eq!((GetUserDefaultLocaleName(name.as_mut_ptr(), 1), crate::process::GetLastError()), (0, 122));
+            assert!(GetUserDefaultGeoName(name.as_mut_ptr(), 16) >= 3);
             // The processors: the size asked first, then the records; cores cover every
             // logical processor once, and there is a first-level data cache.
             assert_eq!(std::mem::size_of::<ProcessorRecord>(), 32);

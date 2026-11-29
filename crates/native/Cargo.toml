@@ -15,3 +15,5 @@ host.workspace = true
 mem.workspace = true
 sys.workspace = true
 gfx.workspace = true
+stream.workspace = true
+rt.workspace = true

@@ -8,6 +8,9 @@ publish.workspace = true
 host.workspace = true
 mem.workspace = true
 gfx.workspace = true
+
+# Windows' own bindings on Windows; on Linux the same names from this fork's facade.
+[target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -19,3 +22,6 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
 ] }
+
+[target.'cfg(not(windows))'.dependencies]
+facade = { path = "../facade" }

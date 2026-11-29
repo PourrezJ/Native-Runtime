@@ -18,6 +18,11 @@ const MAP_NORESERVE: i32 = 0x4000;
 const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 const FAILED: usize = usize::MAX;
 
+/// Where the address space a program may allocate ends, as Windows says it (one past
+/// GetSystemInfo's highest application address): free space is not read as reaching further,
+/// and nothing is placed past it. Linux's own end is a little above (0x7fff_ffff_f000).
+const USER_END: usize = 0x7fff_ffff_0000;
+
 pub const PAGE: usize = 0x1000;
 /// Windows' allocation line.
 pub const LINE: usize = 0x1_0000;
@@ -66,8 +71,46 @@ enum Kind {
 struct Alloc {
     size: usize,
     protect: u32,
-    pages: Vec<u32>,
+    pages: Pages,
     kind: Kind,
+}
+
+/// Each page's protection (0: reserved, not committed). A range none of whose pages was ever
+/// committed keeps no list: the runtime's memory crate reserves every free range of the address
+/// space for a moment (its fence around a card heap's placement), a hundred terabytes at a
+/// time, and a word a page for those is more memory than the machine has.
+struct Pages {
+    count: usize,
+    /// One protection a page; empty: every page 0.
+    each: Vec<u32>,
+}
+
+impl Pages {
+    fn reserved(count: usize) -> Pages {
+        Pages { count, each: Vec::new() }
+    }
+    fn all(count: usize, protect: u32) -> Pages {
+        Pages { count, each: vec![protect; count] }
+    }
+    fn at(&self, i: usize) -> u32 {
+        self.each.get(i).copied().unwrap_or(0)
+    }
+    fn fill(&mut self, pages: std::ops::Range<usize>, protect: u32) {
+        if self.each.is_empty() {
+            if protect == 0 {
+                return;
+            }
+            self.each = vec![0; self.count];
+        }
+        self.each[pages].fill(protect);
+    }
+    /// How many pages from `i` on have page `i`'s protection.
+    fn run(&self, i: usize) -> usize {
+        if self.each.is_empty() { self.count - i } else { self.each[i..].iter().take_while(|&&p| p == self.each[i]).count() }
+    }
+    fn any_reserved(&self, pages: std::ops::Range<usize>) -> bool {
+        self.each.is_empty() || self.each[pages].iter().any(|&p| p == 0)
+    }
 }
 
 static TABLE: Mutex<BTreeMap<usize, Alloc>> = Mutex::new(BTreeMap::new());
@@ -183,7 +226,7 @@ unsafe fn alloc(t: &mut BTreeMap<usize, Alloc>, addr: usize, size: usize, kind: 
             crate::fail(crate::ERROR_INVALID_ADDRESS);
             return 0;
         }
-        t.insert(base, Alloc { size: len, protect, pages: vec![0; len / PAGE], kind: Kind::Private });
+        t.insert(base, Alloc { size: len, protect, pages: Pages::reserved(len / PAGE), kind: Kind::Private });
         (base, base, len)
     } else {
         let base = inside.unwrap();
@@ -201,13 +244,19 @@ unsafe fn alloc(t: &mut BTreeMap<usize, Alloc>, addr: usize, size: usize, kind: 
             return 0;
         }
         let a = t.get_mut(&base).unwrap();
-        a.pages[(from - base) / PAGE..(from - base + len) / PAGE].fill(protect);
+        a.pages.fill((from - base) / PAGE..(from - base + len) / PAGE, protect);
     }
     from
 }
 
+/// VirtualFree: a release of a whole allocation, a decommit of pages, and the two placeholder
+/// forms (a placeholder cut in pieces, pieces joined into one: `placeholder_free`), which the
+/// game uses on the placeholders it reserves.
 #[no_mangle]
 pub unsafe extern "win64" fn VirtualFree(addr: usize, size: usize, kind: u32) -> i32 {
+    if kind == MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER || kind == MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS {
+        return unsafe { placeholder_free(addr, size, kind) } as i32;
+    }
     let mut t = TABLE.lock().unwrap();
     let Some(base) = containing(&t, addr).map(|(b, _)| b) else {
         crate::fail(crate::ERROR_INVALID_ADDRESS);
@@ -217,6 +266,7 @@ pub unsafe extern "win64" fn VirtualFree(addr: usize, size: usize, kind: u32) ->
         MEM_RELEASE if addr == base && size == 0 => {
             let a = t.remove(&base).unwrap();
             unsafe { munmap(base as *mut c_void, a.size) };
+            released(base, a.size);
             1
         }
         MEM_DECOMMIT => {
@@ -230,7 +280,7 @@ pub unsafe extern "win64" fn VirtualFree(addr: usize, size: usize, kind: u32) ->
             }
             // Mapped again in place: the pages go back to the system and read zero at the next commit.
             unsafe { mmap(from as *mut c_void, len, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) };
-            a.pages[(from - base) / PAGE..(from - base + len) / PAGE].fill(0);
+            a.pages.fill((from - base) / PAGE..(from - base + len) / PAGE, 0);
             1
         }
         _ => {
@@ -254,8 +304,8 @@ pub unsafe extern "win64" fn VirtualProtect(addr: usize, size: usize, protect: u
     let a = t.get_mut(&base).unwrap();
     let from = addr & !(PAGE - 1);
     let len = (addr + size - from).next_multiple_of(PAGE).max(PAGE);
-    let range = (from - base) / PAGE..((from - base + len) / PAGE).min(a.pages.len());
-    if from + len > base + a.size || a.pages[range.clone()].iter().any(|&p| p == 0) {
+    let range = (from - base) / PAGE..((from - base + len) / PAGE).min(a.pages.count);
+    if from + len > base + a.size || a.pages.any_reserved(range.clone()) {
         // Past the allocation, or a page that is only reserved.
         crate::fail(crate::ERROR_INVALID_ADDRESS);
         return 0;
@@ -265,9 +315,9 @@ pub unsafe extern "win64" fn VirtualProtect(addr: usize, size: usize, protect: u
         return 0;
     }
     if !old.is_null() {
-        unsafe { *old = a.pages[range.start] };
+        unsafe { *old = a.pages.at(range.start) };
     }
-    a.pages[range].fill(protect);
+    a.pages.fill(range, protect);
     1
 }
 
@@ -284,7 +334,7 @@ pub struct Requirements {
 /// between this system's mappings and ours.
 fn find(t: &BTreeMap<usize, Alloc>, size: usize, r: Requirements) -> Option<usize> {
     let align = if r.alignment == 0 { LINE } else { r.alignment };
-    let (lowest, highest) = (r.lowest.max(LINE), if r.highest_end == 0 { 1 << 47 } else { r.highest_end + 1 });
+    let (lowest, highest) = (r.lowest.max(LINE), if r.highest_end == 0 { USER_END } else { (r.highest_end + 1).min(USER_END) });
     let mut taken: Vec<(usize, usize)> = system_maps().iter().map(|m| (m.0, m.1)).chain(t.iter().map(|(b, a)| (*b, b + a.size))).collect();
     taken.sort();
     let mut at = lowest.next_multiple_of(align);
@@ -343,7 +393,7 @@ pub unsafe fn virtual_alloc2(addr: usize, size: usize, kind: u32, protect: u32, 
 pub unsafe fn placeholder_free(addr: usize, size: usize, kind: u32) -> bool {
     let mut t = TABLE.lock().unwrap();
     let whole = |a: &Alloc| a.kind == Kind::Placeholder;
-    let made = |size: usize| Alloc { size, protect: PAGE_NOACCESS, pages: vec![0; size / PAGE], kind: Kind::Placeholder };
+    let made = |size: usize| Alloc { size, protect: PAGE_NOACCESS, pages: Pages::reserved(size / PAGE), kind: Kind::Placeholder };
     let ok = if kind == MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER {
         match containing(&t, addr).map(|(b, a)| (b, a.size, whole(a))) {
             Some((base, len, true)) if size != 0 && addr % PAGE == 0 && size % PAGE == 0 && addr + size <= base + len && (addr, size) != (base, len) => {
@@ -414,8 +464,73 @@ pub unsafe fn map_view(fd: i32, offset: u64, len: usize, at: usize, protect: u32
         crate::fail(crate::ERROR_INVALID_ADDRESS);
         return 0;
     }
-    t.insert(base, Alloc { size: len, protect, pages: vec![protect; len / PAGE], kind: Kind::View });
+    t.insert(base, Alloc { size: len, protect, pages: Pages::all(len / PAGE, protect), kind: Kind::View });
     base
+}
+
+thread_local! {
+    /// The ranges this thread released last with VirtualFree, one right after another, as one
+    /// range: (start, end); (0, 0): none, or already taken by `held_for_mapping`.
+    static RELEASED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// A release by this thread, noted for `held_for_mapping`: a range released right after the
+/// one before it (a caller freeing a range piece by piece) makes one range with it.
+fn released(base: usize, size: usize) {
+    RELEASED.with(|r| {
+        let (start, end) = r.get();
+        r.set(if base == end && start != 0 { (start, base + size) } else { (base, base + size) });
+    });
+}
+
+/// A range for a mapping that someone else makes: the card's driver, asked to map the card's
+/// memory at an address (Vulkan's placed mappings). `len` bytes (whole pages) within `r` are
+/// reserved; in the table the range reads as a view (mapped, committed, readable and
+/// writable), which it is once the caller has mapped over it. The caller maps at once, and
+/// ends with `unmap_view` (after putting a reservation of its own kind back over the range, or
+/// with the mapping still there: either way the range is unmapped whole). The range's
+/// address, or 0.
+///
+/// Which range. On Windows a driver that maps a heap asks the system for any address, and the
+/// runtime's memory crate, which needs the heap at an address of its own, frees that place
+/// just before it makes the heap and reserves every other free range of the heap's size
+/// around the call (its fence). Linux has this function instead of that guess, so the place
+/// is taken where the caller left it:
+/// - first, the start of the range the calling thread released last with VirtualFree (pieces
+///   released one right after another count as one range), when `len` bytes fit in it, it is
+///   within `r` and it is still free. That is the place the memory crate has just freed for
+///   the heap; it is taken once, and a later call does not see it again.
+/// - else the lowest free range within `r` that fits, from 256 MiB up as `VirtualAlloc` gives
+///   any address, and below that only when nothing above is free. Under a fence that is the
+///   hole left in it; with no fence it is where Windows too puts an allocation first: low.
+pub unsafe fn held_for_mapping(len: usize, r: Requirements) -> usize {
+    let mut t = TABLE.lock().unwrap();
+    let align = if r.alignment == 0 { LINE } else { r.alignment };
+    let (start, end) = RELEASED.with(|x| x.get());
+    let fits = start != 0 && start + len <= end && start % align == 0 && start >= r.lowest && (r.highest_end == 0 || start + len - 1 <= r.highest_end);
+    let at = if fits && unsafe { reserve(start, len) } == start {
+        RELEASED.with(|x| x.set((0, 0)));
+        start
+    } else {
+        let Some(at) = find(&t, len, Requirements { lowest: r.lowest.max(0x1000_0000), ..r }).or_else(|| find(&t, len, r)) else {
+            crate::fail(8); // not enough address space within the bounds
+            return 0;
+        };
+        if unsafe { reserve(at, len) } != at {
+            crate::fail(crate::ERROR_INVALID_ADDRESS);
+            return 0;
+        }
+        at
+    };
+    const PAGE_READWRITE: u32 = 4;
+    t.insert(at, Alloc { size: len, protect: PAGE_READWRITE, pages: Pages::all(len / PAGE, PAGE_READWRITE), kind: Kind::View });
+    at
+}
+
+/// The allocation that starts at `base`: its size; None when no allocation of ours starts
+/// there (Windows' own question is VirtualQuery's AllocationBase and a walk of its regions).
+pub fn allocation_size(base: usize) -> Option<usize> {
+    TABLE.lock().unwrap().get(&base).map(|a| a.size)
 }
 
 /// A view unmapped. `preserve`: its range becomes a placeholder again; else it is free.
@@ -427,7 +542,7 @@ pub unsafe fn unmap_view(at: usize, preserve: bool) -> bool {
     };
     if preserve {
         unsafe { mmap(at as *mut c_void, len, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) };
-        t.insert(at, Alloc { size: len, protect: PAGE_NOACCESS, pages: vec![0; len / PAGE], kind: Kind::Placeholder });
+        t.insert(at, Alloc { size: len, protect: PAGE_NOACCESS, pages: Pages::reserved(len / PAGE), kind: Kind::Placeholder });
     } else {
         unsafe { munmap(at as *mut c_void, len) };
         t.remove(&at);
@@ -481,18 +596,20 @@ pub unsafe extern "win64" fn VirtualQuery(addr: usize, info: *mut Info, len: usi
     let out = if let Some((base, a)) = containing(&t, page) {
         // The run of pages in one state and protection, from the asked page on.
         let i = (page - base) / PAGE;
-        let n = a.pages[i..].iter().take_while(|&&p| p == a.pages[i]).count();
-        let committed = a.pages[i] != 0;
-        Info { base: page, alloc_base: base, alloc_protect: a.protect, partition: 0, size: n * PAGE, state: if committed { MEM_COMMIT } else { MEM_RESERVE }, protect: a.pages[i], kind: if a.kind == Kind::View { MEM_MAPPED } else { MEM_PRIVATE } }
+        let n = a.pages.run(i);
+        let committed = a.pages.at(i) != 0;
+        Info { base: page, alloc_base: base, alloc_protect: a.protect, partition: 0, size: n * PAGE, state: if committed { MEM_COMMIT } else { MEM_RESERVE }, protect: a.pages.at(i), kind: if a.kind == Kind::View { MEM_MAPPED } else { MEM_PRIVATE } }
     } else {
         let maps = system_maps();
         let ours_after = t.range(page..).next().map(|(b, _)| *b);
         match maps.iter().find(|m| m.0 <= page && page < m.1) {
             // The program's own memory: committed, as an image's is.
             Some(&(start, end, protect)) => Info { base: page, alloc_base: start, alloc_protect: protect, partition: 0, size: end - page, state: MEM_COMMIT, protect, kind: MEM_IMAGE },
-            // Free up to whatever comes next, ours or the system's (Windows' user space ends at 2^47).
+            // Free up to whatever comes next, ours or the system's, or the end of what a
+            // program may allocate: a caller that reserves a whole free range (the memory
+            // crate's fence) is given one Linux can reserve.
             None => {
-                let next = maps.iter().map(|m| m.0).filter(|&s| s > page).min().into_iter().chain(ours_after).min().unwrap_or(1 << 47);
+                let next = maps.iter().map(|m| m.0).filter(|&s| s > page).min().into_iter().chain(ours_after).min().unwrap_or(USER_END).min(USER_END.max(page + PAGE));
                 Info { base: page, alloc_base: 0, alloc_protect: 0, partition: 0, size: next.saturating_sub(page).max(PAGE), state: MEM_FREE, protect: PAGE_NOACCESS, kind: 0 }
             }
         }
@@ -581,6 +698,77 @@ mod tests {
             assert_eq!((me.state, me.kind), (MEM_COMMIT, MEM_IMAGE));
             assert!(me.protect == 0x20 || me.protect == 0x40);
             assert_eq!(VirtualAlloc(0, 0x1000, MEM_COMMIT, 0x33), 0, "no such protection");
+        }
+    }
+
+    #[test]
+    fn a_reservation_of_terabytes_keeps_no_list_and_a_range_is_held_for_anothers_mapping() {
+        unsafe {
+            // As the memory crate's fence reserves a free range: 16 TiB, only reserved, read as
+            // one reserved run, released whole. (A list of its pages would be 16 GiB.)
+            let (at, len) = (0x5700_0000_0000usize, 16usize << 40);
+            assert_eq!(VirtualAlloc(at, len, MEM_RESERVE, PAGE_NOACCESS), at);
+            let i = ask(at + (8 << 40));
+            assert_eq!((i.alloc_base, i.size, i.state), (at, 8 << 40, MEM_RESERVE));
+            assert_eq!(VirtualProtect(at, PAGE, 0x04, std::ptr::null_mut()), 0, "a page only reserved");
+            assert_eq!(allocation_size(at), Some(len));
+            assert_eq!(VirtualFree(at, 0, MEM_RELEASE), 1);
+            assert_eq!((ask(at).state, allocation_size(at)), (MEM_FREE, None));
+
+            // A range held for a mapping made by someone else: the lowest free range of the
+            // bounds that fits exactly, so with the range before it taken it is the next one.
+            let window = Requirements { lowest: 0x5701_0000_0000, highest_end: 0x5701_0fff_ffff, alignment: 0 };
+            assert_eq!(VirtualAlloc(window.lowest, 4 * LINE, MEM_RESERVE, PAGE_NOACCESS), window.lowest);
+            let held = held_for_mapping(2 * LINE, window);
+            assert_eq!(held, window.lowest + 4 * LINE);
+            let i = ask(held);
+            assert_eq!((i.alloc_base, i.size, i.state, i.kind, i.protect), (held, 2 * LINE, MEM_COMMIT, MEM_MAPPED, 0x04));
+            // What stands in for the other's mapping here: plain memory put over the range.
+            assert_eq!(mmap(held as *mut c_void, 2 * LINE, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) as usize, held);
+            *(held as *mut u64) = 9;
+            assert!(unmap_view(held, false));
+            assert_eq!(ask(held).state, MEM_FREE);
+            // No room within the bounds: refused, error 8.
+            assert_eq!((held_for_mapping(1 << 30, window), crate::process::GetLastError()), (0, 8));
+            assert_eq!(VirtualFree(window.lowest, 0, MEM_RELEASE), 1);
+
+            // The last free range of the address space ends where Windows says a program's
+            // space ends, and can be reserved whole, as the fence reserves it.
+            let mut si = [0u8; 48];
+            crate::system::GetNativeSystemInfo(&mut si);
+            let top = usize::from_le_bytes(si[16..24].try_into().unwrap());
+            let last = ask(top - LINE);
+            if last.state == MEM_FREE {
+                assert_eq!(last.base + last.size, top + 1, "free space ends with the application's addresses");
+                let from = ask(top - (1 << 30));
+                if from.state == MEM_FREE && from.base + from.size == top + 1 {
+                    let lo = from.base.next_multiple_of(LINE);
+                    assert_eq!(VirtualAlloc(lo, top + 1 - lo, MEM_RESERVE, PAGE_NOACCESS), lo, "the top of the address space is reserved whole");
+                    assert_eq!(VirtualFree(lo, 0, MEM_RELEASE), 1);
+                }
+            }
+
+            // The place this thread has just released comes before the lowest: here three
+            // pieces released one after another, with a free sliver before them that is lower
+            // (as the memory crate's pool has one before it). Taken once: the next call is
+            // given the lowest range again.
+            let wide = Requirements { lowest: 0x5701_0000_0000, highest_end: 0x5701_ffff_ffff, alignment: 0 };
+            let place = wide.lowest + 16 * LINE;
+            for i in 0..3 {
+                assert_eq!(VirtualAlloc(place + i * 2 * LINE, 2 * LINE, MEM_RESERVE, PAGE_NOACCESS), place + i * 2 * LINE);
+            }
+            for i in 0..3 {
+                assert_eq!(VirtualFree(place + i * 2 * LINE, 0, MEM_RELEASE), 1);
+            }
+            let (first, second) = (held_for_mapping(6 * LINE, wide), held_for_mapping(6 * LINE, wide));
+            assert_eq!((first, second), (place, wide.lowest));
+            assert!(unmap_view(first, false) && unmap_view(second, false));
+            // A release that the range asked for does not fit in is no place for it.
+            assert_eq!(VirtualAlloc(place, LINE, MEM_RESERVE, PAGE_NOACCESS), place);
+            assert_eq!(VirtualFree(place, 0, MEM_RELEASE), 1);
+            let lowest = held_for_mapping(2 * LINE, wide);
+            assert_eq!(lowest, wide.lowest);
+            assert!(unmap_view(lowest, false));
         }
     }
 

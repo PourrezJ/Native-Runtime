@@ -7,7 +7,7 @@
 
 use crate::core::*;
 use crate::Win32::Foundation::*;
-use crate::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+use crate::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2};
 use crate::Win32::Graphics::Direct3D12::*;
 use crate::Win32::Graphics::Dxgi::*;
 use crate::Win32::System::Diagnostics::Debug::*;
@@ -17,6 +17,8 @@ use crate::Win32::System::Threading::*;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+
+mod graphics;
 
 const PAGE: usize = 0x1000;
 const LINE: usize = 0x1_0000;
@@ -315,41 +317,516 @@ fn a_com_reference_counts_through_the_objects_own_table() {
     assert_eq!(read(), (0, 1), "the last reference destroys it, once");
 }
 
+/// The process's device, as the runtime asks for it: on the default adapter.
+fn device() -> ID3D12Device {
+    let mut d: Option<ID3D12Device> = None;
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut d) }.unwrap();
+    d.unwrap()
+}
+
+/// A buffer's description as Direct3D asks one.
+fn buffer_of(width: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: width, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: flags, ..Default::default() }
+}
+
+/// A buffer with memory of its own in a heap of type `ty`.
+unsafe fn committed(dev: &ID3D12Device, ty: D3D12_HEAP_TYPE, width: u64) -> ID3D12Resource {
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buffer_of(width, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+    r.unwrap()
+}
+
+/// Whether the card reads, in `from`'s first `len` bytes, the pattern `written` put there
+/// through the processor's address: the card copies them into a read-back buffer, which is
+/// then mapped and compared with the pattern (not with the source's own mapping: reading card
+/// memory back through a write-combined mapping takes seconds a megabyte). The copy is
+/// recorded with `vk::Card::run` on the Vulkan buffers behind the two Direct3D resources, so
+/// these tests of memory stand apart from command lists (which `graphics` proves).
+unsafe fn the_card_reads(dev: &ID3D12Device, from: &ID3D12Resource, len: usize) -> bool {
+    unsafe {
+        let back = committed(dev, D3D12_HEAP_TYPE_READBACK, len as u64);
+        let (src, dst) = (from.buffer().unwrap().raw(), back.buffer().unwrap().raw());
+        let card = dev.card();
+        card.run(|list| card.device.cmd_copy_buffer(list, src, dst, &[vk::ash::vk::BufferCopy { src_offset: 0, dst_offset: 0, size: len as u64 }])).unwrap();
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).unwrap();
+        let same = std::slice::from_raw_parts(p as *const u8, len).iter().enumerate().all(|(i, &b)| b == pattern(i));
+        back.Unmap(0, None);
+        same
+    }
+}
+
+/// The test pattern's byte `i`: no two pages alike, no page of one value.
+fn pattern(i: usize) -> u8 {
+    (i * 29 + i / 4096) as u8
+}
+
+/// The pattern written over `len` bytes at `at`.
+unsafe fn written(at: *mut u8, len: usize) {
+    for (i, b) in unsafe { std::slice::from_raw_parts_mut(at, len) }.iter_mut().enumerate() {
+        *b = pattern(i);
+    }
+}
+
+#[test]
+fn a_device_is_made_over_the_process_one_card_and_dxgi_describes_it() {
+    unsafe {
+        // One device for the process, however often and through whichever adapter it is asked.
+        let dev = device();
+        let card = dev.card().clone();
+        assert!(device() == dev && std::sync::Arc::ptr_eq(device().card(), &card), "the same device over the same card");
+        assert!(dev.cast::<ID3D12Device10>().is_ok() && dev.cast::<ID3D12Device14>().is_ok());
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let adapter = factory.EnumAdapters(0).unwrap();
+        assert_eq!(factory.EnumAdapters(1).unwrap_err().code(), DXGI_ERROR_NOT_FOUND, "one card, one adapter");
+        assert_eq!(factory.EnumAdapters1(1).unwrap_err().code(), DXGI_ERROR_NOT_FOUND);
+        let mut through: Option<ID3D12Device3> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut through).unwrap();
+        assert!(through.unwrap().cast::<ID3D12Device>().unwrap() == dev);
+        // Not an adapter; a level no card is read as reaching; an interface a device has not.
+        let mut none: Option<ID3D12Device> = None;
+        assert_eq!(D3D12CreateDevice(&factory, D3D_FEATURE_LEVEL_11_0, &mut none).unwrap_err().code(), E_INVALIDARG);
+        let e = D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_2, &mut none).unwrap_err();
+        assert_eq!(e.code(), HRESULT(0x887A_0004u32 as i32), "{e}");
+        let mut no_heap: Option<ID3D12Heap> = None;
+        assert_eq!(D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut no_heap).unwrap_err().code(), E_NOINTERFACE);
+        assert!(none.is_none() && no_heap.is_none());
+
+        // The adapter is the card: its name, its identifiers, its memory.
+        let (d, d1) = (adapter.GetDesc().unwrap(), factory.EnumAdapters1(0).unwrap().GetDesc1().unwrap());
+        let name = String::from_utf16_lossy(&d.Description[..d.Description.iter().position(|&c| c == 0).unwrap()]);
+        assert_eq!((name.as_str(), d.VendorId, d.DeviceId), (card.name(), card.facts().vendor_id, card.facts().device_id));
+        assert_eq!((d1.Description, d1.AdapterLuid, d1.Flags & 2 != 0), (d.Description, d.AdapterLuid, card.facts().software));
+        assert!(d.DedicatedVideoMemory + d.SharedSystemMemory > 0 && (d.DedicatedVideoMemory > 0) == card.facts().discrete, "{} + {}", d.DedicatedVideoMemory, d.SharedSystemMemory);
+        // Found again by the identifier the device gives, and by no other.
+        let luid = dev.GetAdapterLuid();
+        assert!(luid == d.AdapterLuid && luid != LUID::default());
+        let again: IDXGIAdapter3 = factory.EnumAdapterByLuid(luid).unwrap();
+        assert_eq!(factory.EnumAdapterByLuid::<IDXGIAdapter3>(LUID { LowPart: luid.LowPart ^ 1, HighPart: luid.HighPart }).unwrap_err().code(), DXGI_ERROR_NOT_FOUND);
+        // A software adapter only when the card opened is a software renderer.
+        let warp = factory.EnumWarpAdapter::<IDXGIAdapter>();
+        assert_eq!(warp.is_ok(), card.facts().software, "{:?}", warp.err().map(|e| e.to_string()));
+
+        // The memory budget is read: this process's budget and use of the card's own memory
+        // and of the system memory it reaches.
+        let (mut local, mut other) = (DXGI_QUERY_VIDEO_MEMORY_INFO::default(), DXGI_QUERY_VIDEO_MEMORY_INFO::default());
+        again.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local).unwrap();
+        again.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut other).unwrap();
+        assert!(local.Budget > 0 && (other.Budget > 0) == card.budget().iter().any(|h| !h.device_local), "{local:?} {other:?}");
+        assert_eq!((local.AvailableForReservation, local.CurrentReservation), (0, 0));
+        // A heap made shows in the use (the driver's own count, or ours where it has none).
+        let mut heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: 64 << 20, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS }, &mut heap).unwrap();
+        let mut with = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        again.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut with).unwrap();
+        eprintln!("{name}: local budget {} MiB, in use {} MiB, {} MiB with a 64 MiB heap more; non-local budget {} MiB, in use {} MiB", local.Budget >> 20, local.CurrentUsage >> 20, with.CurrentUsage >> 20, other.Budget >> 20, other.CurrentUsage >> 20);
+        assert_eq!(again.QueryVideoMemoryInfo(1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local).unwrap_err().code(), E_INVALIDARG);
+        assert_eq!(again.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP(7), &mut local).unwrap_err().code(), E_INVALIDARG);
+        // A budget event is taken and numbered (nothing signals it yet, as its text says).
+        let event = CreateEventW(None, false, false, None).unwrap();
+        assert_eq!((again.RegisterVideoMemoryBudgetChangeNotificationEvent(event).unwrap(), again.RegisterVideoMemoryBudgetChangeNotificationEvent(event).unwrap()), (1, 2));
+        assert_eq!(again.RegisterVideoMemoryBudgetChangeNotificationEvent(HANDLE::default()).unwrap_err().code(), E_INVALIDARG);
+        assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
+        CloseHandle(event).unwrap();
+        // What DXGI does with a window is not yet written.
+        assert_eq!(adapter.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_err().code(), E_NOTIMPL);
+    }
+}
+
+#[test]
+fn the_cards_features_are_answered_from_vulkan_or_said_absent() {
+    unsafe {
+        let dev = device();
+        let f = dev.card().facts().clone();
+        unsafe fn ask<T: Default>(dev: &ID3D12Device, feature: D3D12_FEATURE) -> Result<T> {
+            let mut t = T::default();
+            unsafe { dev.CheckFeatureSupport(feature, &mut t as *mut T as _, size_of::<T>() as u32) }.map(|()| t)
+        }
+        // Each field with a Vulkan counterpart says what Vulkan says.
+        let o: D3D12_FEATURE_DATA_D3D12_OPTIONS = ask(&dev, D3D12_FEATURE_D3D12_OPTIONS).unwrap();
+        assert_eq!((o.OutputMergerLogicOp.as_bool(), o.TypedUAVLoadAdditionalFormats.as_bool()), (f.core.logic_op == 1, f.core.shader_storage_image_extended_formats == 1));
+        assert_eq!(o.ResourceBindingTier.0, if f.descriptor_indexing && f.max_update_after_bind_descriptors >= 1_000_000 { 3 } else { 1 });
+        // What has no mapping yet reads absent, never a guess.
+        assert_eq!((o.TiledResourcesTier.0, o.ConservativeRasterizationTier.0, o.ROVsSupported.as_bool(), o.MaxGPUVirtualAddressBitsPerResource), (0, 0, false, 0));
+        let o1: D3D12_FEATURE_DATA_D3D12_OPTIONS1 = ask(&dev, D3D12_FEATURE_D3D12_OPTIONS1).unwrap();
+        assert_eq!((o1.Int64ShaderOps.as_bool(), o1.TotalLaneCount), (f.core.shader_int64 == 1, 0));
+        assert!(o1.WaveLaneCountMin <= o1.WaveLaneCountMax && (!o1.WaveOps.as_bool() || o1.WaveLaneCountMin > 0));
+        let o5: D3D12_FEATURE_DATA_D3D12_OPTIONS5 = ask(&dev, D3D12_FEATURE_D3D12_OPTIONS5).unwrap();
+        assert_eq!(o5.RaytracingTier.0 >= 11, f.acceleration_structure && f.ray_tracing_pipeline && f.trace_rays_indirect && f.ray_query);
+        let o7: D3D12_FEATURE_DATA_D3D12_OPTIONS7 = ask(&dev, D3D12_FEATURE_D3D12_OPTIONS7).unwrap();
+        assert_eq!((o7.MeshShaderTier.0 == 10, o7.SamplerFeedbackTier.0), (f.mesh_shader && f.task_shader, 0));
+        let o12: D3D12_FEATURE_DATA_D3D12_OPTIONS12 = ask(&dev, D3D12_FEATURE_D3D12_OPTIONS12).unwrap();
+        assert_eq!((o12.EnhancedBarriersSupported.as_bool(), o12.RelaxedFormatCastingSupported.as_bool()), (f.synchronization2, false));
+        let o13: D3D12_FEATURE_DATA_D3D12_OPTIONS13 = ask(&dev, D3D12_FEATURE_D3D12_OPTIONS13).unwrap();
+        assert!(o13.UnrestrictedBufferTextureCopyPitchSupported.as_bool() && !o13.AlphaBlendFactorSupported.as_bool());
+        let o16: D3D12_FEATURE_DATA_D3D12_OPTIONS16 = ask(&dev, D3D12_FEATURE_D3D12_OPTIONS16).unwrap();
+        // A GPU upload heap is said to be there exactly when one can be made.
+        let mut heap: Option<ID3D12Heap> = None;
+        let made = dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: 1 << 20, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() }, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS }, &mut heap);
+        assert_eq!(o16.GPUUploadHeapSupported.as_bool(), made.is_ok(), "{:?}", made.err().map(|e| e.to_string()));
+        assert!(made.is_ok() || made.unwrap_err().code() == E_INVALIDARG);
+        eprintln!(
+            "{}: binding tier {}, typed UAV loads {}, waves {} ({}..{} lanes), int64 {}, ray tracing tier {}, mesh tier {}, enhanced barriers {}, GPU upload heaps {}",
+            dev.card().name(), o.ResourceBindingTier.0, o.TypedUAVLoadAdditionalFormats.as_bool(), o1.WaveOps.as_bool(), o1.WaveLaneCountMin, o1.WaveLaneCountMax, o1.Int64ShaderOps.as_bool(), o5.RaytracingTier.0, o7.MeshShaderTier.0, o12.EnhancedBarriersSupported.as_bool(), o16.GPUUploadHeapSupported.as_bool()
+        );
+
+        // The three promises (`features`): the shader model and the root signature version
+        // are the lower of what is asked and what the card's Vulkan allows the later work;
+        // the shader-visible heaps' sizes come from the card's descriptor limits.
+        let indexed = f.descriptor_indexing && f.max_update_after_bind_descriptors >= 1_000_000;
+        let promised = if indexed && f.api_version >= vk::ash::vk::API_VERSION_1_3 { 0x66 } else if f.api_version >= vk::ash::vk::API_VERSION_1_1 { 0x60 } else { 0x51 };
+        for (asked, answered) in [(D3D_SHADER_MODEL_6_8.0, promised), (D3D_SHADER_MODEL_6_6.0, promised), (0x60, promised.min(0x60)), (0x51, 0x51)] {
+            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL(asked) };
+            dev.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &mut model as *mut _ as _, size_of_val(&model) as u32).unwrap();
+            assert_eq!(model.HighestShaderModel.0, answered, "asked {asked:#x}");
+        }
+        for (asked, answered) in [(D3D_ROOT_SIGNATURE_VERSION_1_2, D3D_ROOT_SIGNATURE_VERSION_1_1), (D3D_ROOT_SIGNATURE_VERSION_1_1, D3D_ROOT_SIGNATURE_VERSION_1_1), (D3D_ROOT_SIGNATURE_VERSION_1_0, D3D_ROOT_SIGNATURE_VERSION_1_0)] {
+            let mut root = D3D12_FEATURE_DATA_ROOT_SIGNATURE { HighestVersion: asked };
+            dev.CheckFeatureSupport(D3D12_FEATURE_ROOT_SIGNATURE, &mut root as *mut _ as _, size_of_val(&root) as u32).unwrap();
+            assert_eq!(root.HighestVersion, answered);
+        }
+        let o19: D3D12_FEATURE_DATA_D3D12_OPTIONS19 = ask(&dev, D3D12_FEATURE_D3D12_OPTIONS19).unwrap();
+        let least = f.max_set_sampled_images.min(f.max_set_storage_images).min(f.max_set_uniform_buffers).min(f.max_set_storage_buffers).min(f.max_update_after_bind_descriptors / 4);
+        assert_eq!((o19.MaxViewDescriptorHeapSize, o19.MaxSamplerDescriptorHeapSize), if f.descriptor_indexing { (least, f.max_set_samplers.min(2048)) } else { (0, 0) });
+        assert_eq!((o19.MaxSamplerDescriptorHeapSizeWithStaticSamplers, o19.RasterizerDesc2Supported.as_bool()), (o19.MaxSamplerDescriptorHeapSize, false));
+        // A shader-visible heap is made up to those sizes and refused past them.
+        let visible = |ty, n| dev.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC { Type: ty, NumDescriptors: n, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 });
+        if o19.MaxSamplerDescriptorHeapSize > 0 {
+            assert!(visible(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, o19.MaxSamplerDescriptorHeapSize).is_ok());
+        }
+        assert_eq!(visible(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, o19.MaxSamplerDescriptorHeapSize + 1).unwrap_err().code(), E_INVALIDARG);
+        if o19.MaxViewDescriptorHeapSize < u32::MAX {
+            assert_eq!(visible(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, o19.MaxViewDescriptorHeapSize + 1).unwrap_err().code(), E_INVALIDARG);
+        }
+        eprintln!("{}: shader model promised {promised:#x}, view heap {} slots, sampler heap {} slots", dev.card().name(), o19.MaxViewDescriptorHeapSize, o19.MaxSamplerDescriptorHeapSize);
+
+        // A format's support is what Vulkan says of its counterpart, in Direct3D's bits.
+        let support = |format: i32| {
+            let mut s = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: Common::DXGI_FORMAT(format), ..Default::default() };
+            dev.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &mut s as *mut _ as _, size_of_val(&s) as u32).map(|()| (s.Support1.0, s.Support2.0))
+        };
+        let features = |format| dev.card().format_properties(format).optimal_tiling_features;
+        use vk::ash::vk::{Format as V, FormatFeatureFlags as F};
+        let (rgba, _) = support(28).unwrap();
+        // Every Vulkan card samples, filters, renders to and blends R8G8B8A8_UNORM (the specification's required formats).
+        assert_eq!(rgba & (0x20 | 0x100 | 0x200 | 0x1000 | 0x4000 | 0x8000 | 0x10_0000), 0x20 | 0x100 | 0x200 | 0x1000 | 0x4000 | 0x8000 | 0x10_0000, "{rgba:#x}");
+        assert_eq!(rgba & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL.0, 0);
+        assert_eq!(rgba & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0, features(V::R8G8B8A8_UNORM).contains(F::STORAGE_IMAGE));
+        let (d32, _) = support(40).unwrap();
+        assert_eq!((d32 & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL.0 != 0, d32 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0), (features(V::D32_SFLOAT).contains(F::DEPTH_STENCIL_ATTACHMENT), 0));
+        // The typeless form of a depth family is no target itself; D24S8 is supported only where the card has it.
+        assert_eq!(support(19).unwrap().0 & (D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL.0 | D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0), 0);
+        assert_eq!(support(45).unwrap().0 & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL.0 != 0, features(V::D24_UNORM_S8_UINT).contains(F::DEPTH_STENCIL_ATTACHMENT));
+        assert_eq!(support(71).unwrap().0 & 0x20 != 0, f.core.texture_compression_bc == 1, "BC1 as a texture where the card has BC");
+        let (r32u, r32u2) = support(42).unwrap();
+        assert_eq!((r32u & 0x4, r32u2 & 0x40 != 0), (0x4, features(V::R32_UINT).contains(F::STORAGE_IMAGE)), "R32_UINT: an index format, and read as storage where it is storage");
+        // A format's planes; and a format the table has not says so and leaves the structure alone.
+        let planes = |format: i32| {
+            let mut i = D3D12_FEATURE_DATA_FORMAT_INFO { Format: Common::DXGI_FORMAT(format), PlaneCount: 99 };
+            dev.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &mut i as *mut _ as _, size_of_val(&i) as u32).map(|()| i.PlaneCount).map_err(|e| (e.code(), i.PlaneCount))
+        };
+        assert_eq!((planes(28), planes(20), planes(44), planes(40), planes(71)), (Ok(1), Ok(2), Ok(2), Ok(1), Ok(1)));
+        assert_eq!(planes(88), Err((E_NOTIMPL, 99)));
+        let e = support(88).unwrap_err();
+        assert_eq!((e.code(), e.message()), (E_NOTIMPL, "CheckFeatureSupport: DXGI format 88 is not in the table of formats written over Vulkan".to_string()));
+        // What Vulkan cannot say answers by name and leaves the structure alone.
+        let mut room = [0u8; 8];
+        let e = dev.CheckFeatureSupport(D3D12_FEATURE(6), room.as_mut_ptr() as _, 8).unwrap_err();
+        assert_eq!((e.code(), e.message(), room), (E_NOTIMPL, "ID3D12Device::CheckFeatureSupport of the card's address bits is not yet written over Vulkan".to_string(), [0u8; 8]));
+        // A feature not known here, a structure of another size, no structure: E_INVALIDARG, as Direct3D.
+        let mut o16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        assert_eq!(dev.CheckFeatureSupport(D3D12_FEATURE(2), &mut o16 as *mut _ as _, 8).unwrap_err().code(), E_INVALIDARG);
+        assert_eq!(dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &mut o16 as *mut _ as _, 4).unwrap_err().code(), E_INVALIDARG);
+        assert_eq!(dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, std::ptr::null_mut(), 8).unwrap_err().code(), E_INVALIDARG);
+        assert_eq!(o16, D3D12_FEATURE_DATA_D3D12_OPTIONS16::default());
+    }
+}
+
+#[test]
+fn buffers_live_in_the_cards_memory_and_are_mapped_addressed_and_sized() {
+    unsafe {
+        let dev = device();
+        // A buffer with memory of its own in an upload heap: zeroed, mapped, written by the
+        // processor, read by the card; the same through its table.
+        let len = 3 * LINE + 100;
+        let up = committed(&dev, D3D12_HEAP_TYPE_UPLOAD, len as u64);
+        let (mut p, mut q) = (std::ptr::null_mut(), std::ptr::null_mut());
+        up.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p)).unwrap();
+        assert_eq!((up.vtable().Map)(up.as_raw(), 0, std::ptr::null(), &mut q), S_OK);
+        assert!(!p.is_null() && p == q, "one mapping for the buffer's life");
+        assert!(std::slice::from_raw_parts(p as *const u8, len).iter().all(|&b| b == 0), "a committed buffer is given zeroed");
+        written(p as *mut u8, len);
+        assert!(the_card_reads(&dev, &up, len));
+        up.Map(0, None, None).unwrap();
+        (up.vtable().Unmap)(up.as_raw(), 0, std::ptr::null());
+        assert_eq!(up.Map(1, None, Some(&mut q)).unwrap_err().code(), E_INVALIDARG, "a buffer has one subresource");
+        // Its description and its heap's properties are what it was made with.
+        let (mut props, mut flags) = (D3D12_HEAP_PROPERTIES::default(), D3D12_HEAP_FLAG_SHARED);
+        up.GetHeapProperties(Some(&mut props), Some(&mut flags)).unwrap();
+        assert_eq!((up.GetDesc(), props.Type, flags), (buffer_of(len as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_HEAP_TYPE_UPLOAD, D3D12_HEAP_FLAG_NONE));
+
+        // The card's address of a buffer: Vulkan's own, where the card gives one; each buffer its own.
+        let default = committed(&dev, D3D12_HEAP_TYPE_DEFAULT, len as u64);
+        let (a, b) = (up.GetGPUVirtualAddress(), default.GetGPUVirtualAddress());
+        assert_eq!((a != 0, b != 0, (default.vtable().GetGPUVirtualAddress)(default.as_raw())), (dev.card().facts().buffer_device_address, dev.card().facts().buffer_device_address, b));
+        assert!(a == 0 || a != b);
+        // A default heap's buffer is the card's alone: no mapping, as Direct3D refuses it.
+        assert_eq!(default.Map(0, None, Some(&mut q)).unwrap_err().code(), E_INVALIDARG);
+
+        // Through the device's table, as the graphics crate makes its buffers.
+        let v = dev.cast::<ID3D12Device10>().unwrap();
+        let mut made = std::ptr::null_mut();
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = buffer_of(4096, D3D12_RESOURCE_FLAG_NONE);
+        assert_eq!((v.vtable().base__.base__.base__.base__.base__.base__.base__.base__.base__.base__.CreateCommittedResource)(dev.as_raw(), &props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, std::ptr::null(), &ID3D12Resource::IID, &mut made), S_OK);
+        let through = ID3D12Resource::from_raw(made);
+        assert_eq!(through.GetDesc().Width, 4096);
+        through.Map(0, None, Some(&mut q)).unwrap();
+        *(q as *mut u32) = 7;
+        assert_eq!((v.vtable().base__.base__.base__.base__.base__.base__.base__.base__.base__.base__.CreateCommittedResource)(dev.as_raw(), &props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, std::ptr::null(), &ID3D12Heap::IID, &mut made), E_NOINTERFACE);
+
+        // Buffers placed in a heap: each at its offset of the heap's one mapping.
+        let mut heap: Option<ID3D12Heap> = None;
+        let heap_desc = D3D12_HEAP_DESC { SizeInBytes: 4 * LINE as u64, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }, Alignment: 0x1_0000, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS };
+        dev.CreateHeap(&heap_desc, &mut heap).unwrap();
+        let heap = heap.unwrap();
+        assert_eq!(heap.GetDesc(), heap_desc);
+        let placed = |offset: u64, width: u64| {
+            let mut r: Option<ID3D12Resource> = None;
+            dev.CreatePlacedResource(&heap, offset, &buffer_of(width, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r).map(|()| r.unwrap())
+        };
+        let (first, third) = (placed(0, LINE as u64).unwrap(), placed(2 * LINE as u64, 2 * LINE as u64).unwrap());
+        let (mut at0, mut at2) = (std::ptr::null_mut(), std::ptr::null_mut());
+        third.Map(0, None, Some(&mut at2)).unwrap();
+        first.Map(0, None, Some(&mut at0)).unwrap();
+        assert_eq!(at2 as usize, at0 as usize + 2 * LINE);
+        // Where this crate chooses the address (a card that places mappings), it is on Windows' 64 KiB line.
+        assert!(dev.card().placed_alignment().is_none() || at0 as usize % LINE == 0, "a heap's mapping sits on the 64 KiB line: {at0:p}");
+        written(at2 as *mut u8, 2 * LINE);
+        assert!(the_card_reads(&dev, &third, 2 * LINE));
+        third.GetHeapProperties(Some(&mut props.clone()), Some(&mut flags)).unwrap();
+        assert_eq!(flags, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, "a placed buffer answers with its heap's flags");
+        // What does not fit is refused: past the heap's end, off the 64 KiB line, no buffer's description.
+        assert_eq!(placed(3 * LINE as u64, 2 * LINE as u64).unwrap_err().code(), E_INVALIDARG);
+        assert_eq!(placed(0x1000, 0x1000).unwrap_err().code(), E_INVALIDARG);
+        let mut r: Option<ID3D12Resource> = None;
+        assert_eq!(dev.CreatePlacedResource(&heap, 0, &D3D12_RESOURCE_DESC { Height: 2, ..buffer_of(64, D3D12_RESOURCE_FLAG_NONE) }, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap_err().code(), E_INVALIDARG);
+        assert_eq!(dev.CreatePlacedResource(None, 0, &buffer_of(64, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap_err().code(), E_INVALIDARG);
+        // The heap's memory lives while a buffer in it does: the mapping stays good.
+        drop((heap, first));
+        assert!(the_card_reads(&dev, &third, 2 * LINE));
+        // A heap that is nothing Direct3D makes.
+        let mut none: Option<ID3D12Heap> = None;
+        assert_eq!(dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: 0, ..heap_desc }, &mut none).unwrap_err().code(), E_INVALIDARG);
+        assert_eq!(dev.CreateHeap(&D3D12_HEAP_DESC { Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM, ..Default::default() }, ..heap_desc }, &mut none).unwrap_err().code(), E_INVALIDARG);
+        assert!(none.is_none());
+        // A custom heap that is a read-back heap's memory by its page property and pool.
+        dev.CreateHeap(&D3D12_HEAP_DESC { Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM, CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, MemoryPoolPreference: D3D12_MEMORY_POOL_L0, ..Default::default() }, ..heap_desc }, &mut none).unwrap();
+        assert!(none.is_some());
+
+        // What an allocation needs: a buffer's bytes on the 64 KiB line, several one after
+        // another; a description that is nothing's (a texture with no format) and no
+        // description at all read as Direct3D's "cannot say", and nothing is made of them.
+        let nothing = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+        let one = dev.GetResourceAllocationInfo(0, &[buffer_of(100, D3D12_RESOURCE_FLAG_NONE)]);
+        assert_eq!((one.SizeInBytes, one.Alignment), (LINE as u64, LINE as u64));
+        assert_eq!(dev.GetResourceAllocationInfo(0, &[buffer_of(100, D3D12_RESOURCE_FLAG_NONE), buffer_of(LINE as u64 + 1, D3D12_RESOURCE_FLAG_NONE)]).SizeInBytes, 3 * LINE as u64);
+        assert_eq!(dev.GetResourceAllocationInfo(0, &[nothing]).SizeInBytes, u64::MAX);
+        assert_eq!(dev.GetResourceAllocationInfo(0, &[]).SizeInBytes, u64::MAX);
+        let e = dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &nothing, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap_err();
+        assert_eq!((e.code(), e.message(), r.is_none()), (E_INVALIDARG, "DXGI format 0 is not in the table of formats written over Vulkan".to_string(), true));
+    }
+}
+
+#[test]
+fn the_processors_own_memory_is_opened_as_a_heap_or_refused_as_documented() {
+    unsafe {
+        let dev = device();
+        let dev3: ID3D12Device3 = dev.cast().unwrap();
+        let unsupported = HRESULT(0x887A_0004u32 as i32);
+        // Anonymous memory of this process: the card takes it and reads the very pages, or
+        // the answer is one of the two documented refusals.
+        let (at, len) = (0x5600_5000_0000usize, 16 * LINE);
+        assert_eq!(VirtualAlloc(Some(at as _), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize, at);
+        written(at as *mut u8, len);
+        match dev3.OpenExistingHeapFromAddress::<ID3D12Heap>(at as _) {
+            Ok(heap) => {
+                let d = heap.GetDesc();
+                assert_eq!((d.SizeInBytes, d.Properties.Type, d.Properties.MemoryPoolPreference, d.Flags), (len as u64, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER));
+                let mut over: Option<ID3D12Resource> = None;
+                dev.CreatePlacedResource(&heap, 0, &buffer_of(len as u64, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut over).unwrap();
+                let over = over.unwrap();
+                let mut p = std::ptr::null_mut();
+                over.Map(0, None, Some(&mut p)).unwrap();
+                assert_eq!(p as usize, at, "the heap's bytes are the memory given");
+                assert!(the_card_reads(&dev, &over, len));
+                eprintln!("{}: anonymous processor memory opened as a heap and read by the card", dev.card().name());
+            }
+            Err(e) => {
+                assert!(e.code() == E_INVALIDARG || e.code() == unsupported, "{e}");
+                eprintln!("{}: anonymous processor memory refused as a heap: {e}", dev.card().name());
+            }
+        }
+        // Not the start of an allocation: refused by us.
+        assert_eq!(dev3.OpenExistingHeapFromAddress::<ID3D12Heap>((at + LINE) as _).unwrap_err().code(), E_INVALIDARG);
+        assert_eq!(dev3.OpenExistingHeapFromAddress::<ID3D12Heap>(0x5600_5800_0000usize as _).unwrap_err().code(), E_INVALIDARG);
+        VirtualFree(at as _, 0, MEM_RELEASE).unwrap();
+
+        // A section: its pages are a shared file's, which a driver takes or refuses (this
+        // machine's Radeon driver refuses them; Mesa's software renderer takes them).
+        let section = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, len as u32, None).unwrap();
+        match dev3.OpenExistingHeapFromFileMapping::<ID3D12Heap>(section) {
+            Ok(heap) => {
+                let mut over: Option<ID3D12Resource> = None;
+                dev.CreatePlacedResource(&heap, 0, &buffer_of(len as u64, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER), D3D12_RESOURCE_STATE_COMMON, None, &mut over).unwrap();
+                let over = over.unwrap();
+                // The heap's bytes are the section's: written through a view of ours, read by the card.
+                let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, 0).Value;
+                written(view as *mut u8, len);
+                assert!(the_card_reads(&dev, &over, len));
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view }).unwrap();
+                eprintln!("{}: a section opened as a heap and read by the card", dev.card().name());
+            }
+            Err(e) => {
+                assert!(e.code() == E_INVALIDARG || e.code() == unsupported, "{e}");
+                eprintln!("{}: a section refused as a heap: {e}", dev.card().name());
+            }
+        }
+        CloseHandle(section).unwrap();
+        // No section behind the handle: the handle's own error.
+        assert_eq!(dev3.OpenExistingHeapFromFileMapping::<ID3D12Heap>(INVALID_HANDLE_VALUE).unwrap_err().code(), E_HANDLE);
+    }
+}
+
+/// Every free range of at least `min` bytes reserved, but `[keep, keep + len)`: the memory
+/// crate's fence around a card heap's placement (its `card::fence`), with the same calls.
+unsafe fn fence(min: usize, keep: usize, len: usize) -> Vec<usize> {
+    let mut si = SYSTEM_INFO::default();
+    unsafe { GetSystemInfo(&mut si) };
+    let (mut va, top) = (si.lpMinimumApplicationAddress as usize, si.lpMaximumApplicationAddress as usize);
+    let mut held = Vec::new();
+    while va < top {
+        let m = unsafe { ask(va) };
+        let (b, e) = (m.BaseAddress as usize, m.BaseAddress as usize + m.RegionSize);
+        if m.State == MEM_FREE {
+            for (lo, hi) in [(b, e.min(keep)), (b.max(keep + len), e)] {
+                let (lo, hi) = (lo.next_multiple_of(LINE), hi & !(LINE - 1));
+                if hi > lo && hi - lo >= min {
+                    if unsafe { VirtualAlloc2(None, Some(lo as _), hi - lo, MEM_RESERVE, PAGE_NOACCESS.0, None) } as usize == lo {
+                        held.push(lo);
+                    } else {
+                        // Said, not hidden: a range `win` reads as free that Linux will not give.
+                        eprintln!("fenced: {} MiB read as free at {lo:#x} could not be reserved (error {})", (hi - lo) >> 20, unsafe { GetLastError() }.0);
+                    }
+                }
+            }
+        }
+        va = e;
+    }
+    held
+}
+
+/// The memory model's premise through the Direct3D names, as the memory crate does it: a hole
+/// of a heap's size is left in a fenced address space, a GPU upload heap is made with a buffer
+/// over it and mapped, and the mapping is in the hole; the processor writes there and the card
+/// reads those bytes. A fence takes every large free range of the process, which no other
+/// test could run beside: this test runs its work in a process of its own (this same test
+/// binary, started again for this one test with FACADE_FENCED set).
+#[test]
+fn a_gpu_upload_heaps_buffer_is_mapped_in_the_hole_a_fence_leaves_and_the_card_reads_it() {
+    if std::env::var_os("FACADE_FENCED").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::a_gpu_upload_heaps_buffer_is_mapped_in_the_hole_a_fence_leaves_and_the_card_reads_it", "--nocapture", "--test-threads=1"])
+            .env("FACADE_FENCED", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        eprint!("{}", said.lines().filter(|l| l.starts_with("fenced:")).map(|l| format!("{l}
+")).collect::<String>());
+        assert!(out.status.success() && said.contains("fenced: done"), "the fenced process failed:
+{}
+{said}", String::from_utf8_lossy(&out.stdout));
+        return;
+    }
+    unsafe {
+        let dev = device();
+        let o16 = {
+            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &mut o as *mut _ as _, size_of_val(&o) as u32).unwrap();
+            o
+        };
+        // As the memory crate chooses: a GPU upload heap where the card has them, else an upload heap.
+        let ty = if o16.GPUUploadHeapSupported.as_bool() { D3D12_HEAP_TYPE_GPU_UPLOAD } else { D3D12_HEAP_TYPE_UPLOAD };
+        let len = 64usize << 20;
+        // The hole: an address in the window the game's pools live in, on the 2 MiB line,
+        // reserved to learn it and released to leave it free.
+        let mut req = MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: (1usize << 32) as _, HighestEndingAddress: ((1usize << 37) - 1) as _, Alignment: 2 << 20 };
+        let hole = VirtualAlloc2(None, None, len, MEM_RESERVE, PAGE_NOACCESS.0, Some(&mut [placement(&mut req)])) as usize;
+        assert!(hole >= 1 << 32 && hole + len <= 1 << 37 && hole % (2 << 20) == 0, "{hole:#x}");
+        VirtualFree(hole as _, 0, MEM_RELEASE).unwrap();
+        let fenced = fence(len, hole, len);
+        assert!(!fenced.is_empty());
+        let mut heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: len as u64, Properties: D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() }, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS }, &mut heap).unwrap();
+        let heap = heap.unwrap();
+        let mut over: Option<ID3D12Resource> = None;
+        dev.CreatePlacedResource(&heap, 0, &buffer_of(len as u64, if ty == D3D12_HEAP_TYPE_GPU_UPLOAD { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE }), D3D12_RESOURCE_STATE_COMMON, None, &mut over).unwrap();
+        let over = over.unwrap();
+        let mut p = std::ptr::null_mut();
+        over.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p)).unwrap();
+        let n = fenced.len();
+        for f in fenced {
+            VirtualFree(f as _, 0, MEM_RELEASE).unwrap();
+        }
+        let at = p as usize;
+        if dev.card().placed_alignment().is_some() {
+            assert_eq!(at, hole, "the heap is mapped in the hole the fence left");
+            // The range reads as Windows shows a driver's mapping: mapped and committed.
+            let m = ask(at);
+            assert_eq!((m.AllocationBase as usize, m.RegionSize, m.State, m.Type), (hole, len, MEM_COMMIT, MEM_MAPPED));
+        } else {
+            // No placed mapping: the driver chose, among what the fence left it, as Windows' drivers do.
+            eprintln!("fenced: {} cannot be told where to map: its driver chose {at:#x} (the hole is at {hole:#x})", dev.card().name());
+        }
+        // Given zeroed; the processor writes at the address and the card reads those bytes.
+        let bytes = std::slice::from_raw_parts(at as *const u8, len);
+        assert!(bytes[..LINE].iter().chain(&bytes[len - LINE..]).all(|&b| b == 0), "a heap is given zeroed");
+        written(at as *mut u8, len);
+        assert!(the_card_reads(&dev, &over, len), "the card read the bytes written at {at:#x}");
+        let gpu = over.GetGPUVirtualAddress();
+        assert_eq!(gpu != 0, dev.card().facts().buffer_device_address);
+        eprintln!("fenced: {}: a {} heap of {} MiB mapped at {at:#x} (the hole at {hole:#x}, {n} ranges fenced), its card address {gpu:#x}", dev.card().name(), if ty == D3D12_HEAP_TYPE_GPU_UPLOAD { "GPU upload" } else { "upload" }, len >> 20);
+        // Destroyed, the heap gives its range back at once: it is free and can be taken again.
+        drop((over, heap));
+        if dev.card().placed_alignment().is_some() {
+            assert_eq!(ask(hole).State, MEM_FREE);
+            assert_eq!(VirtualAlloc2(None, Some(hole as _), len, MEM_RESERVE, PAGE_NOACCESS.0, None) as usize, hole);
+            VirtualFree(hole as _, 0, MEM_RELEASE).unwrap();
+        }
+        eprintln!("fenced: done");
+    }
+}
+
 #[test]
 fn direct3d_objects_keep_their_records_and_say_what_is_not_yet_written() {
     unsafe {
-        // Nothing public makes a device or a factory yet, and each says so by name.
-        let mut none: Option<ID3D12Device> = None;
-        let e = D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut none).unwrap_err();
-        assert_eq!((e.code(), e.to_string(), none.is_none()), (E_NOTIMPL, "D3D12CreateDevice is not yet written over Vulkan (0x80004001)".to_string(), true));
-        let e = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap_err();
-        assert_eq!((e.code(), e.message()), (E_NOTIMPL, "CreateDXGIFactory2 is not yet written over Vulkan".to_string()));
-
-        // The seam: a device over the opened card. Its interfaces are a device's, not a child's.
-        let dev = ID3D12Device::over(vk::Card::open().unwrap());
+        // A device's interfaces are a device's, not a child's.
+        let dev = device();
         assert!(!dev.card().name().is_empty());
         let dev3: ID3D12Device3 = dev.cast().unwrap();
         assert!(dev3.cast::<ID3D12Device>().unwrap() == dev && dev.cast::<ID3D12Device1>().is_ok() && dev.cast::<ID3D12Object>().is_ok());
         assert_eq!(dev.cast::<ID3D12DeviceChild>().unwrap_err().code(), E_NOINTERFACE);
         assert_eq!(dev.cast::<IDXGIAdapter>().unwrap_err().code(), E_NOINTERFACE);
 
-        // What needs the card is not yet written: E_NOTIMPL with its name, nothing given back;
-        // where Direct3D's signature has no result, a value that claims nothing.
+        // What needs the card and is not yet written: E_NOTIMPL with its name, nothing given
+        // back; where Direct3D's signature has no result, a value that claims nothing.
         let desc = D3D12_HEAP_DESC { SizeInBytes: 64 << 20, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() }, Alignment: 0x1_0000, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS };
         let buffer = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 64 << 20, Height: 1, DepthOrArraySize: 1, MipLevels: 1, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
-        let mut no_heap: Option<ID3D12Heap> = None;
-        let e = dev.CreateHeap(&desc, &mut no_heap).unwrap_err();
-        assert_eq!((e.code(), e.to_string(), no_heap.is_none()), (E_NOTIMPL, "ID3D12Device::CreateHeap is not yet written over Vulkan (0x80004001)".to_string(), true));
         let mut no_res: Option<ID3D12Resource> = None;
-        assert_eq!(dev.CreateCommittedResource(&desc.Properties, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COMMON, None, &mut no_res).unwrap_err().code(), E_NOTIMPL);
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-        assert_eq!(dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &mut options as *mut _ as _, size_of_val(&options) as u32).unwrap_err().code(), E_NOTIMPL);
-        assert!(!options.GPUUploadHeapSupported.as_bool() && no_res.is_none());
-        assert_eq!(dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).unwrap_err().code(), E_NOTIMPL);
-        assert_eq!(dev3.OpenExistingHeapFromAddress::<ID3D12Heap>(0x1000 as _).unwrap_err().code(), E_NOTIMPL);
-        assert_eq!(dev3.OpenExistingHeapFromFileMapping::<ID3D12Heap>(INVALID_HANDLE_VALUE).unwrap_err().code(), E_NOTIMPL);
+        let e = dev.CreateQueryHeap::<ID3D12QueryHeap>(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 8, NodeMask: 0 }, &mut None).unwrap_err();
+        assert_eq!((e.code(), e.to_string()), (E_NOTIMPL, "ID3D12Device::CreateQueryHeap is not yet written over Vulkan (0x80004001)".to_string()));
         // A derived interface has its bases' methods (the device's, on an ID3D12Device3).
-        assert_eq!((dev3.GetAdapterLuid(), dev3.GetResourceAllocationInfo(0, &[buffer]).SizeInBytes, dev3.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)), (LUID::default(), 0, 0));
+        assert_eq!((dev3.GetAdapterLuid(), dev3.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)), (dev.GetAdapterLuid(), 64));
 
         // The records are real. A heap as described: its description, its device, its casts.
         let heap = ID3D12Heap::made(&dev, desc);
@@ -362,7 +839,9 @@ fn direct3d_objects_keep_their_records_and_say_what_is_not_yet_written() {
         assert!(from.as_ref() == Some(&dev));
         let mut no_adapter: Option<IDXGIAdapter> = None;
         assert_eq!(heap.cast::<ID3D12DeviceChild>().unwrap().GetDevice(&mut no_adapter).unwrap_err().code(), E_NOINTERFACE);
-        assert_eq!(dev.CreatePlacedResource(&heap, 0, &buffer, D3D12_RESOURCE_STATE_COMMON, None, &mut no_res).unwrap_err().code(), E_NOTIMPL);
+        // A record has no memory on the card: nothing can be placed in it.
+        assert_eq!(dev.CreatePlacedResource(&heap, 0, &buffer, D3D12_RESOURCE_STATE_COMMON, None, &mut no_res).unwrap_err().code(), E_INVALIDARG);
+        assert!(no_res.is_none());
         assert_eq!(dev.cast::<ID3D12Device1>().unwrap().SetResidencyPriority(1, &Some(pageable.clone()), &D3D12_RESIDENCY_PRIORITY_LOW).unwrap_err().code(), E_NOTIMPL);
 
         // A resource: its description, and its heap's properties and flags.
@@ -372,12 +851,14 @@ fn direct3d_objects_keep_their_records_and_say_what_is_not_yet_written() {
         res.GetHeapProperties(Some(&mut props), Some(&mut flags)).unwrap();
         assert_eq!((props.Type, flags), (D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS));
         res.GetHeapProperties(None, None).unwrap();
+        // A record with no buffer on the card behind it has nothing to map, and says so.
         let mut mapped = std::ptr::null_mut();
-        assert_eq!(res.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut mapped)).unwrap_err().code(), E_NOTIMPL);
+        let e = res.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut mapped)).unwrap_err();
+        assert_eq!((e.code(), e.message()), (E_NOTIMPL, "ID3D12Resource::Map of a resource that is not a buffer on the card is not yet written over Vulkan".to_string()));
         assert!(mapped.is_null());
         res.Unmap(0, None);
         let table_desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: 16, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
-        let table = ID3D12DescriptorHeap::made(&dev, table_desc);
+        let table: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&table_desc).unwrap();
         assert_eq!(table.GetDesc(), table_desc);
         assert!(table.cast::<ID3D12Object>().is_ok() && table.cast::<ID3D12Heap>().is_err());
 
@@ -681,7 +1162,7 @@ fn root_signatures_pipelines_and_the_shader_compiler_are_not_written_and_say_so(
     use crate::Win32::Graphics::Direct3D::ID3DBlob;
     use crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
     unsafe {
-        let dev = ID3D12Device::over(vk::Card::open().unwrap());
+        let dev = device();
         // Descriptions are data: built as the callers build them, with Direct3D's values.
         let range = D3D12_DESCRIPTOR_RANGE1 { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_CBV, NumDescriptors: 1, Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND, ..Default::default() };
         assert_eq!((range.RangeType.0, range.Flags.0, range.OffsetInDescriptorsFromTableStart), (2, 3, u32::MAX));
@@ -722,7 +1203,7 @@ fn root_signatures_pipelines_and_the_shader_compiler_are_not_written_and_say_so(
 #[test]
 fn an_object_of_ours_is_a_com_object_in_memory() {
     unsafe {
-        let dev = ID3D12Device::over(vk::Card::open().unwrap());
+        let dev = device();
         let heap = ID3D12Heap::made(&dev, D3D12_HEAP_DESC::default());
         // The COM pointer is the object's address, and an interface is that pointer and no more.
         let raw = heap.as_raw();
@@ -765,7 +1246,7 @@ fn an_object_of_ours_is_a_com_object_in_memory() {
 #[test]
 fn a_name_and_private_data_are_kept_and_read_back_through_the_table() {
     unsafe {
-        let dev = ID3D12Device::over(vk::Card::open().unwrap());
+        let dev = device();
         let res = ID3D12Resource::made(&dev, D3D12_RESOURCE_DESC::default(), D3D12_HEAP_PROPERTIES::default(), D3D12_HEAP_FLAG_NONE);
         let (raw, v) = (res.as_raw(), &res.vtable().base__.base__.base__);
         let name_key = GUID::from_u128(0x4cca5fd8_921f_42c8_8566_70caf2a9b741);
@@ -812,36 +1293,45 @@ fn a_name_and_private_data_are_kept_and_read_back_through_the_table() {
 }
 
 #[test]
-fn queues_and_lists_keep_what_they_were_made_with_and_their_calls_are_not_yet_written() {
+fn queues_and_lists_keep_what_they_were_made_with_and_what_is_not_yet_written_says_so() {
     unsafe {
-        let dev = ID3D12Device::over(vk::Card::open().unwrap());
-        // Nothing public makes either, and each maker says so by name.
+        let dev = device();
+        // A queue keeps its description; a list its type, by method and through the table.
         let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, Priority: 100, Flags: D3D12_COMMAND_QUEUE_FLAG_NONE, NodeMask: 1 };
-        let e = dev.CreateCommandQueue::<ID3D12CommandQueue>(&desc).unwrap_err();
-        assert_eq!((e.code(), e.message()), (E_NOTIMPL, "ID3D12Device::CreateCommandQueue is not yet written over Vulkan".to_string()));
-        assert_eq!(dev.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap_err().message(), "ID3D12Device::CreateCommandAllocator is not yet written over Vulkan");
-        assert_eq!(dev.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, None::<&ID3D12CommandAllocator>, None::<&ID3D12PipelineState>).unwrap_err().code(), E_NOTIMPL);
-        // The records: a queue's description, a list's type, by method and through the table.
-        let queue = ID3D12CommandQueue::made(&dev, desc);
+        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&desc).unwrap();
         assert_eq!(queue.GetDesc(), desc);
         assert!(queue.cast::<ID3D12Pageable>().is_ok() && queue.cast::<ID3D12CommandList>().is_err());
-        let list = ID3D12GraphicsCommandList::made(&dev, D3D12_COMMAND_LIST_TYPE_COPY);
+        let allocator: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).unwrap();
+        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).unwrap();
         let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
         assert_eq!((list.GetType(), (list7.vtable().base__.base__.base__.base__.base__.base__.base__.base__.GetType)(list.as_raw())), (D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_COPY));
         assert!(list.cast::<ID3D12GraphicsCommandList10>().is_ok() && list.cast::<ID3D12DeviceChild>().is_ok() && list.cast::<ID3D12Pageable>().is_err(), "a list is a device child, not pageable");
-        // What needs the card: E_NOTIMPL by name from the methods, E_NOTIMPL or nothing from
-        // the tables' slots, and a zero where the answer is a value.
-        let fence = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE);
-        assert!(fence.is_err());
-        assert_eq!(queue.Signal(None::<&ID3D12Fence>, 1).unwrap_err().message(), "ID3D12CommandQueue::Signal is not yet written over Vulkan");
-        assert_eq!(list.Close().unwrap_err().message(), "ID3D12GraphicsCommandList::Close is not yet written over Vulkan");
+        // What is no queue, allocator or list Direct3D makes; and a bundle, which is not yet written.
+        assert_eq!(dev.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE(1), ..desc }).unwrap_err().code(), E_INVALIDARG);
+        assert_eq!(dev.CreateCommandQueue::<ID3D12CommandQueue>(std::ptr::null()).unwrap_err().code(), E_INVALIDARG);
+        let e = dev.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE(1)).unwrap_err();
+        assert_eq!((e.code(), e.message()), (E_NOTIMPL, "ID3D12Device::CreateCommandAllocator of a bundle allocator is not yet written over Vulkan".to_string()));
+        assert_eq!(dev.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE(9)).unwrap_err().code(), E_INVALIDARG);
+        assert_eq!(dev.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, None::<&ID3D12CommandAllocator>, None::<&ID3D12PipelineState>).unwrap_err().code(), E_INVALIDARG, "no allocator");
+        assert_eq!(dev.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None::<&ID3D12PipelineState>).unwrap_err().code(), E_INVALIDARG, "an allocator for another type of list");
+        assert_eq!(queue.Signal(None::<&ID3D12Fence>, 1).unwrap_err().code(), E_INVALIDARG);
+        // Draws, dispatches, pipelines and queries are not yet written: the calls with no
+        // result do nothing (and say so once on the error stream), the makers say E_NOTIMPL
+        // by name, by method and through the tables.
         let v = list.vtable();
-        assert_eq!((v.Close)(list.as_raw()), E_NOTIMPL);
         (v.DrawInstanced)(list.as_raw(), 3, 1, 0, 0);
-        (queue.vtable().ExecuteCommandLists)(queue.as_raw(), 1, &list.as_raw());
-        let mut made = std::ptr::null_mut();
-        let hr = (dev.cast::<ID3D12Device10>().unwrap().vtable().CreateCommittedResource3)(dev.as_raw(), &D3D12_HEAP_PROPERTIES::default(), D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC1::default(), D3D12_BARRIER_LAYOUT_COMMON, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut made);
-        assert_eq!((hr, made), (E_NOTIMPL, std::ptr::null_mut()));
+        list.Dispatch(1, 1, 1);
+        list.SetDescriptorHeaps(&[]);
+        assert_eq!(queue.GetTimestampFrequency().unwrap_err().message(), "ID3D12CommandQueue::GetTimestampFrequency is not yet written over Vulkan");
+        let mut frequency = 7u64;
+        assert_eq!(((queue.vtable().GetTimestampFrequency)(queue.as_raw(), &mut frequency), frequency), (E_NOTIMPL, 7));
+        let mut signature = std::ptr::null_mut();
+        assert_eq!(((dev.vtable().CreateCommandSignature)(dev.as_raw(), &D3D12_COMMAND_SIGNATURE_DESC::default(), std::ptr::null_mut(), &ID3D12CommandSignature::IID, &mut signature), signature), (E_NOTIMPL, std::ptr::null_mut()));
+        // A record of a list (only this crate's tests make one) records nothing, and says so.
+        let record = ID3D12GraphicsCommandList::made(&dev, D3D12_COMMAND_LIST_TYPE_COPY);
+        assert_eq!(record.Close().unwrap_err().message(), "ID3D12GraphicsCommandList::Close of a list that records nothing is not yet written over Vulkan");
+        assert_eq!((record.vtable().Close)(record.as_raw()), E_NOTIMPL);
+        list.Close().unwrap();
         let res = ID3D12Resource::made(&dev, D3D12_RESOURCE_DESC::default(), D3D12_HEAP_PROPERTIES::default(), D3D12_HEAP_FLAG_NONE);
         assert_eq!((res.vtable().GetGPUVirtualAddress)(res.as_raw()), 0);
         // The readers of a serialized root signature are not written for Linux.
@@ -871,14 +1361,15 @@ fn direct3ds_structures_and_values_are_its_own() {
 }
 
 #[test]
-fn windows_timers_and_priorities_are_not_written_and_answer_as_windows_does_without_them() {
+fn timers_and_priorities_are_not_written_and_a_thread_without_windows_lists_none() {
     use crate::Win32::System::LibraryLoader::GetModuleHandleW;
     use crate::Win32::UI::WindowsAndMessaging::*;
     unsafe extern "system" fn never(_: HWND, _: LPARAM) -> BOOL {
-        panic!("no window exists to be listed")
+        panic!("this thread has no window to be listed")
     }
     unsafe {
-        // No window: none is listed, and no handle is one.
+        // This thread has made no window: none is listed, and no handle is one. (A window
+        // made, listed and shown on is the swap chain test's, in `graphics`.)
         assert!(!EnumThreadWindows(GetCurrentThreadId(), Some(never), LPARAM(0)).as_bool());
         win::process::SetLastError(0);
         assert_eq!((GetWindowLongW(HWND::default(), GWL_STYLE), GetLastError().0, WS_CAPTION.0, GWL_STYLE.0), (0, 1400, 0x00C0_0000, -16));
@@ -904,3 +1395,199 @@ fn windows_timers_and_priorities_are_not_written_and_answer_as_windows_does_with
     }
 }
 
+
+/// A buffer's description in the newer form CreatePlacedResource2 takes.
+fn buffer1_of(width: u64) -> D3D12_RESOURCE_DESC1 {
+    D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: width, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() }
+}
+
+#[test]
+fn the_newer_maker_places_a_buffer_as_the_older_one_does_by_method_and_by_slot() {
+    unsafe {
+        let dev = device();
+        let dev10: ID3D12Device10 = dev.cast().unwrap();
+        let mut heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: 4 * LINE as u64, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }, Alignment: 0x1_0000, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS }, &mut heap).unwrap();
+        let heap = heap.unwrap();
+        // One buffer by the older maker, one by the newer, one through the table: three places of one mapping.
+        let mut old: Option<ID3D12Resource> = None;
+        dev.CreatePlacedResource(&heap, 0, &buffer_of(LINE as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut old).unwrap();
+        let mut new: Option<ID3D12Resource> = None;
+        dev10.CreatePlacedResource2(&heap, LINE as u64, &buffer1_of(LINE as u64), D3D12_BARRIER_LAYOUT_COMMON, None, None, &mut new).unwrap();
+        let mut raw = std::ptr::null_mut();
+        let slot = dev10.vtable().CreatePlacedResource2;
+        assert_eq!(slot(dev.as_raw(), heap.as_raw(), 2 * LINE as u64, &buffer1_of(2 * LINE as u64), D3D12_BARRIER_LAYOUT_COMMON, std::ptr::null(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut raw), S_OK);
+        let (old, new, through) = (old.unwrap(), new.unwrap(), ID3D12Resource::from_raw(raw));
+        let (mut a, mut b, mut c) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        old.Map(0, None, Some(&mut a)).unwrap();
+        new.Map(0, None, Some(&mut b)).unwrap();
+        through.Map(0, None, Some(&mut c)).unwrap();
+        assert_eq!((b as usize, c as usize), (a as usize + LINE, a as usize + 2 * LINE));
+        assert_eq!((new.GetDesc(), through.GetDesc().Width), (buffer_of(LINE as u64, D3D12_RESOURCE_FLAG_NONE), 2 * LINE as u64), "described in the older form, as every resource is");
+        // The card reads what the processor wrote through each.
+        written(b as *mut u8, LINE);
+        written(c as *mut u8, 2 * LINE);
+        assert!(the_card_reads(&dev, &new, LINE) && the_card_reads(&dev, &through, 2 * LINE));
+        // Only checked (no place for the result): S_FALSE. An interface a resource has not: E_NOINTERFACE.
+        assert_eq!(slot(dev.as_raw(), heap.as_raw(), 0, &buffer1_of(64), D3D12_BARRIER_LAYOUT_COMMON, std::ptr::null(), 0, std::ptr::null(), &ID3D12Resource::IID, std::ptr::null_mut()), HRESULT(1));
+        assert_eq!(slot(dev.as_raw(), heap.as_raw(), 0, &buffer1_of(64), D3D12_BARRIER_LAYOUT_COMMON, std::ptr::null(), 0, std::ptr::null(), &ID3D12Heap::IID, &mut raw), E_NOINTERFACE);
+        // The refusals: the older maker's, and a buffer with a sampler-feedback region.
+        let mut r: Option<ID3D12Resource> = None;
+        let refused = |r: &mut Option<ID3D12Resource>, heap: Option<&ID3D12Heap>, offset: u64, d: D3D12_RESOURCE_DESC1| dev10.CreatePlacedResource2(heap, offset, &d, D3D12_BARRIER_LAYOUT_COMMON, None, None, r).unwrap_err();
+        assert_eq!(refused(&mut r, Some(&heap), 0x1000, buffer1_of(0x1000)).code(), E_INVALIDARG, "off the 64 KiB line");
+        assert_eq!(refused(&mut r, Some(&heap), 3 * LINE as u64, buffer1_of(2 * LINE as u64)).code(), E_INVALIDARG, "past the heap's end");
+        assert_eq!(refused(&mut r, None, 0, buffer1_of(64)).code(), E_INVALIDARG, "no heap");
+        assert_eq!(refused(&mut r, Some(&heap), 0, D3D12_RESOURCE_DESC1 { SamplerFeedbackMipRegion: D3D12_MIP_REGION { Width: 4, Height: 4, Depth: 1 }, ..buffer1_of(64) }).code(), E_INVALIDARG);
+        assert_eq!(dev10.CreatePlacedResource2(&heap, 0, std::ptr::null(), D3D12_BARRIER_LAYOUT_COMMON, None, None, &mut r).unwrap_err().code(), E_INVALIDARG);
+        // A heap made for buffers only takes no texture, by method and by slot (a texture's
+        // own heap is the textures' test's matter); a texture with a sampler-feedback region
+        // is not yet written, and says so by name.
+        let texture = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, Format: Common::DXGI_FORMAT_R8G8B8A8_UNORM, Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, ..buffer1_of(64) };
+        let e = refused(&mut r, Some(&heap), 0, texture);
+        assert_eq!((e.code(), e.message(), r.is_none()), (E_INVALIDARG, "CreatePlacedResource2: the heap's flags (0xc0) deny it this resource".to_string(), true));
+        raw = std::ptr::null_mut();
+        assert_eq!((slot(dev.as_raw(), heap.as_raw(), 0, &texture, D3D12_BARRIER_LAYOUT_COMMON, std::ptr::null(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut raw), raw), (E_INVALIDARG, std::ptr::null_mut()));
+        let e = refused(&mut r, Some(&heap), 0, D3D12_RESOURCE_DESC1 { SamplerFeedbackMipRegion: D3D12_MIP_REGION { Width: 4, Height: 4, Depth: 1 }, ..texture });
+        assert_eq!((e.code(), e.message()), (E_NOTIMPL, "ID3D12Device10::CreatePlacedResource2 of a texture with a sampler-feedback region is not yet written over Vulkan".to_string()));
+    }
+}
+
+#[test]
+fn reserved_resources_tile_mappings_and_ray_tracing_structures_are_not_yet_written_and_say_so() {
+    unsafe {
+        let dev = device();
+        let dev12: ID3D12Device12 = dev.cast().unwrap();
+        // No reserved resource is made, by method or by slot, and nothing is given back.
+        let mut r: Option<ID3D12Resource> = None;
+        let e = dev12.CreateReservedResource2(&buffer_of(LINE as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, None, &mut r).unwrap_err();
+        assert_eq!((e.code(), e.message(), r.is_none()), (E_NOTIMPL, "ID3D12Device10::CreateReservedResource2 is not yet written over Vulkan".to_string(), true));
+        let mut raw = std::ptr::null_mut();
+        let v10 = dev.cast::<ID3D12Device10>().unwrap();
+        assert_eq!(((v10.vtable().CreateReservedResource2)(dev.as_raw(), &buffer_of(LINE as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_BARRIER_LAYOUT_UNDEFINED, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut raw), raw), (E_NOTIMPL, std::ptr::null_mut()));
+        // The card's address bits are not read from Vulkan: E_NOTIMPL by name, the structure as it was.
+        let mut va = D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT { MaxGPUVirtualAddressBitsPerResource: 7, MaxGPUVirtualAddressBitsPerProcess: 9 };
+        let e = dev.CheckFeatureSupport(D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, &mut va as *mut _ as *mut c_void, size_of_val(&va) as u32).unwrap_err();
+        assert_eq!((e.code(), e.message(), va.MaxGPUVirtualAddressBitsPerResource, va.MaxGPUVirtualAddressBitsPerProcess), (E_NOTIMPL, "ID3D12Device::CheckFeatureSupport of the card's address bits is not yet written over Vulkan".to_string(), 7, 9));
+        // The calls with no result code do nothing and write nothing: what the caller put in its structures stays.
+        let queue = ID3D12CommandQueue::made(&dev, D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() });
+        assert_eq!(queue.Signal(None::<&ID3D12Fence>, 1).unwrap_err().code(), E_INVALIDARG, "a record of a queue has no thread to signal from");
+        let res = ID3D12Resource::made(&dev, D3D12_RESOURCE_DESC::default(), D3D12_HEAP_PROPERTIES::default(), D3D12_HEAP_FLAG_NONE);
+        let (at, size, flag) = (D3D12_TILED_RESOURCE_COORDINATE::default(), D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }, D3D12_TILE_RANGE_FLAG_NULL);
+        queue.UpdateTileMappings(&res, 1, Some(&at), Some(&size), None::<&ID3D12Heap>, 1, Some(&flag), None, None, D3D12_TILE_MAPPING_FLAG_NONE);
+        (queue.vtable().UpdateTileMappings)(queue.as_raw(), res.as_raw(), 1, &at, &size, std::ptr::null_mut(), 1, &flag, std::ptr::null(), std::ptr::null(), D3D12_TILE_MAPPING_FLAG_NONE);
+        let (mut tiles, mut packed, mut shape, mut n, mut tiling) = (77u32, D3D12_PACKED_MIP_INFO { NumStandardMips: 3, ..Default::default() }, D3D12_TILE_SHAPE::default(), 1u32, D3D12_SUBRESOURCE_TILING { WidthInTiles: 5, ..Default::default() });
+        dev.GetResourceTiling(&res, Some(&mut tiles), Some(&mut packed), Some(&mut shape), Some(&mut n), 0, &mut tiling);
+        (dev.vtable().GetResourceTiling)(dev.as_raw(), res.as_raw(), &mut tiles, &mut packed, &mut shape, &mut n, 0, &mut tiling);
+        assert_eq!((tiles, packed.NumStandardMips, n, tiling.WidthInTiles), (77, 3, 1, 5));
+        let dev5: ID3D12Device5 = dev.cast().unwrap();
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS { Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL, NumDescs: 1, ..Default::default() };
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO { ResultDataMaxSizeInBytes: 11, ..Default::default() };
+        dev5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
+        (dev5.vtable().GetRaytracingAccelerationStructurePrebuildInfo)(dev.as_raw(), &inputs, &mut info);
+        assert_eq!(info, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO { ResultDataMaxSizeInBytes: 11, ..Default::default() });
+        let list: ID3D12GraphicsCommandList4 = ID3D12GraphicsCommandList::made(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT).cast().unwrap();
+        let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC { Inputs: inputs, ..Default::default() };
+        let post = [D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC { DestBuffer: 0, InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE }];
+        list.BuildRaytracingAccelerationStructure(&build, Some(&post));
+        list.EmitRaytracingAccelerationStructurePostbuildInfo(&post[0], &[0]);
+        list.CopyRaytracingAccelerationStructure(0, 0, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+        list.SetComputeRootShaderResourceView(1, 0);
+        let v = list.vtable();
+        (v.BuildRaytracingAccelerationStructure)(list.as_raw(), &build, 1, post.as_ptr());
+        (v.EmitRaytracingAccelerationStructurePostbuildInfo)(list.as_raw(), &post[0], 1, [0u64].as_ptr());
+        (v.CopyRaytracingAccelerationStructure)(list.as_raw(), 0, 0, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
+    }
+    // The slots sit where Direct3D has them (a table is called by slot number by code that reads Direct3D's headers).
+    use std::mem::offset_of;
+    assert_eq!((offset_of!(ID3D12CommandQueue_Vtbl, UpdateTileMappings) / 8, offset_of!(ID3D12Device_Vtbl, GetResourceTiling) / 8, offset_of!(ID3D12Device5_Vtbl, GetRaytracingAccelerationStructurePrebuildInfo) / 8), (8, 42, 63));
+    assert_eq!((offset_of!(ID3D12Device10_Vtbl, CreatePlacedResource2) / 8, offset_of!(ID3D12Device10_Vtbl, CreateReservedResource2) / 8), (77, 78));
+    assert_eq!((offset_of!(ID3D12GraphicsCommandList4_Vtbl, BuildRaytracingAccelerationStructure) / 8, offset_of!(ID3D12GraphicsCommandList4_Vtbl, EmitRaytracingAccelerationStructurePostbuildInfo) / 8, offset_of!(ID3D12GraphicsCommandList4_Vtbl, CopyRaytracingAccelerationStructure) / 8), (72, 73, 74));
+    // The data: sizes and offsets as Direct3D lays them out, values as it numbers them.
+    assert_eq!((size_of::<D3D12_RAYTRACING_GEOMETRY_DESC>(), offset_of!(D3D12_RAYTRACING_GEOMETRY_DESC, Anonymous), offset_of!(D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC, VertexBuffer), offset_of!(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, SourceAccelerationStructureData), offset_of!(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, Anonymous)), (56, 8, 32, 32, 16));
+    assert_eq!((offset_of!(D3D12_PACKED_MIP_INFO, NumTilesForPackedMips), offset_of!(D3D12_TILE_REGION_SIZE, Height), offset_of!(D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER, SerializedSizeInBytesIncludingHeader)), (4, 12, 32));
+    assert_eq!((D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE.0, D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT.0, D3D12_TILE_RANGE_FLAG_NULL.0, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE.0, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT), (0x40_0000, 6, 1, 32, 3, 256));
+    assert_eq!((D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE).0, 5);
+    assert_eq!((Common::DXGI_FORMAT_R16_UINT.0, Common::DXGI_FORMAT_R32G32_FLOAT.0, Common::DXGI_FORMAT_R32G32_TYPELESS.0, Common::DXGI_FORMAT_R32G32B32_TYPELESS.0, Common::DXGI_FORMAT_BC1_UNORM.0, Common::DXGI_FORMAT_R8G8_SNORM.0), (57, 16, 15, 5, 71, 51));
+    assert_eq!(unsafe { PCSTR(c"rt main".as_ptr() as *const u8).display() }.to_string(), "rt main");
+}
+
+#[test]
+fn the_standard_librarys_windows_extensions_are_answered_over_this_system() {
+    use crate::os_windows::ffi::{OsStrExt, OsStringExt};
+    use crate::os_windows::fs::{FileExt, MetadataExt};
+    use crate::os_windows::io::AsRawHandle;
+    let dir = std::env::temp_dir().join(format!("facade-os-windows-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Data")).unwrap();
+    let path = dir.join("Data").join("Pack.RPF");
+    // A file of bytes that tell their own place, longer than one read's buffer.
+    let bytes: Vec<u8> = (0..300_000usize).map(pattern).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    // A read at an offset gives the file's bytes there: at the start, across pages, at the end, past it.
+    for (offset, len) in [(0usize, 16usize), (4095, 8200), (299_990, 10), (150_000, 150_000)] {
+        let mut buf = vec![0u8; len];
+        let mut got = 0;
+        while got < len {
+            let n = file.seek_read(&mut buf[got..], (offset + got) as u64).unwrap();
+            assert!(n > 0, "the file ends at {} of {len} bytes from {offset}", got);
+            got += n;
+        }
+        assert_eq!(buf, bytes[offset..offset + len], "{len} bytes at {offset}");
+    }
+    let mut buf = [0u8; 32];
+    assert_eq!(file.seek_read(&mut buf, 299_990).unwrap(), 10, "a read over the end is short");
+    assert_eq!(file.seek_read(&mut buf, 300_000).unwrap(), 0, "a read at the end reads nothing");
+    // Windows' record of the file: the figures `win`'s GetFileInformationByHandle gives.
+    let m = file.metadata().unwrap();
+    assert_eq!((m.file_size(), m.file_attributes()), (300_000, 0x20), "an archive file, not read-only, not a directory");
+    assert_eq!(std::fs::metadata(dir.join("Data")).unwrap().file_attributes() & 0x10, 0x10, "a directory");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let seconds = |filetime: u64| filetime / 10_000_000 - 11_644_473_600;
+    for t in [m.creation_time(), m.last_access_time(), m.last_write_time()] {
+        assert!(seconds(t) <= now + 2 && seconds(t) + 600 > now, "a FILETIME of the last minutes: {t:#x}");
+    }
+    // A handle of `win`'s onto the same open file: its reads are the file's, at an overlapped record's offset.
+    let handle = file.as_raw_handle();
+    assert!(!handle.is_null());
+    unsafe {
+        let mut info = [0u32; 13];
+        assert_eq!(win::written().iter().filter(|(name, _)| *name == "GetFileInformationByHandle").count(), 1, "the game's imports bind to the same function");
+        #[repr(C)]
+        struct Overlapped {
+            status: usize,
+            moved: usize,
+            offset: u64,
+            event: isize,
+        }
+        extern "win64" {
+            fn GetFileInformationByHandle(h: isize, out: *mut [u32; 13]) -> i32;
+            fn ReadFile(h: isize, buf: *mut u8, n: u32, read: *mut u32, ov: *mut Overlapped) -> i32;
+            fn CloseHandle(h: isize) -> i32;
+        }
+        assert_eq!(GetFileInformationByHandle(handle as isize, &mut info), 1);
+        assert_eq!((info[0], info[9], (info[6] as u64) << 32 | info[5] as u64), (m.file_attributes(), 300_000, m.last_write_time()));
+        let mut ov = Overlapped { status: 1, moved: 0, offset: 123_456, event: 0 };
+        let mut n = 0u32;
+        assert_eq!((ReadFile(handle as isize, buf.as_mut_ptr(), 32, &mut n, &mut ov), n, ov.moved), (1, 32, 32));
+        assert_eq!(buf[..], bytes[123_456..123_488]);
+        // The handle is the caller's to close, and the file stays open without it.
+        assert_eq!(CloseHandle(handle as isize), 1);
+        assert_eq!((file.seek_read(&mut buf, 5).unwrap(), buf[0]), (32, bytes[5]));
+    }
+    // UTF-16 names both ways; a unit that pairs with nothing reads as the replacement character.
+    let wide: Vec<u16> = "G:\\Données\\pack.rpf".encode_utf16().collect();
+    assert_eq!(std::ffi::OsString::from_wide(&wide), std::ffi::OsString::from("G:\\Données\\pack.rpf"));
+    assert_eq!(std::ffi::OsString::from_wide(&[0x61, 0xd800, 0x62]).to_string_lossy(), "a\u{fffd}b");
+    assert_eq!(std::ffi::OsStr::new("é.bin").encode_wide().collect::<Vec<u16>>(), [0xe9, 0x2e, 0x62, 0x69, 0x6e]);
+    // A path joined the Windows way onto a folder of this system is found, whatever its letters' case.
+    let asked = dir.join("data\\pack.rpf");
+    assert!(!asked.exists(), "this system does not find it as spelled");
+    assert_eq!(crate::os_windows::locate(&asked), path);
+    assert_eq!(crate::os_windows::locate(&dir.join("data\\none.rpf")), dir.join("Data").join("none.rpf"), "what is not there keeps the name asked");
+    // A failure's code is Windows' for that failure, not this system's number for it.
+    let missing = std::fs::File::open(dir.join("none")).unwrap_err();
+    assert_eq!(crate::os_windows::io::win32_error(&missing), Some(2));
+    assert_eq!(crate::os_windows::io::win32_error(&std::io::Error::from_raw_os_error(13)), Some(5), "errno 13 (permission denied) is Windows' 5 (access denied), not its 13");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

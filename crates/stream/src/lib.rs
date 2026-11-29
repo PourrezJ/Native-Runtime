@@ -1,5 +1,9 @@
 //! stream: DirectStorage's objects, the streaming pool's two windows, arrival to the card, texture layout.
 
+// On Linux, `windows` is this fork's facade: the same names over `win` and Vulkan.
+#[cfg(not(windows))]
+extern crate facade as windows;
+
 /// A first-use contract check (host::contract!, CONTRACTS.md; diagnostic builds or
 /// `VICTORY_CONTRACTS=1`, the first calls at each site): `$why` is the mismatch named, None when
 /// the contract holds. Evaluated only while the site is checked; never stops the run.

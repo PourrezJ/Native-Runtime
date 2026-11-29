@@ -7,6 +7,8 @@
 //! `LoadLibraryExW` and `GetProcAddress` (`modules.rs`: a Windows library here is the set of
 //! functions written under its name).
 //!
+//! Windows' windows are X11's (`window.rs`).
+//!
 //! A function not yet written is named in `owed.rs`: it links, and a call to it ends the run
 //! with its name. So what the port still owes shows at the first call, never as a wrong answer.
 #![cfg(not(windows))]
@@ -15,6 +17,7 @@
 pub mod affinity;
 pub mod com;
 mod crt;
+pub mod fault;
 pub mod files;
 mod fs;
 pub mod memory;
@@ -25,9 +28,11 @@ pub mod process;
 mod sync;
 pub mod system;
 pub mod teb;
-mod unwind;
+mod text;
+pub(crate) mod unwind;
+pub mod window;
 
-pub use fs::locate;
+pub use fs::{locate, record, win32_error};
 pub use modules::written;
 pub use owed::names as owed;
 

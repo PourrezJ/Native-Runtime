@@ -384,6 +384,7 @@ pub(crate) fn written() -> Vec<(&'static str, usize)> {
 }
 
 mod format;
+mod scan;
 mod start;
 mod stdio;
 #[cfg(test)]

@@ -255,6 +255,13 @@ impl PCSTR {
     pub unsafe fn as_bytes(&self) -> &[u8] {
         unsafe { std::ffi::CStr::from_ptr(self.0 as *const std::ffi::c_char) }.to_bytes()
     }
+    /// The text for printing, bytes that are not UTF-8 shown as the replacement character.
+    ///
+    /// # Safety
+    /// As `as_bytes`.
+    pub unsafe fn display(&self) -> impl std::fmt::Display + '_ {
+        String::from_utf8_lossy(unsafe { self.as_bytes() })
+    }
     /// The text as a `String`, or what in it is not UTF-8.
     ///
     /// # Safety

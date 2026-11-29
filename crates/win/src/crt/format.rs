@@ -12,7 +12,7 @@ extern "C" {
 /// The arguments: the next slot at each read.
 pub(super) struct Args(pub *const u64);
 impl Args {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         let v = unsafe { *self.0 };
         self.0 = unsafe { self.0.add(1) };
         v

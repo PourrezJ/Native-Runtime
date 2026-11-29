@@ -1,6 +1,7 @@
-//! `windows::Win32::UI::WindowsAndMessaging`: windows. NOT YET WRITTEN FOR LINUX: this port
-//! makes no window yet (no X11 or Wayland code is written), so no window exists in a run, and
-//! each call here answers as Windows answers where there is none.
+//! `windows::Win32::UI::WindowsAndMessaging`: windows, as far as the runtime's crates name
+//! them. Real, over `win::window` (a Windows window there is a top-level X11 window; its
+//! module says what is written of windows and what is not): a class, a window, Windows' own
+//! handling of a message, a thread's windows and a window's style.
 
 use crate::core::{Error, Param, Result, BOOL, PCWSTR};
 use crate::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -24,7 +25,8 @@ values! { WINDOW_STYLE:
     WS_OVERLAPPEDWINDOW = 13565952,
 }
 
-/// An icon, a cursor and a menu. None can be made on Linux, so the only value of each is null.
+/// An icon, a cursor and a menu. None can be made on Linux (none is written), so the only
+/// value of each is null.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HICON(pub *mut c_void);
@@ -70,50 +72,71 @@ pub struct WNDCLASSW {
 }
 const _: () = assert!(size_of::<WNDCLASSW>() == 72);
 
-const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
-
-/// Not yet written for Linux: no class is registered. The answer is Windows' own for a
-/// failure, the atom 0, with the last error ERROR_CALL_NOT_IMPLEMENTED.
-pub unsafe fn RegisterClassW(_lpwndclass: *const WNDCLASSW) -> u16 {
-    unsafe { win::process::SetLastError(ERROR_CALL_NOT_IMPLEMENTED) };
-    0
+/// A window class: its procedure under its name, found again by `CreateWindowExW`. The
+/// procedure is in this system's own calling convention (the bindings' `extern "system"`),
+/// and is called so. The style, the icon, the cursor, the brush, the menu and the extra bytes
+/// are not used (none is written). 0 with the last error ERROR_INVALID_PARAMETER for no
+/// class, no name or no procedure, ERROR_CLASS_ALREADY_EXISTS for a name registered already.
+pub unsafe fn RegisterClassW(lpwndclass: *const WNDCLASSW) -> u16 {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    let Some((class, proc)) = (unsafe { lpwndclass.as_ref() }).and_then(|c| Some((c, c.lpfnWndProc?))) else {
+        unsafe { win::process::SetLastError(ERROR_INVALID_PARAMETER) };
+        return 0;
+    };
+    if class.lpszClassName.is_null() {
+        unsafe { win::process::SetLastError(ERROR_INVALID_PARAMETER) };
+        return 0;
+    }
+    let name = String::from_utf16_lossy(unsafe { class.lpszClassName.as_wide() });
+    // The bindings' handle and parameter types are one pointer or integer each, under
+    // transparent wrappers: the procedure's convention is `win`'s native one.
+    win::window::register_native(&name, unsafe { std::mem::transmute::<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT, win::window::NativeProc>(proc) })
 }
 
-/// Not yet written for Linux: no window is made (no X11 or Wayland code is written). The
-/// answer is Windows' own for a failure, a null window, which the bindings give as the
-/// thread's last error: ERROR_CALL_NOT_IMPLEMENTED.
-pub unsafe fn CreateWindowExW<P1, P2>(_dwexstyle: WINDOW_EX_STYLE, _lpclassname: P1, _lpwindowname: P2, _dwstyle: WINDOW_STYLE, _x: i32, _y: i32, _nwidth: i32, _nheight: i32, _hwndparent: Option<HWND>, _hmenu: Option<HMENU>, _hinstance: Option<HINSTANCE>, _lpparam: Option<*const c_void>) -> Result<HWND>
+/// A top-level window of a registered class, on the X display (`win::window`: the size given
+/// is that of the window's own area; its procedure is sent WM_NCCREATE and WM_CREATE before
+/// this returns). The thread's last error when no window is made: the class is not
+/// registered, there is no display (ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION, with the reason
+/// printed), or it is a child or owned window (not written: ERROR_CALL_NOT_IMPLEMENTED).
+pub unsafe fn CreateWindowExW<P1, P2>(dwexstyle: WINDOW_EX_STYLE, lpclassname: P1, lpwindowname: P2, dwstyle: WINDOW_STYLE, x: i32, y: i32, nwidth: i32, nheight: i32, hwndparent: Option<HWND>, hmenu: Option<HMENU>, hinstance: Option<HINSTANCE>, lpparam: Option<*const c_void>) -> Result<HWND>
 where
     P1: Param<PCWSTR>,
     P2: Param<PCWSTR>,
 {
-    unsafe { win::process::SetLastError(ERROR_CALL_NOT_IMPLEMENTED) };
-    Err(Error::from_thread())
+    let (class, name) = (lpclassname.param().unwrap_or_default(), lpwindowname.param().unwrap_or_default());
+    let made = unsafe {
+        win::window::CreateWindowExW(dwexstyle.0, class.0, name.0, dwstyle.0, x, y, nwidth, nheight, hwndparent.map_or(0, |h| h.0 as isize), hmenu.map_or(0, |h| h.0 as usize), hinstance.map_or(0, |h| h.0 as usize), lpparam.map_or(0, |p| p as usize))
+    };
+    if made == 0 { Err(Error::from_thread()) } else { Ok(HWND(made as *mut c_void)) }
 }
 
-/// Windows' own handling of a message a window procedure leaves to it. Not yet written for
-/// Linux: no window exists whose message this could be, and the answer is 0, as Windows
-/// answers for a handle that is no window's.
-pub unsafe fn DefWindowProcW(_hwnd: HWND, _msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> LRESULT {
-    LRESULT(0)
+/// Windows' own handling of a message a window procedure leaves to it (`win::window`:
+/// WM_NCCREATE is accepted, WM_CLOSE destroys the window, any other is answered 0).
+pub unsafe fn DefWindowProcW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    LRESULT(unsafe { win::window::DefWindowProcW(hwnd.0 as isize, msg, wparam.0, lparam.0) })
 }
 
 /// What EnumThreadWindows calls for each window; FALSE from it ends the listing.
 pub type WNDENUMPROC = Option<unsafe extern "system" fn(param0: HWND, param1: LPARAM) -> BOOL>;
 
-const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
-
-/// The windows of a thread, each given to `lpfn`. Not yet written for Linux: no window can be
-/// made, so no thread has one; `lpfn` is not called and the answer is FALSE, as Windows
-/// answers for a thread without windows.
-pub unsafe fn EnumThreadWindows(_dwthreadid: u32, _lpfn: WNDENUMPROC, _lparam: LPARAM) -> BOOL {
-    BOOL(0)
+/// The windows a thread made, each given to `lpfn` in the order they were made, until it
+/// answers FALSE. The answer is what the last call answered; FALSE for a thread with no
+/// window (as Windows answers) and for no function.
+pub unsafe fn EnumThreadWindows(dwthreadid: u32, lpfn: WNDENUMPROC, lparam: LPARAM) -> BOOL {
+    let Some(f) = lpfn else { return BOOL(0) };
+    let mut last = BOOL(0);
+    for hwnd in win::window::thread_windows(dwthreadid) {
+        last = unsafe { f(HWND(hwnd as *mut c_void), lparam) };
+        if !last.as_bool() {
+            break;
+        }
+    }
+    last
 }
 
-/// One of a window's values. Not yet written for Linux: no handle is a window's, so the
-/// answer is Windows' own for such a handle, 0 with the last error
-/// ERROR_INVALID_WINDOW_HANDLE.
-pub unsafe fn GetWindowLongW(_hwnd: HWND, _nindex: WINDOW_LONG_PTR_INDEX) -> i32 {
-    unsafe { win::process::SetLastError(ERROR_INVALID_WINDOW_HANDLE) };
-    0
+/// One of a window's values: its style (GWL_STYLE) or its extended style (index -20). Any
+/// other index answers 0 with the last error ERROR_INVALID_INDEX (window extra values are not
+/// written), a handle that is no window's 0 with ERROR_INVALID_WINDOW_HANDLE.
+pub unsafe fn GetWindowLongW(hwnd: HWND, nindex: WINDOW_LONG_PTR_INDEX) -> i32 {
+    win::window::window_long(hwnd.0 as isize, nindex.0)
 }

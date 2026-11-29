@@ -920,7 +920,10 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
     #[cfg(windows)]
     crate::crash::install();
     #[cfg(not(windows))]
-    log!("host: crash reports are not written for Linux yet (a fault ends the run with the system's own message)");
+    {
+        win::fault::install();
+        log!("host: on Linux a fault ends the run with a short report (the place and the callers found on the stack); the run's full crash report is not written yet");
+    }
     crate::timer::start();
     crate::meter::start();
     log!("host: {}: mapped at {:#x} (preferred {:#x}), {} patch sites checked", exe.display(), img.base, img.preferred, sites.len());

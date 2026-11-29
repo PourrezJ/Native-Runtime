@@ -224,6 +224,15 @@ unsafe extern "win64" fn rand_s(out: *mut u32) -> i32 {
     0
 }
 
+/// Seconds since 1970, also written through the pointer when one is given.
+unsafe extern "win64" fn time64(out: *mut i64) -> i64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    if !out.is_null() {
+        unsafe { *out = now };
+    }
+    now
+}
+
 pub(super) fn written() -> Vec<(&'static str, usize)> {
     macro_rules! t { ($($name:literal = $f:expr),* $(,)?) => { vec![$(($name, $f as *const () as usize)),*] } }
     t![
@@ -237,7 +246,7 @@ pub(super) fn written() -> Vec<(&'static str, usize)> {
         "_get_narrow_winmain_command_line" = get_narrow_winmain_command_line,
         "_register_thread_local_exe_atexit_callback" = register_thread_local_exe_atexit_callback,
         "_seh_filter_exe" = seh_filter, "_seh_filter_dll" = seh_filter,
-        "qsort" = qsort, "bsearch" = bsearch, "rand" = rand, "srand" = srand, "rand_s" = rand_s,
+        "_time64" = time64, "qsort" = qsort, "bsearch" = bsearch, "rand" = rand, "srand" = srand, "rand_s" = rand_s,
     ]
 }
 
@@ -296,6 +305,9 @@ mod tests {
             let (mut x, mut y) = (0, 0);
             assert_eq!((rand_s(&mut x), rand_s(&mut y), rand_s(std::ptr::null_mut())), (0, 0, EINVAL));
             assert_ne!(x, y);
+            let mut t = 0;
+            let now = time64(&mut t);
+            assert!(now == t && now > 1_700_000_000 && time64(std::ptr::null_mut()) >= now);
         }
     }
 }

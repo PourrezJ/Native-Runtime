@@ -2,13 +2,17 @@
 //! fences, queues, lists, pipelines), as the runtime's memory, shader and graphics crates name
 //! them, with Direct3D's own structures and values.
 //!
-//! What answers for real is what needs no card: an object's description, the device it came
-//! from, its name and private data, its casts and its reference count, by method and through
-//! its table alike. Every call that would make or touch card memory is NOT YET WRITTEN OVER
-//! VULKAN and says E_NOTIMPL (or, where Direct3D's signature has no result, a value that
-//! claims nothing: 0). No device can be made yet (`D3D12CreateDevice`), so a run reaches none
-//! of them; they are here so the crates above build, and so each one's place and signature is
-//! ready for the change that writes it over `vk::Card`.
+//! What answers for real: an object's description, the device it came from, its name and
+//! private data, its casts and its reference count, by method and through its table alike;
+//! and, over the process's Vulkan card: the device (`D3D12CreateDevice`) and its feature
+//! answers (`crate::features`); heaps, buffers and textures, placed and committed, their sizes
+//! and their footprints in a buffer (`crate::card`, `crate::formats`); descriptor heaps and the
+//! views and samplers written into them (`crate::descriptors`); fences, command queues,
+//! allocators and lists as far as barriers, copies and clears (`crate::work`). Everything
+//! else that needs the card (draws, dispatches, pipelines, root signatures, queries, reserved
+//! resources, ray tracing) is NOT YET WRITTEN OVER VULKAN and says E_NOTIMPL or, where
+//! Direct3D's signature has no result, does nothing or answers a value that claims nothing
+//! (0), and says so once on the error stream the first time it is called (`work::owed`).
 //!
 //! The file has three parts: what the memory and shader crates name, written by hand; the
 //! tables; and the larger part the graphics crate names, whose data and signatures are
@@ -17,7 +21,8 @@
 use crate::core::{Error, Interface, IUnknown, Param, Result, BOOL, GUID, HRESULT, PCSTR, PCWSTR};
 use crate::object::{not_written, unspelled, UnspelledSlot};
 use crate::object::{absent_interface, interface, Kind, Object};
-use crate::Win32::Foundation::{E_INVALIDARG, HANDLE, LUID, S_OK};
+use crate::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY, HANDLE, LUID, RECT, S_OK};
+use vk::ash::vk as raw;
 use crate::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL, ID3DBlob};
 use crate::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use std::ffi::c_void;
@@ -622,11 +627,44 @@ interface!(ID3D12Device1, 0x77acce80_638e_4e65_8895_c1f23386863e, kinds: [Device
 interface!(ID3D12Device2, 0x30baa41e_b15b_475c_a0bb_1af5c5b64328, kinds: [Device], bases: [ID3D12Object, ID3D12Device, ID3D12Device1], parent: ID3D12Device1, vtable: ID3D12Device2_Vtbl);
 interface!(ID3D12Device3, 0x81dadc15_2bad_4392_93c5_101345c4aa98, kinds: [Device], bases: [ID3D12Object, ID3D12Device, ID3D12Device1, ID3D12Device2], parent: ID3D12Device2, vtable: ID3D12Device3_Vtbl);
 
-/// Not yet written over Vulkan: no device is made, `result__` is left as it was and the
-/// answer is E_NOTIMPL. (It will open the card, `vk::Card::open`, and put it behind an
-/// `ID3D12Device`; until then no Direct3D object exists in a Linux run.)
-pub unsafe fn D3D12CreateDevice<P0: Param<IUnknown>, T: Interface>(_padapter: P0, _minimumfeaturelevel: D3D_FEATURE_LEVEL, _result__: *mut Option<T>) -> Result<()> {
-    Err(Error::not_yet("D3D12CreateDevice"))
+/// The device over the process's card (`crate::card::shared`: opened once, at the first call
+/// that needs it, and shared; a Vulkan device is not opened per call). `padapter` is none (the
+/// default adapter) or one of DXGI's adapters here, which are that same card. As Direct3D
+/// gives one device per adapter in a process, the device object is the same one for as long
+/// as it lives. DXGI_ERROR_UNSUPPORTED, with the reason as the error's text, when there is no
+/// card to open or the card does not reach `minimumfeaturelevel` (`features::feature_level`
+/// says how a level is read from Vulkan); E_INVALIDARG for an adapter that is not DXGI's;
+/// E_NOINTERFACE for an interface a device has not. `result__` is written on success only.
+pub unsafe fn D3D12CreateDevice<P0: Param<IUnknown>, T: Interface>(padapter: P0, minimumfeaturelevel: D3D_FEATURE_LEVEL, result__: *mut Option<T>) -> Result<()> {
+    let card = match padapter.param() {
+        None => crate::card::shared().map_err(|e| Error::new(crate::card::DXGI_ERROR_UNSUPPORTED, e))?,
+        Some(adapter) => match adapter.ours().map(|o| &o.kind) {
+            Some(Kind::Adapter { card, .. }) => card.clone(),
+            _ => return Err(Error::new(E_INVALIDARG, "D3D12CreateDevice: the adapter given is not one of DXGI's")),
+        },
+    };
+    let level = crate::features::feature_level(&card).map_err(|e| Error::new(crate::card::DXGI_ERROR_UNSUPPORTED, e))?;
+    if minimumfeaturelevel.0 > level.0 {
+        return Err(Error::new(crate::card::DXGI_ERROR_UNSUPPORTED, format!("{} is read as Direct3D feature level {:#x}, below the {:#x} asked", card.name(), level.0, minimumfeaturelevel.0)));
+    }
+    // The one device, found while it lives and made when there is none.
+    static DEVICE: std::sync::Mutex<std::sync::Weak<Object>> = std::sync::Mutex::new(std::sync::Weak::new());
+    let device = {
+        let mut held = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        match crate::object::Ref::alive(&held) {
+            Some(d) => ID3D12Device(d),
+            None => {
+                let d = ID3D12Device::over(card);
+                *held = d.0.weak();
+                d
+            }
+        }
+    };
+    let typed = device.cast::<T>()?;
+    if !result__.is_null() {
+        unsafe { *result__ = Some(typed) };
+    }
+    Ok(())
 }
 
 absent_interface!(
@@ -653,6 +691,9 @@ impl ID3D12InfoQueue {
         match self.0 {}
     }
     pub unsafe fn ClearStoredMessages(&self) {
+        match self.0 {}
+    }
+    pub unsafe fn GetNumMessagesDiscardedByMessageCountLimit(&self) -> u64 {
         match self.0 {}
     }
 }
@@ -713,56 +754,193 @@ impl ID3D12DeviceChild {
 }
 
 impl ID3D12Device {
-    /// The device over an opened card: the one place a device comes into being.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn over(card: vk::Card) -> ID3D12Device {
+    /// The device over the process's card: the one place a device comes into being.
+    pub(crate) fn over(card: std::sync::Arc<vk::Card>) -> ID3D12Device {
         ID3D12Device(Object::new(Kind::Device { card }))
     }
 
     /// The card behind the device.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn card(&self) -> &vk::Card {
+    pub(crate) fn card(&self) -> &std::sync::Arc<vk::Card> {
         match &self.0.kind {
             Kind::Device { card } => card,
             _ => unreachable!("an ID3D12Device is made over a device object only"),
         }
     }
 
-    /// Not yet written over Vulkan: the answer is a zero identifier, which names no adapter.
+    /// The identifier of the device's adapter, by which DXGI finds it again
+    /// (`IDXGIFactory4::EnumAdapterByLuid`): `crate::card::luid` says where it comes from.
     pub unsafe fn GetAdapterLuid(&self) -> LUID {
-        LUID::default()
+        crate::card::luid(self.card())
     }
 
-    /// Not yet written over Vulkan: E_NOTIMPL for every feature, and the caller's structure is
-    /// left as it was (so a feature reads as not supported).
-    pub unsafe fn CheckFeatureSupport(&self, _feature: D3D12_FEATURE, _pfeaturesupportdata: *mut c_void, _featuresupportdatasize: u32) -> Result<()> {
-        Err(Error::not_yet("ID3D12Device::CheckFeatureSupport"))
+    /// What the card can do, as Direct3D asks it: the caller's structure for `feature` is
+    /// filled from the card's Vulkan properties and features, each field by a mapping written
+    /// at its place in `crate::features`, and a field with no such mapping yet reads "absent".
+    /// Answered: D3D12_OPTIONS, OPTIONS1, OPTIONS5, OPTIONS7, OPTIONS12, OPTIONS13 and
+    /// OPTIONS16. Not yet written over Vulkan (E_NOTIMPL by name, the structure left as it
+    /// was): the shader model, the root signature version, OPTIONS19 (the descriptor heaps'
+    /// sizes) and a format's support and planes. E_INVALIDARG for any other feature, a null
+    /// structure, or a size that is not the structure's, as Direct3D answers those.
+    pub unsafe fn CheckFeatureSupport(&self, feature: D3D12_FEATURE, pfeaturesupportdata: *mut c_void, featuresupportdatasize: u32) -> Result<()> {
+        unsafe { crate::features::check(self.card(), feature, pfeaturesupportdata, featuresupportdatasize) }
     }
 
-    /// Not yet written over Vulkan: no heap is made, `result__` is left as it was, E_NOTIMPL.
-    pub unsafe fn CreateHeap<T: Interface>(&self, _pdesc: *const D3D12_HEAP_DESC, _result__: *mut Option<T>) -> Result<()> {
-        Err(Error::not_yet("ID3D12Device::CreateHeap"))
+    /// A heap of the card's memory, zeroed unless D3D12_HEAP_FLAG_CREATE_NOT_ZEROED is given.
+    /// The heap's type chooses the Vulkan memory (`place_of`): a default heap is the card's
+    /// own memory; an upload and a read-back heap are system memory the card reaches; a GPU
+    /// upload heap is the card's own memory that the processor writes. E_INVALIDARG for a size
+    /// of 0, an alignment Direct3D has not, a type the card has no memory for (a GPU upload
+    /// heap where OPTIONS16 says there is none) or an interface a heap has not;
+    /// E_OUTOFMEMORY when the card has no more. `result__` is written on success only.
+    pub unsafe fn CreateHeap<T: Interface>(&self, pdesc: *const D3D12_HEAP_DESC, result__: *mut Option<T>) -> Result<()> {
+        let Some(desc) = (unsafe { pdesc.as_ref() }) else { return Err(Error::new(E_INVALIDARG, "CreateHeap: no description")) };
+        if desc.SizeInBytes == 0 || ![0, 0x1_0000, 0x40_0000].contains(&desc.Alignment) {
+            return Err(Error::new(E_INVALIDARG, format!("CreateHeap: {:#x} bytes on a {:#x} line is no heap Direct3D makes", desc.SizeInBytes, desc.Alignment)));
+        }
+        let memory = crate::card::HeapMemory::made(self.card(), place_of(&desc.Properties)?, desc.SizeInBytes, !desc.Flags.contains(D3D12_HEAP_FLAG_CREATE_NOT_ZEROED))?;
+        let heap = ID3D12Heap(Object::new(Kind::Heap { device: self.clone(), desc: *desc, memory: Some(memory) })).cast::<T>()?;
+        if !result__.is_null() {
+            unsafe { *result__ = Some(heap) };
+        }
+        Ok(())
     }
 
-    /// Not yet written over Vulkan: no resource is made, `result__` is left as it was, E_NOTIMPL.
-    pub unsafe fn CreatePlacedResource<P0: Param<ID3D12Heap>, T: Interface>(&self, _pheap: P0, _heapoffset: u64, _pdesc: *const D3D12_RESOURCE_DESC, _initialstate: D3D12_RESOURCE_STATES, _poptimizedclearvalue: Option<*const D3D12_CLEAR_VALUE>, _result__: *mut Option<T>) -> Result<()> {
-        Err(Error::not_yet("ID3D12Device::CreatePlacedResource"))
+    /// A buffer or a texture in a heap, at `heapoffset` (on Direct3D's 64 KiB line). A buffer
+    /// is a Vulkan buffer bound there, usable every way Direct3D uses a buffer; its initial
+    /// state and the clear value say nothing about its memory and are not kept. A texture is
+    /// a Vulkan picture bound there (`crate::card::Texture` says of what format and uses),
+    /// which the next submission takes to the layout of `initialstate` (`crate::work`'s rule);
+    /// its clear value is advice for a faster clear that Vulkan has no place for. E_INVALIDARG
+    /// for no heap, a heap with no memory, a heap whose flags deny it this kind of resource,
+    /// a description that is nothing Direct3D makes or the card cannot make, an offset off
+    /// the line, or a resource that does not fit the heap. `result__` is written on success only.
+    pub unsafe fn CreatePlacedResource<P0: Param<ID3D12Heap>, T: Interface>(&self, pheap: P0, heapoffset: u64, pdesc: *const D3D12_RESOURCE_DESC, initialstate: D3D12_RESOURCE_STATES, _poptimizedclearvalue: Option<*const D3D12_CLEAR_VALUE>, result__: *mut Option<T>) -> Result<()> {
+        let Some(desc) = (unsafe { pdesc.as_ref() }) else { return Err(Error::new(E_INVALIDARG, "CreatePlacedResource: no resource description")) };
+        let made = if is_texture(desc) { self.texture_placed(pheap.param(), heapoffset, desc, crate::work::layout_of_state(initialstate), &[], "CreatePlacedResource")? } else { self.placed(pheap.param(), heapoffset, buffer_described(pdesc)?, "CreatePlacedResource")? }.cast::<T>()?;
+        if !result__.is_null() {
+            unsafe { *result__ = Some(made) };
+        }
+        Ok(())
     }
 
-    /// Not yet written over Vulkan: no resource is made, `result__` is left as it was, E_NOTIMPL.
-    pub unsafe fn CreateCommittedResource<T: Interface>(&self, _pheapproperties: *const D3D12_HEAP_PROPERTIES, _heapflags: D3D12_HEAP_FLAGS, _pdesc: *const D3D12_RESOURCE_DESC, _initialresourcestate: D3D12_RESOURCE_STATES, _poptimizedclearvalue: Option<*const D3D12_CLEAR_VALUE>, _result__: *mut Option<T>) -> Result<()> {
-        Err(Error::not_yet("ID3D12Device::CreateCommittedResource"))
+    /// The resource object over what was made on the card: it gets its number (by which
+    /// descriptors name it) and, a texture, its first layout owed to the next submission.
+    fn resource(&self, desc: D3D12_RESOURCE_DESC, heap: D3D12_HEAP_PROPERTIES, heap_flags: D3D12_HEAP_FLAGS, buffer: Option<crate::card::Buffer>, texture: Option<crate::card::Texture>, first: raw::ImageLayout) -> Result<ID3D12Resource> {
+        let made = ID3D12Resource(Object::new(Kind::Resource { device: self.clone(), desc, heap, heap_flags, buffer, texture, id: crate::descriptors::Registered::new() }));
+        crate::descriptors::list(&made);
+        if let Some(t) = made.texture() {
+            crate::work::engine()?.first(t, first);
+        }
+        Ok(made)
     }
 
-    /// Not yet written over Vulkan: the answer is 0 bytes on a 0 alignment, which is no
-    /// allocation's size (the card's own figure for a description is not asked yet).
-    pub unsafe fn GetResourceAllocationInfo(&self, _visiblemask: u32, _presourcedescs: &[D3D12_RESOURCE_DESC]) -> D3D12_RESOURCE_ALLOCATION_INFO {
-        D3D12_RESOURCE_ALLOCATION_INFO::default()
+    /// The work of placing a buffer, for CreatePlacedResource and CreatePlacedResource2 (`call`
+    /// names which in an error's text): the checks, and a Vulkan buffer bound in the heap's memory.
+    pub(crate) fn placed(&self, heap: Option<ID3D12Heap>, heapoffset: u64, desc: D3D12_RESOURCE_DESC, call: &'static str) -> Result<ID3D12Resource> {
+        let Some(heap) = heap else { return Err(Error::new(E_INVALIDARG, format!("{call}: no heap"))) };
+        let Kind::Heap { desc: heap_desc, memory: Some(memory), .. } = &heap.0.kind else { return Err(Error::new(E_INVALIDARG, format!("{call}: the heap has no memory on the card"))) };
+        if heap_desc.Flags.contains(D3D12_HEAP_FLAG_DENY_BUFFERS) {
+            return Err(Error::new(E_INVALIDARG, format!("{call}: the heap's flags ({:#x}) deny it this resource", heap_desc.Flags.0)));
+        }
+        if heapoffset % crate::card::LINE != 0 {
+            return Err(Error::new(E_INVALIDARG, format!("{call}: offset {heapoffset:#x} is off the 64 KiB line")));
+        }
+        let buffer = crate::card::Buffer::placed(memory, heapoffset, desc.Width)?;
+        self.resource(desc, heap_desc.Properties, heap_desc.Flags, Some(buffer), None, raw::ImageLayout::UNDEFINED)
     }
 
-    /// Not yet written over Vulkan: the answer is 0, which is no descriptor's size.
-    pub unsafe fn GetDescriptorHandleIncrementSize(&self, _descriptorheaptype: D3D12_DESCRIPTOR_HEAP_TYPE) -> u32 {
-        0
+    /// The work of placing a texture, for CreatePlacedResource and CreatePlacedResource2: the
+    /// checks, and a Vulkan picture bound in the heap's memory, to be found in layout `first`.
+    /// The offset is on the line the texture's own size was answered with (4 KiB for a small
+    /// one asked so, else 64 KiB).
+    pub(crate) fn texture_placed(&self, heap: Option<ID3D12Heap>, heapoffset: u64, desc: &D3D12_RESOURCE_DESC, first: raw::ImageLayout, castable: &[DXGI_FORMAT], call: &'static str) -> Result<ID3D12Resource> {
+        let Some(heap) = heap else { return Err(Error::new(E_INVALIDARG, format!("{call}: no heap"))) };
+        let Kind::Heap { desc: heap_desc, memory: Some(memory), .. } = &heap.0.kind else { return Err(Error::new(E_INVALIDARG, format!("{call}: the heap has no memory on the card"))) };
+        // A heap made for some kinds of resource only takes no other, as Direct3D refuses it.
+        let target = (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 != 0;
+        if heap_desc.Flags.contains(if target { D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES } else { D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES }) {
+            return Err(Error::new(E_INVALIDARG, format!("{call}: the heap's flags ({:#x}) deny it this resource", heap_desc.Flags.0)));
+        }
+        let (_, line) = crate::card::Texture::needs(self.card(), desc, castable)?;
+        if heapoffset % line != 0 {
+            return Err(Error::new(E_INVALIDARG, format!("{call}: offset {heapoffset:#x} is off the texture's {line:#x} line")));
+        }
+        let texture = crate::card::Texture::placed(memory, heapoffset, desc, castable)?;
+        self.resource(*texture.desc(), heap_desc.Properties, heap_desc.Flags, None, Some(texture), first)
+    }
+
+    /// A texture with memory of its own of the kind the heap properties name, to be found in
+    /// layout `first`: CreateCommittedResource's and CreateCommittedResource3's work for a
+    /// texture, and how a swap chain's buffers are made.
+    pub(crate) fn texture_committed(&self, heap: &D3D12_HEAP_PROPERTIES, heapflags: D3D12_HEAP_FLAGS, desc: &D3D12_RESOURCE_DESC, first: raw::ImageLayout, castable: &[DXGI_FORMAT]) -> Result<ID3D12Resource> {
+        let texture = crate::card::Texture::committed(self.card(), place_of(heap)?, desc, castable)?;
+        self.resource(*texture.desc(), *heap, heapflags, None, Some(texture), first)
+    }
+
+    /// A buffer or a texture with memory of its own, of the kind the heap properties name
+    /// (`place_of`, as CreateHeap). A buffer's memory is zeroed, and its initial state and
+    /// the clear value are not kept; a texture is as CreatePlacedResource makes one, its
+    /// first bytes not defined (Direct3D asks a target to be cleared before it is read; a
+    /// texture that is no target is filled by its maker). E_INVALIDARG for a description
+    /// that is nothing Direct3D makes or the card cannot make, or heap properties the card
+    /// has no memory for; E_OUTOFMEMORY when the card has no more. `result__` is written on
+    /// success only.
+    pub unsafe fn CreateCommittedResource<T: Interface>(&self, pheapproperties: *const D3D12_HEAP_PROPERTIES, heapflags: D3D12_HEAP_FLAGS, pdesc: *const D3D12_RESOURCE_DESC, initialresourcestate: D3D12_RESOURCE_STATES, _poptimizedclearvalue: Option<*const D3D12_CLEAR_VALUE>, result__: *mut Option<T>) -> Result<()> {
+        let made = unsafe { self.committed(pheapproperties, heapflags, pdesc, crate::work::layout_of_state(initialresourcestate), &[]) }?.cast::<T>()?;
+        if !result__.is_null() {
+            unsafe { *result__ = Some(made) };
+        }
+        Ok(())
+    }
+
+    /// CreateCommittedResource's work, for the methods and for the table's slots.
+    unsafe fn committed(&self, pheapproperties: *const D3D12_HEAP_PROPERTIES, heapflags: D3D12_HEAP_FLAGS, pdesc: *const D3D12_RESOURCE_DESC, first: raw::ImageLayout, castable: &[DXGI_FORMAT]) -> Result<ID3D12Resource> {
+        let Some(desc) = (unsafe { pdesc.as_ref() }) else { return Err(Error::new(E_INVALIDARG, "CreateCommittedResource: no resource description")) };
+        let Some(heap) = (unsafe { pheapproperties.as_ref() }) else { return Err(Error::new(E_INVALIDARG, "CreateCommittedResource: no heap properties")) };
+        if is_texture(desc) {
+            return self.texture_committed(heap, heapflags, desc, first, castable);
+        }
+        let desc = buffer_described(pdesc)?;
+        let buffer = crate::card::Buffer::committed(self.card(), place_of(heap)?, desc.Width)?;
+        self.resource(desc, *heap, heapflags, Some(buffer), None, raw::ImageLayout::UNDEFINED)
+    }
+
+    /// The bytes and the line an allocation holding the described resources needs, each after
+    /// the one before on its own line. For a buffer: what the card needs for it
+    /// (vkGetBufferMemoryRequirements), on Direct3D's 64 KiB line at least. For a texture:
+    /// what the card needs for such a picture (vkGetImageMemoryRequirements), rounded as
+    /// Direct3D rounds (`crate::card::Texture::needs`). For a description that is nothing
+    /// Direct3D makes or the card cannot make (the reason is in that function's errors):
+    /// SizeInBytes u64::MAX, Direct3D's own answer for a description it cannot size.
+    pub unsafe fn GetResourceAllocationInfo(&self, _visiblemask: u32, presourcedescs: &[D3D12_RESOURCE_DESC]) -> D3D12_RESOURCE_ALLOCATION_INFO {
+        let all: Vec<_> = presourcedescs.iter().map(|d| (*d, &[][..])).collect();
+        unsafe { self.allocation_info(&all, std::ptr::null_mut()) }
+    }
+
+    /// GetResourceAllocationInfo's work for all its forms: each description with the formats
+    /// its texture may be cast to, and where each one's own offset, line and size are written
+    /// (null: nowhere).
+    pub(crate) unsafe fn allocation_info(&self, descs: &[(D3D12_RESOURCE_DESC, &[DXGI_FORMAT])], each: *mut D3D12_RESOURCE_ALLOCATION_INFO1) -> D3D12_RESOURCE_ALLOCATION_INFO {
+        let unsized_ = D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: u64::MAX, Alignment: 0 };
+        let (mut end, mut line) = (0u64, 0u64);
+        for (i, (d, castable)) in descs.iter().enumerate() {
+            let needs = if is_texture(d) { crate::card::Texture::needs(self.card(), d, castable) } else { buffer_described(d).and_then(|d| crate::card::buffer_needs(self.card(), d.Width)) };
+            let Ok((bytes, on)) = needs else { return unsized_ };
+            let at = end.next_multiple_of(on);
+            if !each.is_null() {
+                unsafe { *each.add(i) = D3D12_RESOURCE_ALLOCATION_INFO1 { Offset: at, Alignment: on, SizeInBytes: bytes } };
+            }
+            end = at + bytes;
+            line = line.max(on);
+        }
+        if descs.is_empty() { unsized_ } else { D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: end, Alignment: line } }
+    }
+
+    /// The step from one slot of a descriptor heap to the next: the size of this crate's
+    /// record of a slot (`crate::descriptors::STEP`), the same for the four kinds of heap; 0
+    /// for a type Direct3D has not.
+    pub unsafe fn GetDescriptorHandleIncrementSize(&self, descriptorheaptype: D3D12_DESCRIPTOR_HEAP_TYPE) -> u32 {
+        if (0..4).contains(&descriptorheaptype.0) { crate::descriptors::STEP as u32 } else { 0 }
     }
 
     /// Not yet written over Vulkan: no root signature is made, E_NOTIMPL.
@@ -775,9 +953,14 @@ impl ID3D12Device {
         Err(Error::not_yet("ID3D12Device::CreateGraphicsPipelineState"))
     }
 
-    /// Not yet written over Vulkan: no fence is made, E_NOTIMPL.
-    pub unsafe fn CreateFence<T: Interface>(&self, _initialvalue: u64, _flags: D3D12_FENCE_FLAGS) -> Result<T> {
-        Err(Error::not_yet("ID3D12Device::CreateFence"))
+    /// A fence with the value given (`crate::work::Fence`: a number of this crate's own,
+    /// which a queue's Signal writes once the card is done with what came before it). The
+    /// flags say the fence may later be shared with another process or adapter; that sharing
+    /// is a call of its own (CreateSharedHandle), which is not written and says so, so a
+    /// fence made with those flags is a fence like any other until then.
+    pub unsafe fn CreateFence<T: Interface>(&self, initialvalue: u64, _flags: D3D12_FENCE_FLAGS) -> Result<T> {
+        crate::work::engine()?;
+        ID3D12Fence(Object::new(Kind::Fence { device: self.clone(), fence: crate::work::Fence::new(initialvalue) })).cast()
     }
 }
 
@@ -790,26 +973,96 @@ impl ID3D12Device1 {
 }
 
 impl ID3D12Device3 {
-    /// Not yet written over Vulkan: no heap is opened over the memory at `paddress`, E_NOTIMPL.
-    /// (This is how the memory crate puts the game's own pages on the card on Windows; over
-    /// Vulkan the same end is reached the other way round, the card's memory mapped at the
-    /// game's address, `vk::Card::map_at`. That design is not written here.)
-    pub unsafe fn OpenExistingHeapFromAddress<T: Interface>(&self, _paddress: *const c_void) -> Result<T> {
-        Err(Error::not_yet("ID3D12Device3::OpenExistingHeapFromAddress"))
+    /// The allocation of this process that starts at `paddress` (VirtualAlloc's, or a
+    /// section's view) as a heap of the card, which then reads and writes those very pages:
+    /// VK_EXT_external_memory_host. The heap is as large as the allocation and described as
+    /// Direct3D describes such a heap: a custom heap of system memory (pool L0, write-back),
+    /// shared across adapters. E_INVALIDARG when no allocation starts at `paddress`;
+    /// DXGI_ERROR_UNSUPPORTED when the card takes no processor memory at all; and when the
+    /// card's driver refuses this memory, E_INVALIDARG with the driver's code as the text (or
+    /// E_OUTOFMEMORY, when that is its word). A driver decides which mappings it takes: this
+    /// machine's Radeon driver takes anonymous memory and refuses a shared file's pages.
+    /// Nothing is tried in a refusal's place: the caller's own fallback is the answer to it.
+    pub unsafe fn OpenExistingHeapFromAddress<T: Interface>(&self, paddress: *const c_void) -> Result<T> {
+        self.opened(crate::card::HeapMemory::over_address(self.card(), paddress as usize)?)
     }
 
-    /// Not yet written over Vulkan: no heap is opened over the section, E_NOTIMPL.
-    pub unsafe fn OpenExistingHeapFromFileMapping<T: Interface>(&self, _hfilemapping: HANDLE) -> Result<T> {
-        Err(Error::not_yet("ID3D12Device3::OpenExistingHeapFromFileMapping"))
+    /// The section behind `hfilemapping` as a heap of the card: a view of the whole section is
+    /// mapped by this call, given to the card as `OpenExistingHeapFromAddress` gives memory,
+    /// and kept mapped for the heap's life (Vulkan has no way to take a section by its handle).
+    /// The handle's own error when it is no section; the card's refusal as
+    /// `OpenExistingHeapFromAddress` says it, with the view unmapped again. A section's pages
+    /// are a shared file's: on this machine's Radeon driver the answer is that refusal.
+    pub unsafe fn OpenExistingHeapFromFileMapping<T: Interface>(&self, hfilemapping: HANDLE) -> Result<T> {
+        self.opened(crate::card::HeapMemory::over_section(self.card(), hfilemapping.0 as isize)?)
+    }
+
+    /// The heap object over processor memory given to the card, described as Direct3D
+    /// describes an opened heap.
+    fn opened<T: Interface>(&self, memory: std::sync::Arc<crate::card::HeapMemory>) -> Result<T> {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: memory.size(),
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM, CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, MemoryPoolPreference: D3D12_MEMORY_POOL_L0, CreationNodeMask: 0, VisibleNodeMask: 0 },
+            Alignment: crate::card::LINE,
+            Flags: D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER,
+        };
+        ID3D12Heap(Object::new(Kind::Heap { device: self.cast()?, desc, memory: Some(memory) })).cast()
     }
 }
 
+/// The Vulkan memory a Direct3D heap of these properties is made of (`vk::Place` says which
+/// memory types each kind takes):
+/// - D3D12_HEAP_TYPE_DEFAULT: the card's own memory (`Place::Card`: device-local, and a type
+///   the processor cannot reach where the card has one).
+/// - D3D12_HEAP_TYPE_UPLOAD: memory the processor writes and the card reads (`Place::System`:
+///   host-visible and coherent, in system memory where the card has a heap of it, as a
+///   discrete card has; else the card's own, as on an integrated one).
+/// - D3D12_HEAP_TYPE_READBACK: the same, of a type the processor caches where there is one
+///   (`Place::SystemCached`), since the processor reads it.
+/// - D3D12_HEAP_TYPE_GPU_UPLOAD: the card's own memory that the processor writes directly
+///   (`Place::CardWritable`: device-local, host-visible and coherent, in a heap of the card's own).
+/// - D3D12_HEAP_TYPE_CUSTOM, by its page property and pool: not available to the processor
+///   (in pool L1, or in L0 as a card with no memory of its own names it:
+///   `GetCustomHeapProperties`) is a default heap's memory; write-combined in L0 an upload
+///   heap's; write-back in L0 a read-back heap's; either of those two in L1 a GPU upload heap's.
+/// Anything else is no heap Direct3D makes: E_INVALIDARG.
+fn place_of(p: &D3D12_HEAP_PROPERTIES) -> Result<vk::Place> {
+    Ok(match (p.Type, p.CPUPageProperty, p.MemoryPoolPreference) {
+        (D3D12_HEAP_TYPE_DEFAULT, ..) => vk::Place::Card,
+        (D3D12_HEAP_TYPE_UPLOAD, ..) => vk::Place::System,
+        (D3D12_HEAP_TYPE_READBACK, ..) => vk::Place::SystemCached,
+        (D3D12_HEAP_TYPE_GPU_UPLOAD, ..) => vk::Place::CardWritable,
+        (D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_MEMORY_POOL_L1 | D3D12_MEMORY_POOL_L0) => vk::Place::Card,
+        (D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_MEMORY_POOL_L0) => vk::Place::System,
+        (D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0) => vk::Place::SystemCached,
+        (D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE | D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L1) => vk::Place::CardWritable,
+        _ => return Err(Error::new(E_INVALIDARG, format!("heap type {} with page property {} in pool {} is no heap Direct3D makes", p.Type.0, p.CPUPageProperty.0, p.MemoryPoolPreference.0))),
+    })
+}
+
+/// Whether a description is a texture's (one, two or three dimensions).
+fn is_texture(d: &D3D12_RESOURCE_DESC) -> bool {
+    [D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D].contains(&d.Dimension)
+}
+
+/// The description at `pdesc` when it is a buffer's as Direct3D asks one (one row, one
+/// element, one level, no format, row-major, one sample, some bytes): E_INVALIDARG when it is
+/// not so, or null.
+fn buffer_described(pdesc: *const D3D12_RESOURCE_DESC) -> Result<D3D12_RESOURCE_DESC> {
+    let Some(d) = (unsafe { pdesc.as_ref() }) else { return Err(Error::new(E_INVALIDARG, "no resource description")) };
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        return Err(Error::new(E_INVALIDARG, format!("resource dimension {} is no buffer's", d.Dimension.0)));
+    }
+    let ok = d.Width != 0 && d.Height == 1 && d.DepthOrArraySize == 1 && d.MipLevels == 1 && d.Format.0 == 0 && d.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR && d.SampleDesc.Count == 1 && d.SampleDesc.Quality == 0 && [0, 0x1_0000].contains(&d.Alignment);
+    if ok { Ok(*d) } else { Err(Error::new(E_INVALIDARG, format!("not a buffer's description as Direct3D asks it: {d:?}"))) }
+}
+
 impl ID3D12Heap {
-    /// A heap object as described: the record only. No card memory is behind it yet (that is
-    /// CreateHeap's work, not yet written over Vulkan), so only this crate's tests make one.
+    /// A heap object as described: the record only, with no memory behind it (CreateHeap makes
+    /// the real ones). Only this crate's tests make one.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn made(device: &ID3D12Device, desc: D3D12_HEAP_DESC) -> ID3D12Heap {
-        ID3D12Heap(Object::new(Kind::Heap { device: device.clone(), desc }))
+        ID3D12Heap(Object::new(Kind::Heap { device: device.clone(), desc, memory: None }))
     }
 
     /// The description the heap was made with.
@@ -823,13 +1076,39 @@ impl ID3D12Heap {
 
 impl ID3D12Resource {
     /// A resource object as described, in a heap of the given properties and flags: the record
-    /// only. No card memory is behind it yet, so only this crate's tests make one.
+    /// only, with nothing on the card behind it (the device's Create calls make the real
+    /// ones). Only this crate's tests make one.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn made(device: &ID3D12Device, desc: D3D12_RESOURCE_DESC, heap: D3D12_HEAP_PROPERTIES, heap_flags: D3D12_HEAP_FLAGS) -> ID3D12Resource {
-        ID3D12Resource(Object::new(Kind::Resource { device: device.clone(), desc, heap, heap_flags }))
+        ID3D12Resource(Object::new(Kind::Resource { device: device.clone(), desc, heap, heap_flags, buffer: None, texture: None, id: crate::descriptors::Registered::new() }))
     }
 
-    /// The description the resource was made with.
+    /// The buffer on the card behind the resource; None for a record with nothing behind it.
+    pub(crate) fn buffer(&self) -> Option<&crate::card::Buffer> {
+        match &self.0.kind {
+            Kind::Resource { buffer, .. } => buffer.as_ref(),
+            _ => unreachable!("an ID3D12Resource is made over a resource object only"),
+        }
+    }
+
+    /// The texture on the card behind the resource; None for a buffer and for a record.
+    pub(crate) fn texture(&self) -> Option<&crate::card::Texture> {
+        match &self.0.kind {
+            Kind::Resource { texture, .. } => texture.as_ref(),
+            _ => unreachable!("an ID3D12Resource is made over a resource object only"),
+        }
+    }
+
+    /// The number descriptors name the resource by (`crate::descriptors`).
+    pub(crate) fn number(&self) -> u64 {
+        match &self.0.kind {
+            Kind::Resource { id, .. } => id.number(),
+            _ => unreachable!("an ID3D12Resource is made over a resource object only"),
+        }
+    }
+
+    /// The description the resource was made with (a texture's with its level count filled
+    /// in where 0 asked for all of them, as Direct3D gives it back).
     pub unsafe fn GetDesc(&self) -> D3D12_RESOURCE_DESC {
         match &self.0.kind {
             Kind::Resource { desc, .. } => *desc,
@@ -851,28 +1130,75 @@ impl ID3D12Resource {
         Ok(())
     }
 
-    /// Not yet written over Vulkan: the answer is 0, Direct3D's own answer for a resource with
-    /// no GPU address (the address of a buffer on the card is not given yet).
+    /// The address the card reads a buffer at: Vulkan's own address for the buffer
+    /// (VK_KHR_buffer_device_address), which is to Vulkan what this address is to Direct3D,
+    /// the card's address of the buffer's first byte, good in a program, unique to the buffer
+    /// and its bytes, and the same for the buffer's life. It is not the processor's address
+    /// of those bytes (Map's answer), as on Windows it is not: the memory crate keeps the two
+    /// apart (a home's `gpu` is this address plus an offset). 0, Direct3D's own answer for a
+    /// resource with no such address, for a card that gives buffers none and for a resource
+    /// with no buffer behind it.
     pub unsafe fn GetGPUVirtualAddress(&self) -> u64 {
-        0
+        self.buffer().map_or(0, |b| b.gpu())
     }
 
-    /// Not yet written over Vulkan: nothing is mapped, `ppdata` is left as it was, E_NOTIMPL.
-    pub unsafe fn Map(&self, _subresource: u32, _preadrange: Option<*const D3D12_RANGE>, _ppdata: Option<*mut *mut c_void>) -> Result<()> {
-        Err(Error::not_yet("ID3D12Resource::Map"))
+    /// The processor's address of a buffer's bytes, written to `ppdata`: its heap's mapping
+    /// plus its offset in the heap. A heap is mapped whole at the first Map of a buffer in it,
+    /// at an address this crate chooses and the card's driver is told (`crate::card` says
+    /// which and why: it is how the memory crate's heaps land at the game's addresses), and
+    /// stays mapped until the heap is destroyed; a heap over processor memory is that memory.
+    /// The read range is advice Vulkan has no use for. E_INVALIDARG for a subresource other
+    /// than 0 and for a buffer in card memory the processor cannot reach (a default heap's);
+    /// E_OUTOFMEMORY when no address range is free; E_NOTIMPL by name for a resource with no
+    /// buffer behind it (a texture's bytes are not mapped: Vulkan gives no address for a
+    /// picture's texels, and Direct3D's own texture mappings are not written). `ppdata` is
+    /// written on success only.
+    pub unsafe fn Map(&self, subresource: u32, _preadrange: Option<*const D3D12_RANGE>, ppdata: Option<*mut *mut c_void>) -> Result<()> {
+        let Some(buffer) = self.buffer() else { return Err(Error::not_yet("ID3D12Resource::Map of a resource that is not a buffer on the card")) };
+        if subresource != 0 {
+            return Err(Error::new(E_INVALIDARG, format!("Map: a buffer has no subresource {subresource}")));
+        }
+        let at = buffer.address()?;
+        if let Some(p) = ppdata.filter(|p| !p.is_null()) {
+            unsafe { *p = at as *mut c_void };
+        }
+        Ok(())
     }
 
-    /// Not yet written over Vulkan: nothing is done (Map gives no mapping to end).
+    /// Nothing to do: a heap's mapping stays for the heap's life (Direct3D too keeps a
+    /// mapping it has made, and an address Map gave stays good after Unmap there as well), and
+    /// the written range is advice Vulkan has no use for, the memory types used being
+    /// coherent (what the processor writes is the card's to read with no flush).
     pub unsafe fn Unmap(&self, _subresource: u32, _pwrittenrange: Option<*const D3D12_RANGE>) {}
 }
 
-impl ID3D12DescriptorHeap {
-    /// A descriptor heap object as described: the record only, made by this crate's tests.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn made(device: &ID3D12Device, desc: D3D12_DESCRIPTOR_HEAP_DESC) -> ID3D12DescriptorHeap {
-        ID3D12DescriptorHeap(Object::new(Kind::DescriptorHeap { device: device.clone(), desc }))
+/// Map's slot: the method's work, its answer as a result code. A null `data` asks for no address.
+unsafe extern "system" fn slot_map(this: *mut c_void, subresource: u32, range: *const D3D12_RANGE, data: *mut *mut c_void) -> HRESULT {
+    let res = unsafe { ID3D12Resource::from_raw_borrowed(&this) }.expect("a resource's table is called on a resource");
+    match unsafe { res.Map(subresource, Some(range), Some(data)) } {
+        Ok(()) => S_OK,
+        Err(e) => e.code(),
     }
+}
+/// Unmap's slot: the method's (nothing to do).
+unsafe extern "system" fn slot_unmap(_this: *mut c_void, _subresource: u32, _range: *const D3D12_RANGE) {}
+/// GetGPUVirtualAddress's slot: the method's answer.
+unsafe extern "system" fn slot_gpu_address(this: *mut c_void) -> u64 {
+    let res = unsafe { ID3D12Resource::from_raw_borrowed(&this) }.expect("a resource's table is called on a resource");
+    unsafe { res.GetGPUVirtualAddress() }
+}
+/// CreateCommittedResource's slot: the method's work, the resource given through the
+/// interface asked (`out` null: only checked, S_FALSE, as Direct3D answers that).
+unsafe extern "system" fn slot_create_committed_resource(this: *mut c_void, heap: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, desc: *const D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, _clear: *const D3D12_CLEAR_VALUE, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let dev = unsafe { ID3D12Device::from_raw_borrowed(&this) }.expect("a device's table is called on a device");
+    match unsafe { dev.committed(heap, flags, desc, crate::work::layout_of_state(state), &[]) } {
+        Ok(_) if out.is_null() => HRESULT(1),
+        Ok(made) => unsafe { (made.vtable().base__.base__.base__.base__.QueryInterface)(made.as_raw(), iid, out) },
+        Err(e) => e.code(),
+    }
+}
 
+impl ID3D12DescriptorHeap {
     /// The description the descriptor heap was made with.
     pub unsafe fn GetDesc(&self) -> D3D12_DESCRIPTOR_HEAP_DESC {
         match &self.0.kind {
@@ -880,13 +1206,29 @@ impl ID3D12DescriptorHeap {
             _ => unreachable!("an ID3D12DescriptorHeap is made over a descriptor heap object only"),
         }
     }
+
+    /// The heap's records.
+    fn slots(&self) -> &crate::descriptors::Slots {
+        match &self.0.kind {
+            Kind::DescriptorHeap { slots, .. } => slots,
+            _ => unreachable!("an ID3D12DescriptorHeap is made over a descriptor heap object only"),
+        }
+    }
 }
 
 impl ID3D12Fence {
-    /// Not yet written over Vulkan: the answer is 0, "nothing has completed", so nothing that
-    /// waits on a fence value is released on a guess.
+    /// The fence behind the interface.
+    pub(crate) fn fence(&self) -> &crate::work::Fence {
+        match &self.0.kind {
+            Kind::Fence { fence, .. } => fence,
+            _ => unreachable!("an ID3D12Fence is made over a fence object only"),
+        }
+    }
+
+    /// The value the fence last got: from its own Signal at once, from a queue's Signal once
+    /// the card was done with everything submitted before it (`crate::work`).
     pub unsafe fn GetCompletedValue(&self) -> u64 {
-        0
+        self.fence().completed()
     }
 }
 
@@ -964,6 +1306,15 @@ unsafe extern "system" fn slot_get_device(this: *mut c_void, iid: *const GUID, o
     let device = unsafe { this_object(this) }.device().expect("a device child's table is given to device children only");
     unsafe { (device.vtable().base__.base__.QueryInterface)(device.as_raw(), iid, out) }
 }
+/// A slot's COM pointer argument read as one of this crate's interfaces, no reference taken.
+unsafe fn arg<'a, T: Interface>(raw: &'a *mut c_void) -> Option<&'a T> {
+    unsafe { T::from_raw_borrowed(raw) }
+}
+/// A slot's (count, pointer) argument as a slice; empty for a null pointer.
+unsafe fn args<'a, T>(n: u32, p: *const T) -> &'a [T] {
+    if p.is_null() || n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(p, n as usize) } }
+}
+
 /// GetType's slot of a command list: the type it was made with. Bookkeeping only.
 unsafe extern "system" fn slot_list_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
     match &unsafe { this_object(this) }.kind {
@@ -989,7 +1340,8 @@ static ALLOCATOR_TABLE: ID3D12CommandAllocator_Vtbl = ID3D12CommandAllocator_Vtb
 static RESOURCE_TABLE: ID3D12Resource_Vtbl = ID3D12Resource_Vtbl::OURS;
 static FENCE_TABLE: ID3D12Fence_Vtbl = ID3D12Fence_Vtbl::OURS;
 static CHILD_TABLE: ID3D12Pageable_Vtbl = ID3D12Pageable_Vtbl::OURS;
-/// The command list's: all of it not yet written over Vulkan but GetType, which is a record.
+/// The command list's: GetType, which is a record, and what `crate::work::List` records;
+/// the rest not yet written over Vulkan.
 static LIST_TABLE: ID3D12GraphicsCommandList7_Vtbl = {
     let mut t = ID3D12GraphicsCommandList7_Vtbl::OURS;
     t.base__.base__.base__.base__.base__.base__.base__.base__.GetType = slot_list_type;
@@ -1011,7 +1363,7 @@ pub(crate) fn table_of(kind: &Kind) -> &'static crate::core::IUnknown_Vtbl {
         Kind::Resource { .. } => root(&RESOURCE_TABLE),
         Kind::Fence { .. } => root(&FENCE_TABLE),
         Kind::Heap { .. } | Kind::DescriptorHeap { .. } | Kind::RootSignature { .. } | Kind::PipelineState { .. } | Kind::CommandSignature { .. } | Kind::QueryHeap { .. } | Kind::PipelineLibrary { .. } => root(&CHILD_TABLE),
-        Kind::Factory | Kind::Adapter | Kind::Output | Kind::SwapChain { .. } | Kind::AudioEndpoints => &crate::object::ROOT_TABLE,
+        Kind::Factory | Kind::Adapter { .. } | Kind::Output | Kind::SwapChain { .. } | Kind::AudioEndpoints => &crate::object::ROOT_TABLE,
     }
 }
 
@@ -1043,11 +1395,12 @@ pub(crate) const ANSWERS: &[(GUID, fn(&Kind) -> bool)] = &[
 //
 // Data is Direct3D's own: each structure in full, with its layout, and of each enumeration the
 // values the runtime's crates name, with their true numbers. Interfaces carry their true
-// identifiers and what they derive from. Every method in this part needs the card and is NOT
-// YET WRITTEN OVER VULKAN: it answers E_NOTIMPL naming itself or, where Direct3D's signature
-// has no result code, does nothing or answers a zero value (no address, no size, nothing
-// completed). The same holds for the slots of the tables (`*_Vtbl::OURS`). What is a record
-// and needs no card is written by hand after this part.
+// identifiers and what they derive from. Each method in this part says in its own text
+// whether it is written (over `crate::work`, `crate::descriptors`, `crate::card`) or NOT YET
+// WRITTEN OVER VULKAN: such a one answers E_NOTIMPL naming itself or, where Direct3D's
+// signature has no result code, does nothing or answers a zero value (no address, no size,
+// nothing completed), and says so once on the error stream (`work::owed`). The same holds
+// for the slots of the tables (`*_Vtbl::OURS`).
 
 newtypes! {
     D3D12_AUTO_BREADCRUMB_OP(i32);
@@ -2377,23 +2730,48 @@ pub struct D3D12_VIEWPORT {
 
 interface!(ID3D12CommandQueue, 0x0ec870a6_5d7e_4c22_8cfc_5baae07616ed, kinds: [CommandQueue], bases: [ID3D12Object, ID3D12DeviceChild, ID3D12Pageable], parent: ID3D12Pageable, vtable: ID3D12CommandQueue_Vtbl);
 impl ID3D12CommandQueue {
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn ExecuteCommandLists(&self, _ppcommandlists: &[Option<ID3D12CommandList>]) {}
-
-    /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
-    pub unsafe fn Signal<P0>(&self, _pfence: P0, _value: u64) -> crate::core::Result<()>
-    where
-        P0: crate::core::Param<ID3D12Fence>,
-    {
-        Err(crate::core::Error::not_yet("ID3D12CommandQueue::Signal"))
+    /// The queue's thread behind the interface; None for a record with nothing behind it.
+    pub(crate) fn queue(&self) -> Option<&crate::work::Queue> {
+        match &self.0.kind {
+            Kind::CommandQueue { queue, .. } => queue.as_ref(),
+            _ => unreachable!("an ID3D12CommandQueue is made over a command queue object only"),
+        }
     }
 
-    /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
-    pub unsafe fn Wait<P0>(&self, _pfence: P0, _value: u64) -> crate::core::Result<()>
+    /// The closed lists given to the card, in order, after everything this queue was asked
+    /// before (`crate::work::Queue`: the queue's own thread submits them to the card's one
+    /// Vulkan queue). The call returns at once, as Direct3D's does. A list that is still open
+    /// is left out, and said.
+    pub unsafe fn ExecuteCommandLists(&self, ppcommandlists: &[Option<ID3D12CommandList>]) {
+        let lists: Vec<&Object> = ppcommandlists.iter().flatten().map(|l| &*l.0).collect();
+        if let Some(q) = self.queue() {
+            q.execute(&lists);
+        }
+    }
+
+    /// `pfence` gets `value` once the card is done with all that was submitted before this
+    /// call (`crate::work`): a submission of nothing but a Vulkan fence follows the queue's
+    /// earlier calls, and the Direct3D fence is written when the card signals it.
+    /// E_INVALIDARG for no fence.
+    pub unsafe fn Signal<P0>(&self, pfence: P0, value: u64) -> crate::core::Result<()>
     where
         P0: crate::core::Param<ID3D12Fence>,
     {
-        Err(crate::core::Error::not_yet("ID3D12CommandQueue::Wait"))
+        let (Some(fence), Some(q)) = (pfence.param(), self.queue()) else { return Err(Error::new(E_INVALIDARG, "ID3D12CommandQueue::Signal: no fence, or a queue with no thread")) };
+        q.signal(fence, value);
+        Ok(())
+    }
+
+    /// The queue's later calls are held until `pfence` has `value`: its thread waits there,
+    /// so nothing it is asked afterwards reaches the card before. The call returns at once.
+    /// E_INVALIDARG for no fence.
+    pub unsafe fn Wait<P0>(&self, pfence: P0, value: u64) -> crate::core::Result<()>
+    where
+        P0: crate::core::Param<ID3D12Fence>,
+    {
+        let (Some(fence), Some(q)) = (pfence.param(), self.queue()) else { return Err(Error::new(E_INVALIDARG, "ID3D12CommandQueue::Wait: no fence, or a queue with no thread")) };
+        q.wait(fence, value);
+        Ok(())
     }
 
     /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
@@ -2410,7 +2788,7 @@ impl ID3D12CommandQueue {
 #[doc(hidden)]
 pub struct ID3D12CommandQueue_Vtbl {
     pub base__: ID3D12Pageable_Vtbl,
-    pub UpdateTileMappings: UnspelledSlot,
+    pub UpdateTileMappings: unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, u32, *const D3D12_TILED_RESOURCE_COORDINATE, *const D3D12_TILE_REGION_SIZE, *mut std::ffi::c_void, u32, *const D3D12_TILE_RANGE_FLAGS, *const u32, *const u32, D3D12_TILE_MAPPING_FLAGS),
     pub CopyTileMappings: UnspelledSlot,
     pub ExecuteCommandLists: unsafe extern "system" fn(*mut std::ffi::c_void, u32, *const *mut std::ffi::c_void),
     pub SetMarker: unsafe extern "system" fn(*mut std::ffi::c_void, u32, *const std::ffi::c_void, u32),
@@ -2427,15 +2805,36 @@ impl ID3D12CommandQueue_Vtbl {
     /// written over Vulkan (`object::not_written`; `object::unspelled` where the signature is not spelled).
     pub(crate) const OURS: Self = Self {
         base__: ID3D12Pageable_Vtbl::OURS,
-        UpdateTileMappings: unspelled!("ID3D12CommandQueue::UpdateTileMappings"),
+        UpdateTileMappings: not_written!("ID3D12CommandQueue::UpdateTileMappings", (*mut std::ffi::c_void, *mut std::ffi::c_void, u32, *const D3D12_TILED_RESOURCE_COORDINATE, *const D3D12_TILE_REGION_SIZE, *mut std::ffi::c_void, u32, *const D3D12_TILE_RANGE_FLAGS, *const u32, *const u32, D3D12_TILE_MAPPING_FLAGS)),
         CopyTileMappings: unspelled!("ID3D12CommandQueue::CopyTileMappings"),
-        ExecuteCommandLists: not_written!((*mut std::ffi::c_void, u32, *const *mut std::ffi::c_void)),
-        SetMarker: not_written!((*mut std::ffi::c_void, u32, *const std::ffi::c_void, u32)),
+        ExecuteCommandLists: {
+            unsafe extern "system" fn f(this: *mut c_void, n: u32, lists: *const *mut c_void) {
+                let q = unsafe { arg::<ID3D12CommandQueue>(&this) }.expect("a queue's table is called on a queue");
+                let lists: Vec<&Object> = unsafe { args(n, lists) }.iter().filter_map(|l| unsafe { Object::at(*l) }).collect();
+                if let Some(q) = q.queue() {
+                    q.execute(&lists);
+                }
+            }
+            f
+        },
+        SetMarker: not_written!("ID3D12CommandQueue::SetMarker", (*mut std::ffi::c_void, u32, *const std::ffi::c_void, u32)),
         BeginEvent: unspelled!("ID3D12CommandQueue::BeginEvent"),
         EndEvent: unspelled!("ID3D12CommandQueue::EndEvent"),
-        Signal: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void, u64) -> HRESULT),
-        Wait: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void, u64) -> HRESULT),
-        GetTimestampFrequency: not_written!((*mut std::ffi::c_void, *mut u64) -> HRESULT),
+        Signal: {
+            unsafe extern "system" fn f(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
+                let q = unsafe { arg::<ID3D12CommandQueue>(&this) }.expect("a queue's table is called on a queue");
+                unsafe { q.Signal(arg::<ID3D12Fence>(&fence), value) }.map_or_else(|e| e.code(), |()| S_OK)
+            }
+            f
+        },
+        Wait: {
+            unsafe extern "system" fn f(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
+                let q = unsafe { arg::<ID3D12CommandQueue>(&this) }.expect("a queue's table is called on a queue");
+                unsafe { q.Wait(arg::<ID3D12Fence>(&fence), value) }.map_or_else(|e| e.code(), |()| S_OK)
+            }
+            f
+        },
+        GetTimestampFrequency: not_written!("ID3D12CommandQueue::GetTimestampFrequency", (*mut std::ffi::c_void, *mut u64) -> HRESULT),
         GetClockCalibration: unspelled!("ID3D12CommandQueue::GetClockCalibration"),
         GetDesc: unspelled!("ID3D12CommandQueue::GetDesc"),
     };
@@ -2443,9 +2842,14 @@ impl ID3D12CommandQueue_Vtbl {
 
 interface!(ID3D12CommandAllocator, 0x6102dee4_af59_4b09_b999_b44d73f09b24, kinds: [CommandAllocator], bases: [ID3D12Object, ID3D12DeviceChild, ID3D12Pageable], parent: ID3D12Pageable, vtable: ID3D12CommandAllocator_Vtbl);
 impl ID3D12CommandAllocator {
-    /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
+    /// Every command buffer of the allocator's Vulkan pool is empty and free to record again
+    /// (vkResetCommandPool). As Direct3D asks, the card must be done with what was recorded
+    /// with the allocator; E_FAIL while a list is still recording with it.
     pub unsafe fn Reset(&self) -> crate::core::Result<()> {
-        Err(crate::core::Error::not_yet("ID3D12CommandAllocator::Reset"))
+        match &self.0.kind {
+            Kind::CommandAllocator { pool, .. } => pool.reset(),
+            _ => unreachable!("an ID3D12CommandAllocator is made over a command allocator object only"),
+        }
     }
 }
 #[repr(C)]
@@ -2459,7 +2863,12 @@ impl ID3D12CommandAllocator_Vtbl {
     /// written over Vulkan (`object::not_written`; `object::unspelled` where the signature is not spelled).
     pub(crate) const OURS: Self = Self {
         base__: ID3D12Pageable_Vtbl::OURS,
-        Reset: not_written!((*mut std::ffi::c_void) -> HRESULT),
+        Reset: {
+            unsafe extern "system" fn f(this: *mut c_void) -> HRESULT {
+                unsafe { arg::<ID3D12CommandAllocator>(&this).expect("an allocator's table is called on an allocator").Reset() }.map_or_else(|e| e.code(), |()| S_OK)
+            }
+            f
+        },
     };
 }
 
@@ -2476,14 +2885,14 @@ pub struct ID3D12Resource_Vtbl {
     pub GetHeapProperties: UnspelledSlot,
 }
 impl ID3D12Resource_Vtbl {
-    /// The table as this crate answers it: the slots of the interfaces it derives from, and every slot of its own not yet
-    /// written over Vulkan (`object::not_written`; `object::unspelled` where the signature is not spelled).
+    /// The table as this crate answers it: the slots of the interfaces it derives from; Map, Unmap and GetGPUVirtualAddress
+    /// as the methods answer them; the others' signatures are not spelled (`object::unspelled`).
     pub(crate) const OURS: Self = Self {
         base__: ID3D12Pageable_Vtbl::OURS,
-        Map: not_written!((*mut std::ffi::c_void, u32, *const D3D12_RANGE, *mut *mut std::ffi::c_void) -> HRESULT),
-        Unmap: not_written!((*mut std::ffi::c_void, u32, *const D3D12_RANGE)),
+        Map: slot_map,
+        Unmap: slot_unmap,
         GetDesc: unspelled!("ID3D12Resource::GetDesc"),
-        GetGPUVirtualAddress: not_written!((*mut std::ffi::c_void) -> u64),
+        GetGPUVirtualAddress: slot_gpu_address,
         WriteToSubresource: unspelled!("ID3D12Resource::WriteToSubresource"),
         ReadFromSubresource: unspelled!("ID3D12Resource::ReadFromSubresource"),
         GetHeapProperties: unspelled!("ID3D12Resource::GetHeapProperties"),
@@ -2491,14 +2900,18 @@ impl ID3D12Resource_Vtbl {
 }
 
 impl ID3D12Fence {
-    /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
-    pub unsafe fn SetEventOnCompletion(&self, _value: u64, _hevent: super::super::Foundation::HANDLE) -> crate::core::Result<()> {
-        Err(crate::core::Error::not_yet("ID3D12Fence::SetEventOnCompletion"))
+    /// `hevent` (an event of `win`'s) is set once the fence has `value`, at once when it has
+    /// it already. With no event the call itself returns only then, as Direct3D's does.
+    pub unsafe fn SetEventOnCompletion(&self, value: u64, hevent: super::super::Foundation::HANDLE) -> crate::core::Result<()> {
+        self.fence().on_completion(value, hevent.0 as isize);
+        Ok(())
     }
 
-    /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
-    pub unsafe fn Signal(&self, _value: u64) -> crate::core::Result<()> {
-        Err(crate::core::Error::not_yet("ID3D12Fence::Signal"))
+    /// The fence gets `value` now, from the processor's side: the events waiting for a value
+    /// it then has are set.
+    pub unsafe fn Signal(&self, value: u64) -> crate::core::Result<()> {
+        self.fence().signal(value);
+        Ok(())
     }
 }
 #[repr(C)]
@@ -2510,13 +2923,23 @@ pub struct ID3D12Fence_Vtbl {
     pub Signal: unsafe extern "system" fn(*mut std::ffi::c_void, u64) -> crate::core::HRESULT,
 }
 impl ID3D12Fence_Vtbl {
-    /// The table as this crate answers it: the slots of the interfaces it derives from, and every slot of its own not yet
-    /// written over Vulkan (`object::not_written`; `object::unspelled` where the signature is not spelled).
+    /// The table as this crate answers it: the slots of the interfaces it derives from; GetCompletedValue and Signal as
+    /// the methods answer them; SetEventOnCompletion's signature is not spelled (`object::unspelled`: the method is written).
     pub(crate) const OURS: Self = Self {
         base__: ID3D12Pageable_Vtbl::OURS,
-        GetCompletedValue: not_written!((*mut std::ffi::c_void) -> u64),
+        GetCompletedValue: {
+            unsafe extern "system" fn f(this: *mut c_void) -> u64 {
+                unsafe { arg::<ID3D12Fence>(&this).expect("a fence's table is called on a fence").GetCompletedValue() }
+            }
+            f
+        },
         SetEventOnCompletion: unspelled!("ID3D12Fence::SetEventOnCompletion"),
-        Signal: not_written!((*mut std::ffi::c_void, u64) -> HRESULT),
+        Signal: {
+            unsafe extern "system" fn f(this: *mut c_void, value: u64) -> HRESULT {
+                unsafe { arg::<ID3D12Fence>(&this).expect("a fence's table is called on a fence").Signal(value) }.map_or_else(|e| e.code(), |()| S_OK)
+            }
+            f
+        },
     };
 }
 
@@ -2532,85 +2955,139 @@ impl ID3D12CommandList_Vtbl {
     /// written over Vulkan (`object::not_written`; `object::unspelled` where the signature is not spelled).
     pub(crate) const OURS: Self = Self {
         base__: ID3D12DeviceChild_Vtbl::OURS,
-        GetType: not_written!((*mut std::ffi::c_void) -> D3D12_COMMAND_LIST_TYPE),
+        GetType: not_written!("ID3D12CommandList::GetType", (*mut std::ffi::c_void) -> D3D12_COMMAND_LIST_TYPE),
     };
 }
 
 interface!(ID3D12GraphicsCommandList, 0x5b160d0f_ac1b_4185_8ba8_b3ae42a5a455, kinds: [CommandList], bases: [ID3D12Object, ID3D12DeviceChild, ID3D12CommandList], parent: ID3D12CommandList, vtable: ID3D12GraphicsCommandList_Vtbl);
 impl ID3D12GraphicsCommandList {
-    /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
-    pub unsafe fn Close(&self) -> crate::core::Result<()> {
-        Err(crate::core::Error::not_yet("ID3D12GraphicsCommandList::Close"))
+    /// What records the list's calls; None for a record with nothing behind it (its calls
+    /// then do nothing: only this crate's tests make such a list).
+    pub(crate) fn list(&self) -> Option<&crate::work::List> {
+        match &self.0.kind {
+            Kind::CommandList { list, .. } => list.as_ref(),
+            _ => unreachable!("an ID3D12GraphicsCommandList is made over a command list object only"),
+        }
     }
 
-    /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
-    pub unsafe fn Reset<P0, P1>(&self, _pallocator: P0, _pinitialstate: P1) -> crate::core::Result<()>
+    /// The recording ends: the list's Vulkan command buffer is complete and can be executed.
+    /// E_FAIL for a list that is closed already.
+    pub unsafe fn Close(&self) -> crate::core::Result<()> {
+        self.list().ok_or_else(|| Error::not_yet("ID3D12GraphicsCommandList::Close of a list that records nothing"))?.close()
+    }
+
+    /// The list records anew, into a fresh command buffer of `pallocator`. The initial
+    /// pipeline state is not used: no pipeline exists yet (none can be made), so there is
+    /// none to set. E_FAIL for a list that is still open, E_INVALIDARG for no allocator.
+    pub unsafe fn Reset<P0, P1>(&self, pallocator: P0, _pinitialstate: P1) -> crate::core::Result<()>
     where
         P0: crate::core::Param<ID3D12CommandAllocator>,
         P1: crate::core::Param<ID3D12PipelineState>,
     {
-        Err(crate::core::Error::not_yet("ID3D12GraphicsCommandList::Reset"))
+        let Some(allocator) = pallocator.param() else { return Err(Error::new(E_INVALIDARG, "ID3D12GraphicsCommandList::Reset: no allocator")) };
+        self.list().ok_or_else(|| Error::not_yet("ID3D12GraphicsCommandList::Reset of a list that records nothing"))?.reset(allocator)
     }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn ResourceBarrier(&self, _pbarriers: &[D3D12_RESOURCE_BARRIER]) {}
+    /// Transitions, aliasing and unordered-access barriers (`crate::work::List::resource_barrier`:
+    /// a texture's transition is its move between the layouts of the two states; every
+    /// barrier orders what was recorded before it against what comes after).
+    pub unsafe fn ResourceBarrier(&self, pbarriers: &[D3D12_RESOURCE_BARRIER]) {
+        if let Some(l) = self.list() {
+            l.resource_barrier(pbarriers);
+        }
+    }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn CopyTextureRegion(&self, _pdst: *const D3D12_TEXTURE_COPY_LOCATION, _dstx: u32, _dsty: u32, _dstz: u32, _psrc: *const D3D12_TEXTURE_COPY_LOCATION, _psrcbox: Option<*const D3D12_BOX>) {}
+    /// A box of one subresource copied to a place in another: between two textures, or
+    /// between a texture and a buffer laid out by a footprint (`crate::work::List::copy_texture_region`).
+    pub unsafe fn CopyTextureRegion(&self, pdst: *const D3D12_TEXTURE_COPY_LOCATION, dstx: u32, dsty: u32, dstz: u32, psrc: *const D3D12_TEXTURE_COPY_LOCATION, psrcbox: Option<*const D3D12_BOX>) {
+        if let (Some(l), Some(dst), Some(src)) = (self.list(), unsafe { pdst.as_ref() }, unsafe { psrc.as_ref() }) {
+            l.copy_texture_region(dst, (dstx, dsty, dstz), src, psrcbox.and_then(|b| unsafe { b.as_ref() }));
+        }
+    }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn ClearRenderTargetView(&self, _rendertargetview: D3D12_CPU_DESCRIPTOR_HANDLE, _colorrgba: &[f32; 4], _prects: Option<&[super::super::Foundation::RECT]>) {}
+    /// The whole of a render-target view set to a colour (`crate::work::List::clear_render_target`).
+    /// A clear of rectangles is not yet written: it does nothing, and says so once.
+    pub unsafe fn ClearRenderTargetView(&self, rendertargetview: D3D12_CPU_DESCRIPTOR_HANDLE, colorrgba: &[f32; 4], prects: Option<&[super::super::Foundation::RECT]>) {
+        if let Some(l) = self.list() {
+            l.clear_render_target(rendertargetview, colorrgba, prects.unwrap_or(&[]));
+        }
+    }
 
     /// Not yet written over Vulkan: nothing is done.
     pub unsafe fn EndQuery<P0>(&self, _pqueryheap: P0, _type: D3D12_QUERY_TYPE, _index: u32)
     where
         P0: crate::core::Param<ID3D12QueryHeap>,
-    {}
+    {
+        crate::work::owed!("ID3D12GraphicsCommandList::EndQuery");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
     pub unsafe fn ResolveQueryData<P0, P4>(&self, _pqueryheap: P0, _type: D3D12_QUERY_TYPE, _startindex: u32, _numqueries: u32, _pdestinationbuffer: P4, _aligneddestinationbufferoffset: u64)
     where
         P0: crate::core::Param<ID3D12QueryHeap>,
         P4: crate::core::Param<ID3D12Resource>,
-    {}
+    {
+        crate::work::owed!("ID3D12GraphicsCommandList::ResolveQueryData");
+    }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn CopyResource<P0, P1>(&self, _pdstresource: P0, _psrcresource: P1)
+    /// All of one resource copied to another like it: a buffer's bytes, or every subresource
+    /// of a texture (`crate::work::List::copy_resource`).
+    pub unsafe fn CopyResource<P0, P1>(&self, pdstresource: P0, psrcresource: P1)
     where
         P0: crate::core::Param<ID3D12Resource>,
         P1: crate::core::Param<ID3D12Resource>,
-    {}
+    {
+        if let (Some(l), Some(dst), Some(src)) = (self.list(), pdstresource.param(), psrcresource.param()) {
+            l.copy_resource(&dst, &src);
+        }
+    }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn CopyBufferRegion<P0, P2>(&self, _pdstbuffer: P0, _dstoffset: u64, _psrcbuffer: P2, _srcoffset: u64, _numbytes: u64)
+    /// Bytes copied from one buffer to another (vkCmdCopyBuffer).
+    pub unsafe fn CopyBufferRegion<P0, P2>(&self, pdstbuffer: P0, dstoffset: u64, psrcbuffer: P2, srcoffset: u64, numbytes: u64)
     where
         P0: crate::core::Param<ID3D12Resource>,
         P2: crate::core::Param<ID3D12Resource>,
-    {}
+    {
+        if let (Some(l), Some(dst), Some(src)) = (self.list(), pdstbuffer.param(), psrcbuffer.param()) {
+            l.copy_buffer(&dst, dstoffset, &src, srcoffset, numbytes);
+        }
+    }
 
     /// Not yet written over Vulkan: nothing is done.
     pub unsafe fn SetGraphicsRootSignature<P0>(&self, _prootsignature: P0)
     where
         P0: crate::core::Param<ID3D12RootSignature>,
-    {}
+    {
+        crate::work::owed!("ID3D12GraphicsCommandList::SetGraphicsRootSignature");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
     pub unsafe fn SetPipelineState<P0>(&self, _ppipelinestate: P0)
     where
         P0: crate::core::Param<ID3D12PipelineState>,
-    {}
+    {
+        crate::work::owed!("ID3D12GraphicsCommandList::SetPipelineState");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn RSSetViewports(&self, _pviewports: &[D3D12_VIEWPORT]) {}
+    pub unsafe fn RSSetViewports(&self, _pviewports: &[D3D12_VIEWPORT]) {
+        crate::work::owed!("ID3D12GraphicsCommandList::RSSetViewports");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn RSSetScissorRects(&self, _prects: &[super::super::Foundation::RECT]) {}
+    pub unsafe fn RSSetScissorRects(&self, _prects: &[super::super::Foundation::RECT]) {
+        crate::work::owed!("ID3D12GraphicsCommandList::RSSetScissorRects");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn IASetPrimitiveTopology(&self, _primitivetopology: super::Direct3D::D3D_PRIMITIVE_TOPOLOGY) {}
+    pub unsafe fn IASetPrimitiveTopology(&self, _primitivetopology: super::Direct3D::D3D_PRIMITIVE_TOPOLOGY) {
+        crate::work::owed!("ID3D12GraphicsCommandList::IASetPrimitiveTopology");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn SetGraphicsRootUnorderedAccessView(&self, _rootparameterindex: u32, _bufferlocation: u64) {}
+    pub unsafe fn SetGraphicsRootUnorderedAccessView(&self, _rootparameterindex: u32, _bufferlocation: u64) {
+        crate::work::owed!("ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
     pub unsafe fn ExecuteIndirect<P0, P2, P4>(&self, _pcommandsignature: P0, _maxcommandcount: u32, _pargumentbuffer: P2, _argumentbufferoffset: u64, _pcountbuffer: P4, _countbufferoffset: u64)
@@ -2618,46 +3095,74 @@ impl ID3D12GraphicsCommandList {
         P0: crate::core::Param<ID3D12CommandSignature>,
         P2: crate::core::Param<ID3D12Resource>,
         P4: crate::core::Param<ID3D12Resource>,
-    {}
+    {
+        crate::work::owed!("ID3D12GraphicsCommandList::ExecuteIndirect");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn IASetIndexBuffer(&self, _pview: Option<*const D3D12_INDEX_BUFFER_VIEW>) {}
+    pub unsafe fn IASetIndexBuffer(&self, _pview: Option<*const D3D12_INDEX_BUFFER_VIEW>) {
+        crate::work::owed!("ID3D12GraphicsCommandList::IASetIndexBuffer");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
     pub unsafe fn SetComputeRootSignature<P0>(&self, _prootsignature: P0)
     where
         P0: crate::core::Param<ID3D12RootSignature>,
-    {}
+    {
+        crate::work::owed!("ID3D12GraphicsCommandList::SetComputeRootSignature");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn SetComputeRootUnorderedAccessView(&self, _rootparameterindex: u32, _bufferlocation: u64) {}
+    pub unsafe fn SetComputeRootUnorderedAccessView(&self, _rootparameterindex: u32, _bufferlocation: u64) {
+        crate::work::owed!("ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn DrawInstanced(&self, _vertexcountperinstance: u32, _instancecount: u32, _startvertexlocation: u32, _startinstancelocation: u32) {}
+    pub unsafe fn DrawInstanced(&self, _vertexcountperinstance: u32, _instancecount: u32, _startvertexlocation: u32, _startinstancelocation: u32) {
+        crate::work::owed!("ID3D12GraphicsCommandList::DrawInstanced");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn DrawIndexedInstanced(&self, _indexcountperinstance: u32, _instancecount: u32, _startindexlocation: u32, _basevertexlocation: i32, _startinstancelocation: u32) {}
+    pub unsafe fn DrawIndexedInstanced(&self, _indexcountperinstance: u32, _instancecount: u32, _startindexlocation: u32, _basevertexlocation: i32, _startinstancelocation: u32) {
+        crate::work::owed!("ID3D12GraphicsCommandList::DrawIndexedInstanced");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn Dispatch(&self, _threadgroupcountx: u32, _threadgroupcounty: u32, _threadgroupcountz: u32) {}
+    pub unsafe fn Dispatch(&self, _threadgroupcountx: u32, _threadgroupcounty: u32, _threadgroupcountz: u32) {
+        crate::work::owed!("ID3D12GraphicsCommandList::Dispatch");
+    }
+
+    /// The whole of a depth-stencil view's depth, stencil or both set to a value
+    /// (`crate::work::List::clear_depth_stencil`). A clear of rectangles is not yet written:
+    /// it does nothing, and says so once.
+    pub unsafe fn ClearDepthStencilView(&self, depthstencilview: D3D12_CPU_DESCRIPTOR_HANDLE, clearflags: D3D12_CLEAR_FLAGS, depth: f32, stencil: u8, prects: Option<&[super::super::Foundation::RECT]>) {
+        if let Some(l) = self.list() {
+            l.clear_depth_stencil(depthstencilview, clearflags, depth, stencil, prects.unwrap_or(&[]));
+        }
+    }
 
     /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn ClearDepthStencilView(&self, _depthstencilview: D3D12_CPU_DESCRIPTOR_HANDLE, _clearflags: D3D12_CLEAR_FLAGS, _depth: f32, _stencil: u8, _prects: Option<&[super::super::Foundation::RECT]>) {}
-
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn SetDescriptorHeaps(&self, _ppdescriptorheaps: &[Option<ID3D12DescriptorHeap>]) {}
+    pub unsafe fn SetDescriptorHeaps(&self, _ppdescriptorheaps: &[Option<ID3D12DescriptorHeap>]) {
+        crate::work::owed!("ID3D12GraphicsCommandList::SetDescriptorHeaps");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
     pub unsafe fn ClearUnorderedAccessViewUint<P2>(&self, _viewgpuhandleincurrentheap: D3D12_GPU_DESCRIPTOR_HANDLE, _viewcpuhandle: D3D12_CPU_DESCRIPTOR_HANDLE, _presource: P2, _values: &[u32; 4], _prects: &[super::super::Foundation::RECT])
     where
         P2: crate::core::Param<ID3D12Resource>,
-    {}
+    {
+        crate::work::owed!("ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn SetComputeRoot32BitConstants(&self, _rootparameterindex: u32, _num32bitvaluestoset: u32, _psrcdata: *const std::ffi::c_void, _destoffsetin32bitvalues: u32) {}
+    pub unsafe fn SetComputeRoot32BitConstants(&self, _rootparameterindex: u32, _num32bitvaluestoset: u32, _psrcdata: *const std::ffi::c_void, _destoffsetin32bitvalues: u32) {
+        crate::work::owed!("ID3D12GraphicsCommandList::SetComputeRoot32BitConstants");
+    }
 
     /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn SetComputeRoot32BitConstant(&self, _rootparameterindex: u32, _srcdata: u32, _destoffsetin32bitvalues: u32) {}
+    pub unsafe fn SetComputeRoot32BitConstant(&self, _rootparameterindex: u32, _srcdata: u32, _destoffsetin32bitvalues: u32) {
+        crate::work::owed!("ID3D12GraphicsCommandList::SetComputeRoot32BitConstant");
+    }
 }
 #[repr(C)]
 #[doc(hidden)]
@@ -2715,69 +3220,119 @@ pub struct ID3D12GraphicsCommandList_Vtbl {
     pub EndEvent: UnspelledSlot,
     pub ExecuteIndirect: unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, u32, *mut std::ffi::c_void, u64, *mut std::ffi::c_void, u64),
 }
+/// The command list at a table slot's `this`.
+unsafe fn list_at<'a>(this: &'a *mut c_void) -> &'a ID3D12GraphicsCommandList {
+    unsafe { arg::<ID3D12GraphicsCommandList>(this) }.expect("a command list's table is called on a command list")
+}
+
 impl ID3D12GraphicsCommandList_Vtbl {
-    /// The table as this crate answers it: the slots of the interfaces it derives from, and every slot of its own not yet
+    /// The table as this crate answers it: the slots of the interfaces it derives from; Close, Reset, the copies, the
+    /// barriers and the two clears as the methods answer them (`crate::work::List`); every other slot of its own not yet
     /// written over Vulkan (`object::not_written`; `object::unspelled` where the signature is not spelled).
     pub(crate) const OURS: Self = Self {
         base__: ID3D12CommandList_Vtbl::OURS,
-        Close: not_written!((*mut std::ffi::c_void) -> HRESULT),
-        Reset: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void) -> HRESULT),
+        Close: {
+            unsafe extern "system" fn f(this: *mut c_void) -> HRESULT {
+                unsafe { list_at(&this).Close() }.map_or_else(|e| e.code(), |()| S_OK)
+            }
+            f
+        },
+        Reset: {
+            unsafe extern "system" fn f(this: *mut c_void, allocator: *mut c_void, _pipeline: *mut c_void) -> HRESULT {
+                unsafe { list_at(&this).Reset(arg::<ID3D12CommandAllocator>(&allocator), None::<&ID3D12PipelineState>) }.map_or_else(|e| e.code(), |()| S_OK)
+            }
+            f
+        },
         ClearState: unspelled!("ID3D12GraphicsCommandList::ClearState"),
-        DrawInstanced: not_written!((*mut std::ffi::c_void, u32, u32, u32, u32)),
-        DrawIndexedInstanced: not_written!((*mut std::ffi::c_void, u32, u32, u32, i32, u32)),
-        Dispatch: not_written!((*mut std::ffi::c_void, u32, u32, u32)),
-        CopyBufferRegion: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void, u64, *mut std::ffi::c_void, u64, u64)),
-        CopyTextureRegion: not_written!((*mut std::ffi::c_void, *const D3D12_TEXTURE_COPY_LOCATION, u32, u32, u32, *const D3D12_TEXTURE_COPY_LOCATION, *const D3D12_BOX)),
-        CopyResource: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void)),
+        DrawInstanced: not_written!("ID3D12GraphicsCommandList::DrawInstanced", (*mut std::ffi::c_void, u32, u32, u32, u32)),
+        DrawIndexedInstanced: not_written!("ID3D12GraphicsCommandList::DrawIndexedInstanced", (*mut std::ffi::c_void, u32, u32, u32, i32, u32)),
+        Dispatch: not_written!("ID3D12GraphicsCommandList::Dispatch", (*mut std::ffi::c_void, u32, u32, u32)),
+        CopyBufferRegion: {
+            unsafe extern "system" fn f(this: *mut c_void, dst: *mut c_void, dst_offset: u64, src: *mut c_void, src_offset: u64, bytes: u64) {
+                unsafe { list_at(&this).CopyBufferRegion(arg::<ID3D12Resource>(&dst), dst_offset, arg::<ID3D12Resource>(&src), src_offset, bytes) }
+            }
+            f
+        },
+        CopyTextureRegion: {
+            unsafe extern "system" fn f(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, src_box: *const D3D12_BOX) {
+                unsafe { list_at(&this).CopyTextureRegion(dst, x, y, z, src, Some(src_box)) }
+            }
+            f
+        },
+        CopyResource: {
+            unsafe extern "system" fn f(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
+                unsafe { list_at(&this).CopyResource(arg::<ID3D12Resource>(&dst), arg::<ID3D12Resource>(&src)) }
+            }
+            f
+        },
         CopyTiles: unspelled!("ID3D12GraphicsCommandList::CopyTiles"),
-        ResolveSubresource: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void, u32, *mut std::ffi::c_void, u32, super::Dxgi::Common::DXGI_FORMAT)),
-        IASetPrimitiveTopology: not_written!((*mut std::ffi::c_void, super::Direct3D::D3D_PRIMITIVE_TOPOLOGY)),
-        RSSetViewports: not_written!((*mut std::ffi::c_void, u32, *const D3D12_VIEWPORT)),
-        RSSetScissorRects: not_written!((*mut std::ffi::c_void, u32, *const super::super::Foundation::RECT)),
-        OMSetBlendFactor: not_written!((*mut std::ffi::c_void, *const f32)),
-        OMSetStencilRef: not_written!((*mut std::ffi::c_void, u32)),
-        SetPipelineState: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void)),
-        ResourceBarrier: not_written!((*mut std::ffi::c_void, u32, *const D3D12_RESOURCE_BARRIER)),
+        ResolveSubresource: not_written!("ID3D12GraphicsCommandList::ResolveSubresource", (*mut std::ffi::c_void, *mut std::ffi::c_void, u32, *mut std::ffi::c_void, u32, super::Dxgi::Common::DXGI_FORMAT)),
+        IASetPrimitiveTopology: not_written!("ID3D12GraphicsCommandList::IASetPrimitiveTopology", (*mut std::ffi::c_void, super::Direct3D::D3D_PRIMITIVE_TOPOLOGY)),
+        RSSetViewports: not_written!("ID3D12GraphicsCommandList::RSSetViewports", (*mut std::ffi::c_void, u32, *const D3D12_VIEWPORT)),
+        RSSetScissorRects: not_written!("ID3D12GraphicsCommandList::RSSetScissorRects", (*mut std::ffi::c_void, u32, *const super::super::Foundation::RECT)),
+        OMSetBlendFactor: not_written!("ID3D12GraphicsCommandList::OMSetBlendFactor", (*mut std::ffi::c_void, *const f32)),
+        OMSetStencilRef: not_written!("ID3D12GraphicsCommandList::OMSetStencilRef", (*mut std::ffi::c_void, u32)),
+        SetPipelineState: not_written!("ID3D12GraphicsCommandList::SetPipelineState", (*mut std::ffi::c_void, *mut std::ffi::c_void)),
+        ResourceBarrier: {
+            unsafe extern "system" fn f(this: *mut c_void, n: u32, barriers: *const D3D12_RESOURCE_BARRIER) {
+                unsafe { list_at(&this).ResourceBarrier(args(n, barriers)) }
+            }
+            f
+        },
         ExecuteBundle: unspelled!("ID3D12GraphicsCommandList::ExecuteBundle"),
-        SetDescriptorHeaps: not_written!((*mut std::ffi::c_void, u32, *const *mut std::ffi::c_void)),
-        SetComputeRootSignature: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void)),
-        SetGraphicsRootSignature: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void)),
-        SetComputeRootDescriptorTable: not_written!((*mut std::ffi::c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE)),
-        SetGraphicsRootDescriptorTable: not_written!((*mut std::ffi::c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE)),
-        SetComputeRoot32BitConstant: not_written!((*mut std::ffi::c_void, u32, u32, u32)),
-        SetGraphicsRoot32BitConstant: not_written!((*mut std::ffi::c_void, u32, u32, u32)),
-        SetComputeRoot32BitConstants: not_written!((*mut std::ffi::c_void, u32, u32, *const std::ffi::c_void, u32)),
-        SetGraphicsRoot32BitConstants: not_written!((*mut std::ffi::c_void, u32, u32, *const std::ffi::c_void, u32)),
-        SetComputeRootConstantBufferView: not_written!((*mut std::ffi::c_void, u32, u64)),
-        SetGraphicsRootConstantBufferView: not_written!((*mut std::ffi::c_void, u32, u64)),
-        SetComputeRootShaderResourceView: not_written!((*mut std::ffi::c_void, u32, u64)),
-        SetGraphicsRootShaderResourceView: not_written!((*mut std::ffi::c_void, u32, u64)),
-        SetComputeRootUnorderedAccessView: not_written!((*mut std::ffi::c_void, u32, u64)),
-        SetGraphicsRootUnorderedAccessView: not_written!((*mut std::ffi::c_void, u32, u64)),
-        IASetIndexBuffer: not_written!((*mut std::ffi::c_void, *const D3D12_INDEX_BUFFER_VIEW)),
-        IASetVertexBuffers: not_written!((*mut std::ffi::c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)),
+        SetDescriptorHeaps: not_written!("ID3D12GraphicsCommandList::SetDescriptorHeaps", (*mut std::ffi::c_void, u32, *const *mut std::ffi::c_void)),
+        SetComputeRootSignature: not_written!("ID3D12GraphicsCommandList::SetComputeRootSignature", (*mut std::ffi::c_void, *mut std::ffi::c_void)),
+        SetGraphicsRootSignature: not_written!("ID3D12GraphicsCommandList::SetGraphicsRootSignature", (*mut std::ffi::c_void, *mut std::ffi::c_void)),
+        SetComputeRootDescriptorTable: not_written!("ID3D12GraphicsCommandList::SetComputeRootDescriptorTable", (*mut std::ffi::c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE)),
+        SetGraphicsRootDescriptorTable: not_written!("ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable", (*mut std::ffi::c_void, u32, D3D12_GPU_DESCRIPTOR_HANDLE)),
+        SetComputeRoot32BitConstant: not_written!("ID3D12GraphicsCommandList::SetComputeRoot32BitConstant", (*mut std::ffi::c_void, u32, u32, u32)),
+        SetGraphicsRoot32BitConstant: not_written!("ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstant", (*mut std::ffi::c_void, u32, u32, u32)),
+        SetComputeRoot32BitConstants: not_written!("ID3D12GraphicsCommandList::SetComputeRoot32BitConstants", (*mut std::ffi::c_void, u32, u32, *const std::ffi::c_void, u32)),
+        SetGraphicsRoot32BitConstants: not_written!("ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstants", (*mut std::ffi::c_void, u32, u32, *const std::ffi::c_void, u32)),
+        SetComputeRootConstantBufferView: not_written!("ID3D12GraphicsCommandList::SetComputeRootConstantBufferView", (*mut std::ffi::c_void, u32, u64)),
+        SetGraphicsRootConstantBufferView: not_written!("ID3D12GraphicsCommandList::SetGraphicsRootConstantBufferView", (*mut std::ffi::c_void, u32, u64)),
+        SetComputeRootShaderResourceView: not_written!("ID3D12GraphicsCommandList::SetComputeRootShaderResourceView", (*mut std::ffi::c_void, u32, u64)),
+        SetGraphicsRootShaderResourceView: not_written!("ID3D12GraphicsCommandList::SetGraphicsRootShaderResourceView", (*mut std::ffi::c_void, u32, u64)),
+        SetComputeRootUnorderedAccessView: not_written!("ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView", (*mut std::ffi::c_void, u32, u64)),
+        SetGraphicsRootUnorderedAccessView: not_written!("ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView", (*mut std::ffi::c_void, u32, u64)),
+        IASetIndexBuffer: not_written!("ID3D12GraphicsCommandList::IASetIndexBuffer", (*mut std::ffi::c_void, *const D3D12_INDEX_BUFFER_VIEW)),
+        IASetVertexBuffers: not_written!("ID3D12GraphicsCommandList::IASetVertexBuffers", (*mut std::ffi::c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)),
         SOSetTargets: unspelled!("ID3D12GraphicsCommandList::SOSetTargets"),
-        OMSetRenderTargets: not_written!((*mut std::ffi::c_void, u32, *const D3D12_CPU_DESCRIPTOR_HANDLE, crate::core::BOOL, *const D3D12_CPU_DESCRIPTOR_HANDLE)),
-        ClearDepthStencilView: not_written!((*mut std::ffi::c_void, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS, f32, u8, u32, *const super::super::Foundation::RECT)),
-        ClearRenderTargetView: not_written!((*mut std::ffi::c_void, D3D12_CPU_DESCRIPTOR_HANDLE, *const f32, u32, *const super::super::Foundation::RECT)),
+        OMSetRenderTargets: not_written!("ID3D12GraphicsCommandList::OMSetRenderTargets", (*mut std::ffi::c_void, u32, *const D3D12_CPU_DESCRIPTOR_HANDLE, crate::core::BOOL, *const D3D12_CPU_DESCRIPTOR_HANDLE)),
+        ClearDepthStencilView: {
+            unsafe extern "system" fn f(this: *mut c_void, view: D3D12_CPU_DESCRIPTOR_HANDLE, flags: D3D12_CLEAR_FLAGS, depth: f32, stencil: u8, n: u32, rects: *const RECT) {
+                unsafe { list_at(&this).ClearDepthStencilView(view, flags, depth, stencil, Some(args(n, rects))) }
+            }
+            f
+        },
+        ClearRenderTargetView: {
+            unsafe extern "system" fn f(this: *mut c_void, view: D3D12_CPU_DESCRIPTOR_HANDLE, colour: *const f32, n: u32, rects: *const RECT) {
+                if let Some(colour) = unsafe { (colour as *const [f32; 4]).as_ref() } {
+                    unsafe { list_at(&this).ClearRenderTargetView(view, colour, Some(args(n, rects))) }
+                }
+            }
+            f
+        },
         ClearUnorderedAccessViewUint: unspelled!("ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint"),
         ClearUnorderedAccessViewFloat: unspelled!("ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat"),
         DiscardResource: unspelled!("ID3D12GraphicsCommandList::DiscardResource"),
-        BeginQuery: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void, D3D12_QUERY_TYPE, u32)),
-        EndQuery: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void, D3D12_QUERY_TYPE, u32)),
-        ResolveQueryData: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void, D3D12_QUERY_TYPE, u32, u32, *mut std::ffi::c_void, u64)),
+        BeginQuery: not_written!("ID3D12GraphicsCommandList::BeginQuery", (*mut std::ffi::c_void, *mut std::ffi::c_void, D3D12_QUERY_TYPE, u32)),
+        EndQuery: not_written!("ID3D12GraphicsCommandList::EndQuery", (*mut std::ffi::c_void, *mut std::ffi::c_void, D3D12_QUERY_TYPE, u32)),
+        ResolveQueryData: not_written!("ID3D12GraphicsCommandList::ResolveQueryData", (*mut std::ffi::c_void, *mut std::ffi::c_void, D3D12_QUERY_TYPE, u32, u32, *mut std::ffi::c_void, u64)),
         SetPredication: unspelled!("ID3D12GraphicsCommandList::SetPredication"),
-        SetMarker: not_written!((*mut std::ffi::c_void, u32, *const std::ffi::c_void, u32)),
+        SetMarker: not_written!("ID3D12GraphicsCommandList::SetMarker", (*mut std::ffi::c_void, u32, *const std::ffi::c_void, u32)),
         BeginEvent: unspelled!("ID3D12GraphicsCommandList::BeginEvent"),
         EndEvent: unspelled!("ID3D12GraphicsCommandList::EndEvent"),
-        ExecuteIndirect: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void, u32, *mut std::ffi::c_void, u64, *mut std::ffi::c_void, u64)),
+        ExecuteIndirect: not_written!("ID3D12GraphicsCommandList::ExecuteIndirect", (*mut std::ffi::c_void, *mut std::ffi::c_void, u32, *mut std::ffi::c_void, u64, *mut std::ffi::c_void, u64)),
     };
 }
 
 interface!(ID3D12GraphicsCommandList1, 0x553103fb_1fe7_4557_bb38_946d7d0e7ca7, kinds: [CommandList], bases: [ID3D12Object, ID3D12DeviceChild, ID3D12CommandList, ID3D12GraphicsCommandList], parent: ID3D12GraphicsCommandList, vtable: ID3D12GraphicsCommandList1_Vtbl);
 impl ID3D12GraphicsCommandList1 {
     /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn OMSetDepthBounds(&self, _min: f32, _max: f32) {}
+    pub unsafe fn OMSetDepthBounds(&self, _min: f32, _max: f32) {
+        crate::work::owed!("ID3D12GraphicsCommandList1::OMSetDepthBounds");
+    }
 }
 #[repr(C)]
 #[doc(hidden)]
@@ -2845,9 +3400,9 @@ pub struct ID3D12GraphicsCommandList4_Vtbl {
     pub EndRenderPass: UnspelledSlot,
     pub InitializeMetaCommand: UnspelledSlot,
     pub ExecuteMetaCommand: UnspelledSlot,
-    pub BuildRaytracingAccelerationStructure: UnspelledSlot,
-    pub EmitRaytracingAccelerationStructurePostbuildInfo: UnspelledSlot,
-    pub CopyRaytracingAccelerationStructure: UnspelledSlot,
+    pub BuildRaytracingAccelerationStructure: unsafe extern "system" fn(*mut std::ffi::c_void, *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, u32, *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC),
+    pub EmitRaytracingAccelerationStructurePostbuildInfo: unsafe extern "system" fn(*mut std::ffi::c_void, *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC, u32, *const u64),
+    pub CopyRaytracingAccelerationStructure: unsafe extern "system" fn(*mut std::ffi::c_void, u64, u64, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE),
     pub SetPipelineState1: UnspelledSlot,
     pub DispatchRays: UnspelledSlot,
 }
@@ -2860,9 +3415,9 @@ impl ID3D12GraphicsCommandList4_Vtbl {
         EndRenderPass: unspelled!("ID3D12GraphicsCommandList4::EndRenderPass"),
         InitializeMetaCommand: unspelled!("ID3D12GraphicsCommandList4::InitializeMetaCommand"),
         ExecuteMetaCommand: unspelled!("ID3D12GraphicsCommandList4::ExecuteMetaCommand"),
-        BuildRaytracingAccelerationStructure: unspelled!("ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure"),
-        EmitRaytracingAccelerationStructurePostbuildInfo: unspelled!("ID3D12GraphicsCommandList4::EmitRaytracingAccelerationStructurePostbuildInfo"),
-        CopyRaytracingAccelerationStructure: unspelled!("ID3D12GraphicsCommandList4::CopyRaytracingAccelerationStructure"),
+        BuildRaytracingAccelerationStructure: not_written!("ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure", (*mut std::ffi::c_void, *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, u32, *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC)),
+        EmitRaytracingAccelerationStructurePostbuildInfo: not_written!("ID3D12GraphicsCommandList4::EmitRaytracingAccelerationStructurePostbuildInfo", (*mut std::ffi::c_void, *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC, u32, *const u64)),
+        CopyRaytracingAccelerationStructure: not_written!("ID3D12GraphicsCommandList4::CopyRaytracingAccelerationStructure", (*mut std::ffi::c_void, u64, u64, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE)),
         SetPipelineState1: unspelled!("ID3D12GraphicsCommandList4::SetPipelineState1"),
         DispatchRays: unspelled!("ID3D12GraphicsCommandList4::DispatchRays"),
     };
@@ -2871,7 +3426,9 @@ impl ID3D12GraphicsCommandList4_Vtbl {
 interface!(ID3D12GraphicsCommandList5, 0x55050859_4024_474c_87f5_6472eaee44ea, kinds: [CommandList], bases: [ID3D12Object, ID3D12DeviceChild, ID3D12CommandList, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList1, ID3D12GraphicsCommandList2, ID3D12GraphicsCommandList3, ID3D12GraphicsCommandList4], parent: ID3D12GraphicsCommandList4, vtable: ID3D12GraphicsCommandList5_Vtbl);
 impl ID3D12GraphicsCommandList5 {
     /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn RSSetShadingRate(&self, _baseshadingrate: D3D12_SHADING_RATE, _combiners: Option<*const D3D12_SHADING_RATE_COMBINER>) {}
+    pub unsafe fn RSSetShadingRate(&self, _baseshadingrate: D3D12_SHADING_RATE, _combiners: Option<*const D3D12_SHADING_RATE_COMBINER>) {
+        crate::work::owed!("ID3D12GraphicsCommandList5::RSSetShadingRate");
+    }
 }
 #[repr(C)]
 #[doc(hidden)]
@@ -2886,7 +3443,7 @@ impl ID3D12GraphicsCommandList5_Vtbl {
     pub(crate) const OURS: Self = Self {
         base__: ID3D12GraphicsCommandList4_Vtbl::OURS,
         RSSetShadingRate: unspelled!("ID3D12GraphicsCommandList5::RSSetShadingRate"),
-        RSSetShadingRateImage: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void)),
+        RSSetShadingRateImage: not_written!("ID3D12GraphicsCommandList5::RSSetShadingRateImage", (*mut std::ffi::c_void, *mut std::ffi::c_void)),
     };
 }
 
@@ -2902,14 +3459,20 @@ impl ID3D12GraphicsCommandList6_Vtbl {
     /// written over Vulkan (`object::not_written`; `object::unspelled` where the signature is not spelled).
     pub(crate) const OURS: Self = Self {
         base__: ID3D12GraphicsCommandList5_Vtbl::OURS,
-        DispatchMesh: not_written!((*mut std::ffi::c_void, u32, u32, u32)),
+        DispatchMesh: not_written!("ID3D12GraphicsCommandList6::DispatchMesh", (*mut std::ffi::c_void, u32, u32, u32)),
     };
 }
 
 interface!(ID3D12GraphicsCommandList7, 0xdd171223_8b61_4769_90e3_160ccde4e2c1, kinds: [CommandList], bases: [ID3D12Object, ID3D12DeviceChild, ID3D12CommandList, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList1, ID3D12GraphicsCommandList2, ID3D12GraphicsCommandList3, ID3D12GraphicsCommandList4, ID3D12GraphicsCommandList5, ID3D12GraphicsCommandList6], parent: ID3D12GraphicsCommandList6, vtable: ID3D12GraphicsCommandList7_Vtbl);
 impl ID3D12GraphicsCommandList7 {
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn Barrier(&self, _pbarriergroups: &[D3D12_BARRIER_GROUP]) {}
+    /// Enhanced barriers (`crate::work::List::barrier`: a texture barrier is the texture's
+    /// move between the two layouts over the subresources named; every group orders what
+    /// was recorded before it against what comes after).
+    pub unsafe fn Barrier(&self, pbarriergroups: &[D3D12_BARRIER_GROUP]) {
+        if let Some(l) = self.list() {
+            l.barrier(pbarriergroups);
+        }
+    }
 }
 #[repr(C)]
 #[doc(hidden)]
@@ -2922,21 +3485,51 @@ impl ID3D12GraphicsCommandList7_Vtbl {
     /// written over Vulkan (`object::not_written`; `object::unspelled` where the signature is not spelled).
     pub(crate) const OURS: Self = Self {
         base__: ID3D12GraphicsCommandList6_Vtbl::OURS,
-        Barrier: not_written!((*mut std::ffi::c_void, u32, *const D3D12_BARRIER_GROUP)),
+        Barrier: {
+            unsafe extern "system" fn f(this: *mut c_void, n: u32, groups: *const D3D12_BARRIER_GROUP) {
+                if let Some(l) = unsafe { list_at(&this) }.list() {
+                    l.barrier(unsafe { args(n, groups) });
+                }
+            }
+            f
+        },
     };
 }
 
 impl ID3D12Device {
-    /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
-    pub unsafe fn CreateDescriptorHeap<T>(&self, _pdescriptorheapdesc: *const D3D12_DESCRIPTOR_HEAP_DESC) -> crate::core::Result<T>
+    /// A descriptor heap: a table of this crate's own with a record a slot
+    /// (`crate::descriptors`: zeroed memory the system gives as it is written, so a heap of
+    /// a million slots costs its address range until slots are used; no Vulkan object is
+    /// made per slot). E_INVALIDARG for no description, a type Direct3D has not, no slots, a
+    /// shader-visible heap of render-target or depth-stencil views, or a shader-visible heap
+    /// of more slots than the card's answer to OPTIONS19 allows (`crate::features`);
+    /// E_OUTOFMEMORY when the system has no memory for the records.
+    pub unsafe fn CreateDescriptorHeap<T>(&self, pdescriptorheapdesc: *const D3D12_DESCRIPTOR_HEAP_DESC) -> crate::core::Result<T>
     where
         T: crate::core::Interface,
     {
-        Err(crate::core::Error::not_yet("ID3D12Device::CreateDescriptorHeap"))
+        let Some(desc) = (unsafe { pdescriptorheapdesc.as_ref() }) else { return Err(Error::new(E_INVALIDARG, "CreateDescriptorHeap: no description")) };
+        let visible = desc.Flags.contains(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+        if !(0..4).contains(&desc.Type.0) || desc.NumDescriptors == 0 || (visible && desc.Type.0 >= 2) {
+            return Err(Error::new(E_INVALIDARG, format!("CreateDescriptorHeap: not a descriptor heap Direct3D makes: {desc:?}")));
+        }
+        if visible {
+            let (views, samplers) = crate::features::visible_heap_sizes(self.card());
+            let most = if desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER { samplers } else { views };
+            if desc.NumDescriptors > most {
+                return Err(Error::new(E_INVALIDARG, format!("CreateDescriptorHeap: a shader-visible heap of type {} with {} slots is more than the {most} this card's programs could be given", desc.Type.0, desc.NumDescriptors)));
+            }
+        }
+        let slots = crate::descriptors::Slots::new(desc.Type, desc.NumDescriptors as usize).ok_or_else(|| Error::new(E_OUTOFMEMORY, format!("CreateDescriptorHeap: no memory for {} slots", desc.NumDescriptors)))?;
+        ID3D12DescriptorHeap(Object::new(Kind::DescriptorHeap { device: self.clone(), desc: *desc, slots })).cast()
     }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn CopyDescriptorsSimple(&self, _numdescriptors: u32, _destdescriptorrangestart: D3D12_CPU_DESCRIPTOR_HANDLE, _srcdescriptorrangestart: D3D12_CPU_DESCRIPTOR_HANDLE, _descriptorheapstype: D3D12_DESCRIPTOR_HEAP_TYPE) {}
+    /// `numdescriptors` slots' records copied from one range of a heap to another of the
+    /// same type (`crate::descriptors::copy`). Ranges that are not slots of heaps of that
+    /// type are said, and nothing is copied.
+    pub unsafe fn CopyDescriptorsSimple(&self, numdescriptors: u32, destdescriptorrangestart: D3D12_CPU_DESCRIPTOR_HANDLE, srcdescriptorrangestart: D3D12_CPU_DESCRIPTOR_HANDLE, descriptorheapstype: D3D12_DESCRIPTOR_HEAP_TYPE) {
+        crate::descriptors::copy(numdescriptors, destdescriptorrangestart, srcdescriptorrangestart, descriptorheapstype);
+    }
 
     /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
     pub unsafe fn CreateComputePipelineState<T>(&self, _pdesc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC) -> crate::core::Result<T>
@@ -2946,32 +3539,70 @@ impl ID3D12Device {
         Err(crate::core::Error::not_yet("ID3D12Device::CreateComputePipelineState"))
     }
 
-    /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
-    pub unsafe fn CreateCommandAllocator<T>(&self, _type: D3D12_COMMAND_LIST_TYPE) -> crate::core::Result<T>
+    /// A command allocator for direct, compute or copy lists: a Vulkan command pool
+    /// (`crate::work::Allocator`). E_NOTIMPL by name for a bundle's (bundles are not yet
+    /// written); E_INVALIDARG for any other type.
+    pub unsafe fn CreateCommandAllocator<T>(&self, r#type: D3D12_COMMAND_LIST_TYPE) -> crate::core::Result<T>
     where
         T: crate::core::Interface,
     {
-        Err(crate::core::Error::not_yet("ID3D12Device::CreateCommandAllocator"))
+        check_list_type(r#type, "ID3D12Device::CreateCommandAllocator of a bundle allocator")?;
+        ID3D12CommandAllocator(Object::new(Kind::CommandAllocator { device: self.clone(), list_type: r#type, pool: crate::work::Allocator::new()? })).cast()
     }
 
-    /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
-    pub unsafe fn CreateCommandList<P2, P3, T>(&self, _nodemask: u32, _type: D3D12_COMMAND_LIST_TYPE, _pcommandallocator: P2, _pinitialstate: P3) -> crate::core::Result<T>
+    /// A command list, open and recording with `pcommandallocator` (`crate::work::List`).
+    /// The initial pipeline state is not used: no pipeline can be made yet. E_INVALIDARG for
+    /// no allocator, an allocator of another list type, or a type Direct3D has not;
+    /// E_NOTIMPL by name for a bundle.
+    pub unsafe fn CreateCommandList<P2, P3, T>(&self, _nodemask: u32, r#type: D3D12_COMMAND_LIST_TYPE, pcommandallocator: P2, _pinitialstate: P3) -> crate::core::Result<T>
     where
         P2: crate::core::Param<ID3D12CommandAllocator>,
         P3: crate::core::Param<ID3D12PipelineState>,
         T: crate::core::Interface,
     {
-        Err(crate::core::Error::not_yet("ID3D12Device::CreateCommandList"))
+        check_list_type(r#type, "ID3D12Device::CreateCommandList of a bundle")?;
+        let Some(allocator) = pcommandallocator.param() else { return Err(Error::new(E_INVALIDARG, "CreateCommandList: no allocator")) };
+        if !matches!(&allocator.0.kind, Kind::CommandAllocator { list_type, .. } if *list_type == r#type) {
+            return Err(Error::new(E_INVALIDARG, format!("CreateCommandList: the allocator is not one for lists of type {}", r#type.0)));
+        }
+        ID3D12GraphicsCommandList(Object::new(Kind::CommandList { device: self.clone(), list_type: r#type, list: Some(crate::work::List::new(allocator)?) })).cast()
     }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn CreateRenderTargetView<P0>(&self, _presource: P0, _pdesc: Option<*const D3D12_RENDER_TARGET_VIEW_DESC>, _destdescriptor: D3D12_CPU_DESCRIPTOR_HANDLE)
+    /// A render-target view written at a slot of a render-target heap: the slot's record
+    /// names the resource and keeps the description (none: the resource's default view).
+    /// No Vulkan view is made here (`crate::descriptors`).
+    pub unsafe fn CreateRenderTargetView<P0>(&self, presource: P0, pdesc: Option<*const D3D12_RENDER_TARGET_VIEW_DESC>, destdescriptor: D3D12_CPU_DESCRIPTOR_HANDLE)
     where
         P0: crate::core::Param<ID3D12Resource>,
-    {}
+    {
+        crate::descriptors::render_target_view(presource.param().as_ref(), pdesc.and_then(|d| unsafe { d.as_ref() }), destdescriptor);
+    }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn GetCopyableFootprints(&self, _presourcedesc: *const D3D12_RESOURCE_DESC, _firstsubresource: u32, _numsubresources: u32, _baseoffset: u64, _playouts: Option<*mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, _pnumrows: Option<*mut u32>, _prowsizeinbytes: Option<*mut u64>, _ptotalbytes: Option<*mut u64>) {}
+    /// Where a texture's subresources lie in a buffer, and the bytes they take: Direct3D's
+    /// own arithmetic (`crate::formats::footprints` has the rule), which needs no card. For
+    /// a description or subresources it cannot lay out, every output asked is written all
+    /// ones, as Direct3D writes them.
+    pub unsafe fn GetCopyableFootprints(&self, presourcedesc: *const D3D12_RESOURCE_DESC, firstsubresource: u32, numsubresources: u32, baseoffset: u64, playouts: Option<*mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, pnumrows: Option<*mut u32>, prowsizeinbytes: Option<*mut u64>, ptotalbytes: Option<*mut u64>) {
+        let laid = unsafe { presourcedesc.as_ref() }.and_then(|d| crate::formats::footprints(d, firstsubresource, numsubresources, baseoffset));
+        let (layouts, rows, sizes, total) = (playouts.filter(|p| !p.is_null()), pnumrows.filter(|p| !p.is_null()), prowsizeinbytes.filter(|p| !p.is_null()), ptotalbytes.filter(|p| !p.is_null()));
+        for i in 0..numsubresources as usize {
+            let f = laid.as_ref().map(|l| l.0[i]);
+            unsafe {
+                if let Some(p) = layouts {
+                    *p.add(i) = f.map_or(D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: u64::MAX, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: super::Dxgi::Common::DXGI_FORMAT(-1), Width: u32::MAX, Height: u32::MAX, Depth: u32::MAX, RowPitch: u32::MAX } }, |f| D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: f.offset, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: f.format, Width: f.width, Height: f.height, Depth: f.depth, RowPitch: f.row_pitch } });
+                }
+                if let Some(p) = rows {
+                    *p.add(i) = f.map_or(u32::MAX, |f| f.rows);
+                }
+                if let Some(p) = sizes {
+                    *p.add(i) = f.map_or(u64::MAX, |f| f.row_bytes);
+                }
+            }
+        }
+        if let Some(p) = total {
+            unsafe { *p = laid.map_or(u64::MAX, |l| l.1) };
+        }
+    }
 
     /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
     pub unsafe fn CreateQueryHeap<T>(&self, _pdesc: *const D3D12_QUERY_HEAP_DESC, _result__: *mut Option<T>) -> crate::core::Result<()>
@@ -2981,43 +3612,81 @@ impl ID3D12Device {
         Err(crate::core::Error::not_yet("ID3D12Device::CreateQueryHeap"))
     }
 
-    /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
-    pub unsafe fn CreateCommandQueue<T>(&self, _pdesc: *const D3D12_COMMAND_QUEUE_DESC) -> crate::core::Result<T>
+    /// A command queue for direct, compute or copy lists: a thread of its own that hands the
+    /// queue's calls, in their order, to the card's one Vulkan queue (`crate::work::Queue`;
+    /// the three types differ in what Direct3D lets their lists record, not in the card's
+    /// queue they run on). The priority is not used (Vulkan has none for a queue here).
+    /// E_INVALIDARG for no description or a type Direct3D has no queue for.
+    pub unsafe fn CreateCommandQueue<T>(&self, pdesc: *const D3D12_COMMAND_QUEUE_DESC) -> crate::core::Result<T>
     where
         T: crate::core::Interface,
     {
-        Err(crate::core::Error::not_yet("ID3D12Device::CreateCommandQueue"))
+        let Some(desc) = (unsafe { pdesc.as_ref() }) else { return Err(Error::new(E_INVALIDARG, "CreateCommandQueue: no description")) };
+        if ![D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY].contains(&desc.Type) {
+            return Err(Error::new(E_INVALIDARG, format!("CreateCommandQueue: no queue of type {}", desc.Type.0)));
+        }
+        ID3D12CommandQueue(Object::new(Kind::CommandQueue { device: self.clone(), desc: *desc, queue: Some(crate::work::Queue::new()?) })).cast()
     }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn CreateShaderResourceView<P0>(&self, _presource: P0, _pdesc: Option<*const D3D12_SHADER_RESOURCE_VIEW_DESC>, _destdescriptor: D3D12_CPU_DESCRIPTOR_HANDLE)
+    /// A shader-resource view written at a slot of a view heap: the slot's record names the
+    /// resource and keeps the description (`crate::descriptors`). No Vulkan view is made
+    /// here: what gives a program its views at a draw is not yet written, and will read the record.
+    pub unsafe fn CreateShaderResourceView<P0>(&self, presource: P0, pdesc: Option<*const D3D12_SHADER_RESOURCE_VIEW_DESC>, destdescriptor: D3D12_CPU_DESCRIPTOR_HANDLE)
     where
         P0: crate::core::Param<ID3D12Resource>,
-    {}
+    {
+        crate::descriptors::shader_resource_view(presource.param().as_ref(), pdesc.and_then(|d| unsafe { d.as_ref() }), destdescriptor);
+    }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn CreateUnorderedAccessView<P0, P1>(&self, _presource: P0, _pcounterresource: P1, _pdesc: Option<*const D3D12_UNORDERED_ACCESS_VIEW_DESC>, _destdescriptor: D3D12_CPU_DESCRIPTOR_HANDLE)
+    /// An unordered-access view written at a slot of a view heap: the slot's record names
+    /// the resource and its counter resource and keeps the description (as
+    /// CreateShaderResourceView).
+    pub unsafe fn CreateUnorderedAccessView<P0, P1>(&self, presource: P0, pcounterresource: P1, pdesc: Option<*const D3D12_UNORDERED_ACCESS_VIEW_DESC>, destdescriptor: D3D12_CPU_DESCRIPTOR_HANDLE)
     where
         P0: crate::core::Param<ID3D12Resource>,
         P1: crate::core::Param<ID3D12Resource>,
-    {}
+    {
+        crate::descriptors::unordered_access_view(presource.param().as_ref(), pcounterresource.param().as_ref(), pdesc.and_then(|d| unsafe { d.as_ref() }), destdescriptor);
+    }
 
-    /// Not yet written over Vulkan: the answer is a zero value, which claims nothing.
+    /// One: the process's one card.
     pub unsafe fn GetNodeCount(&self) -> u32 {
-        unsafe { std::mem::zeroed() }
+        1
     }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn CreateSampler(&self, _pdesc: *const D3D12_SAMPLER_DESC, _destdescriptor: D3D12_CPU_DESCRIPTOR_HANDLE) {}
-
-    /// Not yet written over Vulkan: the answer is a zero value, which claims nothing.
-    pub unsafe fn GetCustomHeapProperties(&self, _nodemask: u32, _heaptype: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES {
-        unsafe { std::mem::zeroed() }
+    /// A sampler written at a slot of a sampler heap: the slot's record keeps the
+    /// description (`crate::descriptors`). No Vulkan sampler is made here.
+    pub unsafe fn CreateSampler(&self, pdesc: *const D3D12_SAMPLER_DESC, destdescriptor: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if let Some(d) = unsafe { pdesc.as_ref() } {
+            crate::descriptors::sampler(d, destdescriptor);
+        }
     }
 
-    /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
+    /// The custom heap properties that make the same heap as a heap type does: the reverse of
+    /// what CreateHeap reads (`place_of`), in Direct3D's own words for the two kinds of card.
+    /// A discrete card has memory of its own (pool L1) beside the system's (L0): a default
+    /// heap is L1 the processor cannot reach, an upload heap L0 write-combined, a read-back
+    /// heap L0 write-back, a GPU upload heap L1 write-combined. A card whose memory is the
+    /// system's (an integrated one, a software renderer) has the one pool L0, with the same
+    /// page properties. A custom type, or one Direct3D has not, has no such answer: all
+    /// zero, as the structure was.
+    pub unsafe fn GetCustomHeapProperties(&self, nodemask: u32, heaptype: D3D12_HEAP_TYPE) -> D3D12_HEAP_PROPERTIES {
+        let own = if self.card().facts().discrete { D3D12_MEMORY_POOL_L1 } else { D3D12_MEMORY_POOL_L0 };
+        let (page, pool) = match heaptype {
+            D3D12_HEAP_TYPE_DEFAULT => (D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, own),
+            D3D12_HEAP_TYPE_UPLOAD => (D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_MEMORY_POOL_L0),
+            D3D12_HEAP_TYPE_READBACK => (D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0),
+            D3D12_HEAP_TYPE_GPU_UPLOAD if self.card().facts().discrete => (D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_MEMORY_POOL_L1),
+            _ => return D3D12_HEAP_PROPERTIES::default(),
+        };
+        D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM, CPUPageProperty: page, MemoryPoolPreference: pool, CreationNodeMask: nodemask, VisibleNodeMask: nodemask }
+    }
+
+    /// Nothing while the card takes work. Once a submission to it has failed (Vulkan's lost
+    /// device, or any other refusal of work), DXGI_ERROR_DEVICE_REMOVED with Vulkan's own
+    /// words as the error's text (`crate::work::Engine`).
     pub unsafe fn GetDeviceRemovedReason(&self) -> crate::core::Result<()> {
-        Err(crate::core::Error::not_yet("ID3D12Device::GetDeviceRemovedReason"))
+        crate::work::engine()?.removed()
     }
 
     /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
@@ -3029,11 +3698,13 @@ impl ID3D12Device {
         Err(crate::core::Error::not_yet("ID3D12Device::CreateCommandSignature"))
     }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn CreateDepthStencilView<P0>(&self, _presource: P0, _pdesc: Option<*const D3D12_DEPTH_STENCIL_VIEW_DESC>, _destdescriptor: D3D12_CPU_DESCRIPTOR_HANDLE)
+    /// A depth-stencil view written at a slot of a depth-stencil heap (as CreateRenderTargetView).
+    pub unsafe fn CreateDepthStencilView<P0>(&self, presource: P0, pdesc: Option<*const D3D12_DEPTH_STENCIL_VIEW_DESC>, destdescriptor: D3D12_CPU_DESCRIPTOR_HANDLE)
     where
         P0: crate::core::Param<ID3D12Resource>,
-    {}
+    {
+        crate::descriptors::depth_stencil_view(presource.param().as_ref(), pdesc.and_then(|d| unsafe { d.as_ref() }), destdescriptor);
+    }
 
     /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
     pub unsafe fn CreateReservedResource<T>(&self, _pdesc: *const D3D12_RESOURCE_DESC, _initialstate: D3D12_RESOURCE_STATES, _poptimizedclearvalue: Option<*const D3D12_CLEAR_VALUE>, _result__: *mut Option<T>) -> crate::core::Result<()>
@@ -3043,6 +3714,16 @@ impl ID3D12Device {
         Err(crate::core::Error::not_yet("ID3D12Device::CreateReservedResource"))
     }
 }
+/// A list type a queue, an allocator and a list can be made for: direct, compute or copy.
+/// A bundle's is E_NOTIMPL, named `bundle`; any other is none Direct3D makes those for.
+fn check_list_type(ty: D3D12_COMMAND_LIST_TYPE, bundle: &'static str) -> Result<()> {
+    match ty {
+        D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE | D3D12_COMMAND_LIST_TYPE_COPY => Ok(()),
+        D3D12_COMMAND_LIST_TYPE(1) => Err(Error::not_yet(bundle)),
+        other => Err(Error::new(E_INVALIDARG, format!("command list type {} is none a list can be made for", other.0))),
+    }
+}
+
 #[repr(C)]
 #[doc(hidden)]
 pub struct ID3D12Device_Vtbl {
@@ -3082,12 +3763,15 @@ pub struct ID3D12Device_Vtbl {
     pub CreateQueryHeap: UnspelledSlot,
     pub SetStablePowerState: UnspelledSlot,
     pub CreateCommandSignature: unsafe extern "system" fn(*mut std::ffi::c_void, *const D3D12_COMMAND_SIGNATURE_DESC, *mut std::ffi::c_void, *const crate::core::GUID, *mut *mut std::ffi::c_void) -> crate::core::HRESULT,
-    pub GetResourceTiling: UnspelledSlot,
+    pub GetResourceTiling: unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut u32, *mut D3D12_PACKED_MIP_INFO, *mut D3D12_TILE_SHAPE, *mut u32, u32, *mut D3D12_SUBRESOURCE_TILING),
     pub GetAdapterLuid: UnspelledSlot,
 }
 impl ID3D12Device_Vtbl {
-    /// The table as this crate answers it: the slots of the interfaces it derives from, and every slot of its own not yet
-    /// written over Vulkan (`object::not_written`; `object::unspelled` where the signature is not spelled).
+    /// The table as this crate answers it: the slots of the interfaces it derives from; CreateCommittedResource and the
+    /// five view makers as the methods answer them; and every other slot of its own not yet written over Vulkan
+    /// (`object::not_written`), or with its signature not spelled (`object::unspelled`: of those, many methods are
+    /// written (the makers of queues, allocators, lists, fences, heaps and descriptor heaps, the feature and size
+    /// questions), their slots are not: nothing in the runtime calls them through the table).
     pub(crate) const OURS: Self = Self {
         base__: ID3D12Object_Vtbl::OURS,
         GetNodeCount: unspelled!("ID3D12Device::GetNodeCount"),
@@ -3100,17 +3784,44 @@ impl ID3D12Device_Vtbl {
         CreateDescriptorHeap: unspelled!("ID3D12Device::CreateDescriptorHeap"),
         GetDescriptorHandleIncrementSize: unspelled!("ID3D12Device::GetDescriptorHandleIncrementSize"),
         CreateRootSignature: unspelled!("ID3D12Device::CreateRootSignature"),
-        CreateConstantBufferView: not_written!((*mut std::ffi::c_void, *const D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE)),
-        CreateShaderResourceView: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void, *const D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE)),
-        CreateUnorderedAccessView: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE)),
-        CreateRenderTargetView: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void, *const D3D12_RENDER_TARGET_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE)),
-        CreateDepthStencilView: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void, *const D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE)),
+        CreateConstantBufferView: {
+            /// A constant-buffer view written at a slot of a view heap: the record keeps the
+            /// buffer's card address and the size, as given (`crate::descriptors`).
+            unsafe extern "system" fn f(_this: *mut c_void, desc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+                crate::descriptors::constant_buffer_view(unsafe { desc.as_ref() }, at);
+            }
+            f
+        },
+        CreateShaderResourceView: {
+            unsafe extern "system" fn f(_this: *mut c_void, resource: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+                crate::descriptors::shader_resource_view(unsafe { arg::<ID3D12Resource>(&resource) }, unsafe { desc.as_ref() }, at);
+            }
+            f
+        },
+        CreateUnorderedAccessView: {
+            unsafe extern "system" fn f(_this: *mut c_void, resource: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+                crate::descriptors::unordered_access_view(unsafe { arg::<ID3D12Resource>(&resource) }, unsafe { arg::<ID3D12Resource>(&counter) }, unsafe { desc.as_ref() }, at);
+            }
+            f
+        },
+        CreateRenderTargetView: {
+            unsafe extern "system" fn f(_this: *mut c_void, resource: *mut c_void, desc: *const D3D12_RENDER_TARGET_VIEW_DESC, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+                crate::descriptors::render_target_view(unsafe { arg::<ID3D12Resource>(&resource) }, unsafe { desc.as_ref() }, at);
+            }
+            f
+        },
+        CreateDepthStencilView: {
+            unsafe extern "system" fn f(_this: *mut c_void, resource: *mut c_void, desc: *const D3D12_DEPTH_STENCIL_VIEW_DESC, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+                crate::descriptors::depth_stencil_view(unsafe { arg::<ID3D12Resource>(&resource) }, unsafe { desc.as_ref() }, at);
+            }
+            f
+        },
         CreateSampler: unspelled!("ID3D12Device::CreateSampler"),
         CopyDescriptors: unspelled!("ID3D12Device::CopyDescriptors"),
         CopyDescriptorsSimple: unspelled!("ID3D12Device::CopyDescriptorsSimple"),
         GetResourceAllocationInfo: unspelled!("ID3D12Device::GetResourceAllocationInfo"),
         GetCustomHeapProperties: unspelled!("ID3D12Device::GetCustomHeapProperties"),
-        CreateCommittedResource: not_written!((*mut std::ffi::c_void, *const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, *const D3D12_CLEAR_VALUE, *const crate::core::GUID, *mut *mut std::ffi::c_void) -> HRESULT),
+        CreateCommittedResource: slot_create_committed_resource,
         CreateHeap: unspelled!("ID3D12Device::CreateHeap"),
         CreatePlacedResource: unspelled!("ID3D12Device::CreatePlacedResource"),
         CreateReservedResource: unspelled!("ID3D12Device::CreateReservedResource"),
@@ -3124,8 +3835,8 @@ impl ID3D12Device_Vtbl {
         GetCopyableFootprints: unspelled!("ID3D12Device::GetCopyableFootprints"),
         CreateQueryHeap: unspelled!("ID3D12Device::CreateQueryHeap"),
         SetStablePowerState: unspelled!("ID3D12Device::SetStablePowerState"),
-        CreateCommandSignature: not_written!((*mut std::ffi::c_void, *const D3D12_COMMAND_SIGNATURE_DESC, *mut std::ffi::c_void, *const crate::core::GUID, *mut *mut std::ffi::c_void) -> HRESULT),
-        GetResourceTiling: unspelled!("ID3D12Device::GetResourceTiling"),
+        CreateCommandSignature: not_written!("ID3D12Device::CreateCommandSignature", (*mut std::ffi::c_void, *const D3D12_COMMAND_SIGNATURE_DESC, *mut std::ffi::c_void, *const crate::core::GUID, *mut *mut std::ffi::c_void) -> HRESULT),
+        GetResourceTiling: not_written!("ID3D12Device::GetResourceTiling", (*mut std::ffi::c_void, *mut std::ffi::c_void, *mut u32, *mut D3D12_PACKED_MIP_INFO, *mut D3D12_TILE_SHAPE, *mut u32, u32, *mut D3D12_SUBRESOURCE_TILING)),
         GetAdapterLuid: unspelled!("ID3D12Device::GetAdapterLuid"),
     };
 }
@@ -3238,7 +3949,7 @@ pub struct ID3D12Device5_Vtbl {
     pub EnumerateMetaCommandParameters: UnspelledSlot,
     pub CreateMetaCommand: UnspelledSlot,
     pub CreateStateObject: UnspelledSlot,
-    pub GetRaytracingAccelerationStructurePrebuildInfo: UnspelledSlot,
+    pub GetRaytracingAccelerationStructurePrebuildInfo: unsafe extern "system" fn(*mut std::ffi::c_void, *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, *mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO),
     pub CheckDriverMatchingIdentifier: UnspelledSlot,
 }
 impl ID3D12Device5_Vtbl {
@@ -3252,7 +3963,7 @@ impl ID3D12Device5_Vtbl {
         EnumerateMetaCommandParameters: unspelled!("ID3D12Device5::EnumerateMetaCommandParameters"),
         CreateMetaCommand: unspelled!("ID3D12Device5::CreateMetaCommand"),
         CreateStateObject: unspelled!("ID3D12Device5::CreateStateObject"),
-        GetRaytracingAccelerationStructurePrebuildInfo: unspelled!("ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo"),
+        GetRaytracingAccelerationStructurePrebuildInfo: not_written!("ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo", (*mut std::ffi::c_void, *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, *mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO)),
         CheckDriverMatchingIdentifier: unspelled!("ID3D12Device5::CheckDriverMatchingIdentifier"),
     };
 }
@@ -3293,9 +4004,16 @@ impl ID3D12Device7_Vtbl {
 
 interface!(ID3D12Device8, 0x9218e6bb_f944_4f7e_a75c_b1b2c7b701f3, kinds: [Device], bases: [ID3D12Object, ID3D12Device, ID3D12Device1, ID3D12Device2, ID3D12Device3, ID3D12Device4, ID3D12Device5, ID3D12Device6, ID3D12Device7], parent: ID3D12Device7, vtable: ID3D12Device8_Vtbl);
 impl ID3D12Device8 {
-    /// Not yet written over Vulkan: the answer is a zero value, which claims nothing.
-    pub unsafe fn GetResourceAllocationInfo2(&self, _visiblemask: u32, _numresourcedescs: u32, _presourcedescs: *const D3D12_RESOURCE_DESC1, _presourceallocationinfo1: Option<*mut D3D12_RESOURCE_ALLOCATION_INFO1>) -> D3D12_RESOURCE_ALLOCATION_INFO {
-        unsafe { std::mem::zeroed() }
+    /// As `ID3D12Device::GetResourceAllocationInfo`, for descriptions of the newer form, and
+    /// with each resource's own offset, line and size written to `presourceallocationinfo1`.
+    /// A description with a sampler-feedback region (not written) is one that cannot be sized.
+    pub unsafe fn GetResourceAllocationInfo2(&self, _visiblemask: u32, numresourcedescs: u32, presourcedescs: *const D3D12_RESOURCE_DESC1, presourceallocationinfo1: Option<*mut D3D12_RESOURCE_ALLOCATION_INFO1>) -> D3D12_RESOURCE_ALLOCATION_INFO {
+        let descs = unsafe { args(numresourcedescs, presourcedescs) };
+        if descs.iter().any(|d| d.SamplerFeedbackMipRegion != D3D12_MIP_REGION::default()) {
+            return D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: u64::MAX, Alignment: 0 };
+        }
+        let all: Vec<_> = descs.iter().map(|d| (desc_of(d), &[][..])).collect();
+        unsafe { self.allocation_info(&all, presourceallocationinfo1.unwrap_or(std::ptr::null_mut())) }
     }
 }
 #[repr(C)]
@@ -3343,13 +4061,42 @@ impl ID3D12Device9_Vtbl {
 
 interface!(ID3D12Device10, 0x517f8718_aa66_49f9_b02b_a7ab89c06031, kinds: [Device], bases: [ID3D12Object, ID3D12Device, ID3D12Device1, ID3D12Device2, ID3D12Device3, ID3D12Device4, ID3D12Device5, ID3D12Device6, ID3D12Device7, ID3D12Device8, ID3D12Device9], parent: ID3D12Device9, vtable: ID3D12Device10_Vtbl);
 impl ID3D12Device10 {
-    /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
-    pub unsafe fn CreateCommittedResource3<P5, T>(&self, _pheapproperties: *const D3D12_HEAP_PROPERTIES, _heapflags: D3D12_HEAP_FLAGS, _pdesc: *const D3D12_RESOURCE_DESC1, _initiallayout: D3D12_BARRIER_LAYOUT, _poptimizedclearvalue: Option<*const D3D12_CLEAR_VALUE>, _pprotectedsession: P5, _pcastableformats: Option<&[super::Dxgi::Common::DXGI_FORMAT]>, _result__: *mut Option<T>) -> crate::core::Result<()>
+    /// A buffer or a texture with memory of its own, as `ID3D12Device::CreateCommittedResource`
+    /// makes one, for a description of the newer form: a texture is to be found in the
+    /// layout given (`crate::work`'s rule turns it into Vulkan's), and may be viewed in the
+    /// castable formats (the picture's list of view formats, `crate::card::Texture`). No
+    /// protected session exists to be given. A description with a sampler-feedback region
+    /// is E_NOTIMPL by name.
+    pub unsafe fn CreateCommittedResource3<P5, T>(&self, pheapproperties: *const D3D12_HEAP_PROPERTIES, heapflags: D3D12_HEAP_FLAGS, pdesc: *const D3D12_RESOURCE_DESC1, initiallayout: D3D12_BARRIER_LAYOUT, _poptimizedclearvalue: Option<*const D3D12_CLEAR_VALUE>, _pprotectedsession: P5, pcastableformats: Option<&[super::Dxgi::Common::DXGI_FORMAT]>, result__: *mut Option<T>) -> crate::core::Result<()>
     where
         P5: crate::core::Param<ID3D12ProtectedResourceSession>,
         T: crate::core::Interface,
     {
-        Err(crate::core::Error::not_yet("ID3D12Device10::CreateCommittedResource3"))
+        let made = unsafe { self.committed3(pheapproperties, heapflags, pdesc, initiallayout, pcastableformats.unwrap_or(&[])) }?.cast::<T>()?;
+        if !result__.is_null() {
+            unsafe { *result__ = Some(made) };
+        }
+        Ok(())
+    }
+
+    /// CreateCommittedResource3's work, for the method and for the table's slot.
+    unsafe fn committed3(&self, heap: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, pdesc: *const D3D12_RESOURCE_DESC1, layout: D3D12_BARRIER_LAYOUT, castable: &[super::Dxgi::Common::DXGI_FORMAT]) -> crate::core::Result<ID3D12Resource> {
+        let Some(d1) = (unsafe { pdesc.as_ref() }) else { return Err(Error::new(E_INVALIDARG, "CreateCommittedResource3: no resource description")) };
+        if d1.SamplerFeedbackMipRegion != D3D12_MIP_REGION::default() {
+            return Err(Error::not_yet("ID3D12Device10::CreateCommittedResource3 of a texture with a sampler-feedback region"));
+        }
+        unsafe { self.committed(heap, flags, &desc_of(d1), crate::work::layout_of(layout), castable) }
+    }
+}
+
+/// CreateCommittedResource3's slot: the method's work, the resource given through the
+/// interface asked (`out` null: only checked, S_FALSE, as Direct3D answers that).
+unsafe extern "system" fn slot_create_committed_resource3(this: *mut c_void, heap: *const D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, desc: *const D3D12_RESOURCE_DESC1, layout: D3D12_BARRIER_LAYOUT, _clear: *const D3D12_CLEAR_VALUE, _session: *mut c_void, formats: u32, pformats: *const super::Dxgi::Common::DXGI_FORMAT, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let dev = unsafe { ID3D12Device10::from_raw_borrowed(&this) }.expect("a device's table is called on a device");
+    match unsafe { dev.committed3(heap, flags, desc, layout, args(formats, pformats)) } {
+        Ok(_) if out.is_null() => HRESULT(1),
+        Ok(made) => unsafe { (made.vtable().base__.base__.base__.base__.QueryInterface)(made.as_raw(), iid, out) },
+        Err(e) => e.code(),
     }
 }
 #[repr(C)]
@@ -3358,16 +4105,16 @@ pub struct ID3D12Device10_Vtbl {
     pub base__: ID3D12Device9_Vtbl,
     pub CreateCommittedResource3: unsafe extern "system" fn(*mut std::ffi::c_void, *const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC1, D3D12_BARRIER_LAYOUT, *const D3D12_CLEAR_VALUE, *mut std::ffi::c_void, u32, *const super::Dxgi::Common::DXGI_FORMAT, *const crate::core::GUID, *mut *mut std::ffi::c_void) -> crate::core::HRESULT,
     pub CreatePlacedResource2: unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, u64, *const D3D12_RESOURCE_DESC1, D3D12_BARRIER_LAYOUT, *const D3D12_CLEAR_VALUE, u32, *const super::Dxgi::Common::DXGI_FORMAT, *const crate::core::GUID, *mut *mut std::ffi::c_void) -> crate::core::HRESULT,
-    pub CreateReservedResource2: UnspelledSlot,
+    pub CreateReservedResource2: unsafe extern "system" fn(*mut std::ffi::c_void, *const D3D12_RESOURCE_DESC, D3D12_BARRIER_LAYOUT, *const D3D12_CLEAR_VALUE, *mut std::ffi::c_void, u32, *const super::Dxgi::Common::DXGI_FORMAT, *const crate::core::GUID, *mut *mut std::ffi::c_void) -> crate::core::HRESULT,
 }
 impl ID3D12Device10_Vtbl {
-    /// The table as this crate answers it: the slots of the interfaces it derives from, and every slot of its own not yet
-    /// written over Vulkan (`object::not_written`; `object::unspelled` where the signature is not spelled).
+    /// The table as this crate answers it: the slots of the interfaces it derives from; CreateCommittedResource3 and
+    /// CreatePlacedResource2 as the methods answer them; CreateReservedResource2 not yet written over Vulkan.
     pub(crate) const OURS: Self = Self {
         base__: ID3D12Device9_Vtbl::OURS,
-        CreateCommittedResource3: not_written!((*mut std::ffi::c_void, *const D3D12_HEAP_PROPERTIES, D3D12_HEAP_FLAGS, *const D3D12_RESOURCE_DESC1, D3D12_BARRIER_LAYOUT, *const D3D12_CLEAR_VALUE, *mut std::ffi::c_void, u32, *const super::Dxgi::Common::DXGI_FORMAT, *const crate::core::GUID, *mut *mut std::ffi::c_void) -> HRESULT),
-        CreatePlacedResource2: not_written!((*mut std::ffi::c_void, *mut std::ffi::c_void, u64, *const D3D12_RESOURCE_DESC1, D3D12_BARRIER_LAYOUT, *const D3D12_CLEAR_VALUE, u32, *const super::Dxgi::Common::DXGI_FORMAT, *const crate::core::GUID, *mut *mut std::ffi::c_void) -> HRESULT),
-        CreateReservedResource2: unspelled!("ID3D12Device10::CreateReservedResource2"),
+        CreateCommittedResource3: slot_create_committed_resource3,
+        CreatePlacedResource2: slot_create_placed_resource2,
+        CreateReservedResource2: not_written!("ID3D12Device10::CreateReservedResource2", (*mut std::ffi::c_void, *const D3D12_RESOURCE_DESC, D3D12_BARRIER_LAYOUT, *const D3D12_CLEAR_VALUE, *mut std::ffi::c_void, u32, *const super::Dxgi::Common::DXGI_FORMAT, *const crate::core::GUID, *mut *mut std::ffi::c_void) -> HRESULT),
     };
 }
 
@@ -3387,9 +4134,27 @@ interface!(ID3D12Device11, 0x5405c344_d457_444e_b4dd_2366e45aee39, kinds: [Devic
 
 interface!(ID3D12Device12, 0x5af5c532_4c91_4cd0_b541_15a405395fc5, kinds: [Device], bases: [ID3D12Object, ID3D12Device, ID3D12Device1, ID3D12Device2, ID3D12Device3, ID3D12Device4, ID3D12Device5, ID3D12Device6, ID3D12Device7, ID3D12Device8, ID3D12Device9, ID3D12Device10, ID3D12Device11], parent: ID3D12Device11, vtable: ID3D12Device10_Vtbl);
 impl ID3D12Device12 {
-    /// Not yet written over Vulkan: the answer is a zero value, which claims nothing.
-    pub unsafe fn GetResourceAllocationInfo3(&self, _visiblemask: u32, _numresourcedescs: u32, _presourcedescs: *const D3D12_RESOURCE_DESC1, _pnumcastableformats: Option<*const u32>, _ppcastableformats: Option<*const *const super::Dxgi::Common::DXGI_FORMAT>, _presourceallocationinfo1: Option<*mut D3D12_RESOURCE_ALLOCATION_INFO1>) -> D3D12_RESOURCE_ALLOCATION_INFO {
-        unsafe { std::mem::zeroed() }
+    /// As `ID3D12Device8::GetResourceAllocationInfo2`, each texture sized as a picture that
+    /// may be viewed in its castable formats (the same picture CreatePlacedResource2 and
+    /// CreateCommittedResource3 then make for those formats).
+    pub unsafe fn GetResourceAllocationInfo3(&self, _visiblemask: u32, numresourcedescs: u32, presourcedescs: *const D3D12_RESOURCE_DESC1, pnumcastableformats: Option<*const u32>, ppcastableformats: Option<*const *const super::Dxgi::Common::DXGI_FORMAT>, presourceallocationinfo1: Option<*mut D3D12_RESOURCE_ALLOCATION_INFO1>) -> D3D12_RESOURCE_ALLOCATION_INFO {
+        let descs = unsafe { args(numresourcedescs, presourcedescs) };
+        if descs.iter().any(|d| d.SamplerFeedbackMipRegion != D3D12_MIP_REGION::default()) {
+            return D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: u64::MAX, Alignment: 0 };
+        }
+        let (counts, lists) = (pnumcastableformats.filter(|p| !p.is_null()), ppcastableformats.filter(|p| !p.is_null()));
+        let all: Vec<_> = descs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let castable = match (counts, lists) {
+                    (Some(n), Some(l)) => unsafe { args(*n.add(i), *l.add(i)) },
+                    _ => &[][..],
+                };
+                (desc_of(d), castable)
+            })
+            .collect();
+        unsafe { self.allocation_info(&all, presourceallocationinfo1.unwrap_or(std::ptr::null_mut())) }
     }
 }
 
@@ -3493,6 +4258,7 @@ impl ID3D12PipelineLibrary {
 
     /// Not yet written over Vulkan: the answer is a zero value, which claims nothing.
     pub unsafe fn GetSerializedSize(&self) -> usize {
+        crate::work::owed!("ID3D12PipelineLibrary::GetSerializedSize");
         unsafe { std::mem::zeroed() }
     }
 
@@ -3539,14 +4305,18 @@ impl ID3D12VersionedRootSignatureDeserializer {
 }
 
 impl ID3D12DescriptorHeap {
-    /// Not yet written over Vulkan: the answer is a zero value, which claims nothing.
+    /// The first slot's handle: the address of its record (`crate::descriptors`); the next
+    /// slots follow by `GetDescriptorHandleIncrementSize`.
     pub unsafe fn GetCPUDescriptorHandleForHeapStart(&self) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        unsafe { std::mem::zeroed() }
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.slots().start() }
     }
 
-    /// Not yet written over Vulkan: the answer is a zero value, which claims nothing.
+    /// The first slot's handle as a program's table is given it: for a shader-visible heap
+    /// the same number as the processor's handle (one record is both); 0 for a heap that is
+    /// not shader-visible, as Direct3D gives none.
     pub unsafe fn GetGPUDescriptorHandleForHeapStart(&self) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        unsafe { std::mem::zeroed() }
+        let visible = unsafe { self.GetDesc() }.Flags.contains(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: if visible { self.slots().start() as u64 } else { 0 } }
     }
 }
 
@@ -3609,11 +4379,11 @@ impl ID3D12Object {
 }
 
 impl ID3D12CommandQueue {
-    /// A command queue object as described: the record only. Nothing runs lists behind it yet
-    /// (CreateCommandQueue is not yet written over Vulkan), so only this crate's tests make one.
+    /// A command queue object as described: the record only, with no thread behind it
+    /// (CreateCommandQueue makes the real ones). Only this crate's tests make one.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn made(device: &ID3D12Device, desc: D3D12_COMMAND_QUEUE_DESC) -> ID3D12CommandQueue {
-        ID3D12CommandQueue(Object::new(Kind::CommandQueue { device: device.clone(), desc }))
+        ID3D12CommandQueue(Object::new(Kind::CommandQueue { device: device.clone(), desc, queue: None }))
     }
 
     /// The description the queue was made with.
@@ -3626,11 +4396,11 @@ impl ID3D12CommandQueue {
 }
 
 impl ID3D12GraphicsCommandList {
-    /// A command list object of a type: the record only. It records nothing yet
-    /// (CreateCommandList is not yet written over Vulkan), so only this crate's tests make one.
+    /// A command list object of a type: the record only, which records nothing
+    /// (CreateCommandList makes the real ones). Only this crate's tests make one.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn made(device: &ID3D12Device, list_type: D3D12_COMMAND_LIST_TYPE) -> ID3D12GraphicsCommandList {
-        ID3D12GraphicsCommandList(Object::new(Kind::CommandList { device: device.clone(), list_type }))
+        ID3D12GraphicsCommandList(Object::new(Kind::CommandList { device: device.clone(), list_type, list: None }))
     }
 }
 
@@ -3651,3 +4421,363 @@ const _: () = assert!(size_of::<D3D12_RESOURCE_DESC1>() == 64 && size_of::<D3D12
 const _: () = assert!(size_of::<D3D12_COMMAND_SIGNATURE_DESC>() == 24 && size_of::<D3D12_INDIRECT_ARGUMENT_DESC>() == 16);
 const _: () = assert!(size_of::<D3D12_BARRIER_GROUP>() == 16 && size_of::<D3D12_TEXTURE_BARRIER>() == 64 && size_of::<D3D12_BUFFER_BARRIER>() == 40 && size_of::<D3D12_BARRIER_SUBRESOURCE_RANGE>() == 24);
 const _: () = assert!(size_of::<D3D12_ROOT_SIGNATURE_DESC>() == 40 && size_of::<D3D12_ROOT_SIGNATURE_DESC2>() == 40 && size_of::<D3D12_ROOT_PARAMETER>() == 32 && size_of::<D3D12_DESCRIPTOR_RANGE>() == 20 && size_of::<D3D12_STATIC_SAMPLER_DESC1>() == 56);
+
+// ---- What the streaming and ray-tracing crates name beyond the above: Direct3D's own definitions, as Microsoft's bindings spell them. ----
+//
+// Tiled (reserved) resources and their mappings, the newer makers of placed and reserved
+// resources, and ray-tracing structures. Of these, one thing is written over Vulkan: a buffer
+// or a texture placed in a heap through CreatePlacedResource2, which is CreatePlacedResource's
+// own work. Everything else is not yet written over Vulkan and says so, by method and by table slot.
+
+newtypes! {
+    D3D12_ELEMENTS_LAYOUT(i32);
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE(i32);
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE(i32);
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE(i32);
+    D3D12_RAYTRACING_GEOMETRY_TYPE(i32);
+    D3D12_TILE_RANGE_FLAGS(i32);
+}
+flags! {
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(i32);
+    D3D12_RAYTRACING_GEOMETRY_FLAGS(i32);
+    D3D12_TILE_MAPPING_FLAGS(i32);
+}
+values! { D3D12_ELEMENTS_LAYOUT:
+    D3D12_ELEMENTS_LAYOUT_ARRAY = 0,
+    D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS = 1,
+}
+values! { D3D12_FEATURE:
+    D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT = 6,
+}
+values! { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS:
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE = 1,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION = 2,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE = 4,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD = 8,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE = 32,
+}
+values! { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE:
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE = 0,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT = 1,
+}
+values! { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE:
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE = 0,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION = 2,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE = 3,
+}
+values! { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE:
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL = 0,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL = 1,
+}
+values! { D3D12_RAYTRACING_GEOMETRY_FLAGS:
+    D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE = 1,
+}
+values! { D3D12_RAYTRACING_GEOMETRY_TYPE:
+    D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES = 0,
+    D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS = 1,
+}
+values! { D3D12_RESOURCE_STATES:
+    D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE = 4194304,
+}
+values! { D3D12_TILE_MAPPING_FLAGS:
+    D3D12_TILE_MAPPING_FLAG_NONE = 0,
+}
+values! { D3D12_TILE_RANGE_FLAGS:
+    D3D12_TILE_RANGE_FLAG_NONE = 0,
+    D3D12_TILE_RANGE_FLAG_NULL = 1,
+}
+pub const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT: u32 = 256u32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+    pub DestAccelerationStructureData: u64,
+    pub Inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    pub SourceAccelerationStructureData: u64,
+    pub ScratchAccelerationStructureData: u64,
+}
+impl Default for D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    pub Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE,
+    pub Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
+    pub NumDescs: u32,
+    pub DescsLayout: D3D12_ELEMENTS_LAYOUT,
+    pub Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0,
+}
+impl Default for D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+    pub InstanceDescs: u64,
+    pub pGeometryDescs: *const D3D12_RAYTRACING_GEOMETRY_DESC,
+    pub ppGeometryDescs: *const *const D3D12_RAYTRACING_GEOMETRY_DESC,
+}
+impl Default for D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT {
+    pub MaxGPUVirtualAddressBitsPerResource: u32,
+    pub MaxGPUVirtualAddressBitsPerProcess: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+    pub StartAddress: u64,
+    pub StrideInBytes: u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct D3D12_PACKED_MIP_INFO {
+    pub NumStandardMips: u8,
+    pub NumPackedMips: u8,
+    pub NumTilesForPackedMips: u32,
+    pub StartTileIndexInOverallResource: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+    pub DestBuffer: u64,
+    pub InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+    pub ResultDataMaxSizeInBytes: u64,
+    pub ScratchDataSizeInBytes: u64,
+    pub UpdateScratchDataSizeInBytes: u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
+    pub AABBCount: u64,
+    pub AABBs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D12_RAYTRACING_GEOMETRY_DESC {
+    pub Type: D3D12_RAYTRACING_GEOMETRY_TYPE,
+    pub Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS,
+    pub Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0,
+}
+impl Default for D3D12_RAYTRACING_GEOMETRY_DESC {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+    pub Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
+    pub AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC,
+}
+impl Default for D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+    pub Transform3x4: u64,
+    pub IndexFormat: super::Dxgi::Common::DXGI_FORMAT,
+    pub VertexFormat: super::Dxgi::Common::DXGI_FORMAT,
+    pub IndexCount: u32,
+    pub VertexCount: u32,
+    pub IndexBuffer: u64,
+    pub VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER {
+    pub DriverOpaqueGUID: crate::core::GUID,
+    pub DriverOpaqueVersioningData: [u8; 16],
+}
+impl Default for D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER {
+    pub DriverMatchingIdentifier: D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER,
+    pub SerializedSizeInBytesIncludingHeader: u64,
+    pub DeserializedSizeInBytes: u64,
+    pub NumBottomLevelAccelerationStructurePointersAfterHeader: u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct D3D12_SUBRESOURCE_TILING {
+    pub WidthInTiles: u32,
+    pub HeightInTiles: u16,
+    pub DepthInTiles: u16,
+    pub StartTileIndexInOverallResource: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct D3D12_TILED_RESOURCE_COORDINATE {
+    pub X: u32,
+    pub Y: u32,
+    pub Z: u32,
+    pub Subresource: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct D3D12_TILE_REGION_SIZE {
+    pub NumTiles: u32,
+    pub UseBox: BOOL,
+    pub Width: u32,
+    pub Height: u16,
+    pub Depth: u16,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct D3D12_TILE_SHAPE {
+    pub WidthInTexels: u32,
+    pub HeightInTexels: u32,
+    pub DepthInTexels: u32,
+}
+
+impl ID3D12CommandQueue {
+    /// Not yet written over Vulkan: nothing is done, so no tile of a reserved resource gets
+    /// memory or loses it. (No reserved resource can exist yet either: `CreateReservedResource`
+    /// and `CreateReservedResource2` make none. Vulkan's counterpart is sparse binding,
+    /// vkQueueBindSparse.)
+    pub unsafe fn UpdateTileMappings<P0, P4>(&self, _presource: P0, _numresourceregions: u32, _presourceregionstartcoordinates: Option<*const D3D12_TILED_RESOURCE_COORDINATE>, _presourceregionsizes: Option<*const D3D12_TILE_REGION_SIZE>, _pheap: P4, _numranges: u32, _prangeflags: Option<*const D3D12_TILE_RANGE_FLAGS>, _pheaprangestartoffsets: Option<*const u32>, _prangetilecounts: Option<*const u32>, _flags: D3D12_TILE_MAPPING_FLAGS)
+    where
+        P0: crate::core::Param<ID3D12Resource>,
+        P4: crate::core::Param<ID3D12Heap>,
+    {
+        crate::work::owed!("ID3D12CommandQueue::UpdateTileMappings");
+    }
+}
+
+impl ID3D12Device {
+    /// Not yet written over Vulkan: nothing is done, and nothing is written to the caller's
+    /// counts, shapes or tilings. (No reserved resource can exist yet to be asked about.)
+    pub unsafe fn GetResourceTiling<P0>(&self, _ptiledresource: P0, _pnumtilesforentireresource: Option<*mut u32>, _ppackedmipdesc: Option<*mut D3D12_PACKED_MIP_INFO>, _pstandardtileshapefornonpackedmips: Option<*mut D3D12_TILE_SHAPE>, _pnumsubresourcetilings: Option<*mut u32>, _firstsubresourcetilingtoget: u32, _psubresourcetilingsfornonpackedmips: *mut D3D12_SUBRESOURCE_TILING)
+    where
+        P0: crate::core::Param<ID3D12Resource>,
+    {
+        crate::work::owed!("ID3D12Device::GetResourceTiling");
+    }
+}
+
+impl ID3D12Device5 {
+    /// Not yet written over Vulkan: nothing is done, and `pinfo` is left as it was. (Vulkan's
+    /// counterpart is vkGetAccelerationStructureBuildSizesKHR; no ray-tracing structure is
+    /// built over Vulkan yet.)
+    pub unsafe fn GetRaytracingAccelerationStructurePrebuildInfo(&self, _pdesc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, _pinfo: *mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO) {
+        crate::work::owed!("ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo");
+    }
+}
+
+/// A resource description of the newer form as the older one: the newer form adds only a
+/// sampler-feedback region, which its callers look at themselves.
+fn desc_of(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC { Dimension: d.Dimension, Alignment: d.Alignment, Width: d.Width, Height: d.Height, DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels, Format: d.Format, SampleDesc: d.SampleDesc, Layout: d.Layout, Flags: d.Flags }
+}
+
+impl ID3D12Device10 {
+    /// A buffer or a texture in a heap, as `ID3D12Device::CreatePlacedResource` places one,
+    /// for a description of the newer form: a texture is to be found in the layout given, and
+    /// may be viewed in the castable formats (as CreateCommittedResource3). A buffer's
+    /// description with a sampler-feedback region is none Direct3D takes (E_INVALIDARG); a
+    /// texture's is E_NOTIMPL by name. The other refusals are CreatePlacedResource's.
+    /// `result__` is written on success only.
+    pub unsafe fn CreatePlacedResource2<P0, T>(&self, pheap: P0, heapoffset: u64, pdesc: *const D3D12_RESOURCE_DESC1, initiallayout: D3D12_BARRIER_LAYOUT, _poptimizedclearvalue: Option<*const D3D12_CLEAR_VALUE>, pcastableformats: Option<&[super::Dxgi::Common::DXGI_FORMAT]>, result__: *mut Option<T>) -> crate::core::Result<()>
+    where
+        P0: crate::core::Param<ID3D12Heap>,
+        T: crate::core::Interface,
+    {
+        let made = unsafe { self.placed2(pheap.param(), heapoffset, pdesc, initiallayout, pcastableformats.unwrap_or(&[])) }?.cast::<T>()?;
+        if !result__.is_null() {
+            unsafe { *result__ = Some(made) };
+        }
+        Ok(())
+    }
+
+    /// CreatePlacedResource2's work, for the method and for the table's slot.
+    unsafe fn placed2(&self, heap: Option<ID3D12Heap>, heapoffset: u64, pdesc: *const D3D12_RESOURCE_DESC1, layout: D3D12_BARRIER_LAYOUT, castable: &[super::Dxgi::Common::DXGI_FORMAT]) -> crate::core::Result<ID3D12Resource> {
+        let Some(d1) = (unsafe { pdesc.as_ref() }) else { return Err(Error::new(E_INVALIDARG, "CreatePlacedResource2: no resource description")) };
+        let desc = desc_of(d1);
+        let feedback = d1.SamplerFeedbackMipRegion != D3D12_MIP_REGION::default();
+        if is_texture(&desc) {
+            if feedback {
+                return Err(Error::not_yet("ID3D12Device10::CreatePlacedResource2 of a texture with a sampler-feedback region"));
+            }
+            return self.texture_placed(heap, heapoffset, &desc, crate::work::layout_of(layout), castable, "CreatePlacedResource2");
+        }
+        let desc = buffer_described(&desc)?;
+        if feedback {
+            return Err(Error::new(E_INVALIDARG, "CreatePlacedResource2: a buffer has no sampler-feedback region"));
+        }
+        self.placed(heap, heapoffset, desc, "CreatePlacedResource2")
+    }
+
+    /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back. (A reserved
+    /// resource is address range with no memory until tiles are mapped; Vulkan's counterpart
+    /// is a sparse buffer or image.)
+    pub unsafe fn CreateReservedResource2<P3, T>(&self, _pdesc: *const D3D12_RESOURCE_DESC, _initiallayout: D3D12_BARRIER_LAYOUT, _poptimizedclearvalue: Option<*const D3D12_CLEAR_VALUE>, _pprotectedsession: P3, _pcastableformats: Option<&[super::Dxgi::Common::DXGI_FORMAT]>, _result__: *mut Option<T>) -> crate::core::Result<()>
+    where
+        P3: crate::core::Param<ID3D12ProtectedResourceSession>,
+        T: crate::core::Interface,
+    {
+        Err(crate::core::Error::not_yet("ID3D12Device10::CreateReservedResource2"))
+    }
+}
+
+/// CreatePlacedResource2's slot: the method's work, the resource given through the interface
+/// asked (`out` null: only checked, S_FALSE, as Direct3D answers that).
+unsafe extern "system" fn slot_create_placed_resource2(this: *mut c_void, heap: *mut c_void, offset: u64, desc: *const D3D12_RESOURCE_DESC1, layout: D3D12_BARRIER_LAYOUT, _clear: *const D3D12_CLEAR_VALUE, formats: u32, pformats: *const super::Dxgi::Common::DXGI_FORMAT, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let dev = unsafe { ID3D12Device10::from_raw_borrowed(&this) }.expect("a device's table is called on a device");
+    let heap = unsafe { ID3D12Heap::from_raw_borrowed(&heap) }.cloned();
+    match unsafe { dev.placed2(heap, offset, desc, layout, args(formats, pformats)) } {
+        Ok(_) if out.is_null() => HRESULT(1),
+        Ok(made) => unsafe { (made.vtable().base__.base__.base__.base__.QueryInterface)(made.as_raw(), iid, out) },
+        Err(e) => e.code(),
+    }
+}
+
+impl ID3D12GraphicsCommandList {
+    /// Not yet written over Vulkan: nothing is done.
+    pub unsafe fn SetComputeRootShaderResourceView(&self, _rootparameterindex: u32, _bufferlocation: u64) {
+        crate::work::owed!("ID3D12GraphicsCommandList::SetComputeRootShaderResourceView");
+    }
+}
+
+impl ID3D12GraphicsCommandList4 {
+    /// Not yet written over Vulkan: nothing is done, so no structure is built and nothing is
+    /// written at the post-build destinations.
+    pub unsafe fn BuildRaytracingAccelerationStructure(&self, _pdesc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, _ppostbuildinfodescs: Option<&[D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC]>) {
+        crate::work::owed!("ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure");
+    }
+
+    /// Not yet written over Vulkan: nothing is done, and nothing is written at the destination.
+    pub unsafe fn EmitRaytracingAccelerationStructurePostbuildInfo(&self, _pdesc: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC, _psourceaccelerationstructuredata: &[u64]) {
+        crate::work::owed!("ID3D12GraphicsCommandList4::EmitRaytracingAccelerationStructurePostbuildInfo");
+    }
+
+    /// Not yet written over Vulkan: nothing is done, so nothing is copied.
+    pub unsafe fn CopyRaytracingAccelerationStructure(&self, _destaccelerationstructuredata: u64, _sourceaccelerationstructuredata: u64, _mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) {
+        crate::work::owed!("ID3D12GraphicsCommandList4::CopyRaytracingAccelerationStructure");
+    }
+}
+
+const _: () = assert!(size_of::<D3D12_TILED_RESOURCE_COORDINATE>() == 16 && size_of::<D3D12_TILE_REGION_SIZE>() == 16 && size_of::<D3D12_PACKED_MIP_INFO>() == 12 && size_of::<D3D12_SUBRESOURCE_TILING>() == 12 && size_of::<D3D12_TILE_SHAPE>() == 12 && size_of::<D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT>() == 8);
+const _: () = assert!(size_of::<D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE>() == 16 && size_of::<D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC>() == 48 && size_of::<D3D12_RAYTRACING_GEOMETRY_AABBS_DESC>() == 24 && size_of::<D3D12_RAYTRACING_GEOMETRY_DESC>() == 56 && size_of::<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS>() == 24 && size_of::<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC>() == 48);
+const _: () = assert!(size_of::<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC>() == 16 && size_of::<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>() == 24 && size_of::<D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER>() == 32 && size_of::<D3D12_SERIALIZED_RAYTRACING_ACCELERATION_STRUCTURE_HEADER>() == 56);

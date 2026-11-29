@@ -5,6 +5,10 @@
 //! The game's objects (its device, its lists) are `gfx`'s, and its GPU addresses are `mem`'s
 //! homes; the answers resolve them there and call the core in `at`, which takes the real objects.
 
+// On Linux, `windows` is this fork's facade: the same names over `win` and Vulkan.
+#[cfg(not(windows))]
+extern crate facade as windows;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Mutex;
@@ -95,7 +99,7 @@ unsafe fn list(p: *mut c_void) -> Option<ID3D12GraphicsCommandList4> {
 // The 7 answers. `this` is the game's storage for the builder object (0x18 bytes, which the game
 // never reads itself): we keep one pointer there and zero the rest.
 
-unsafe extern "system" fn ctor(this: *mut c_void, device: *mut c_void, _no_validation: bool) -> *mut c_void {
+unsafe extern "win64" fn ctor(this: *mut c_void, device: *mut c_void, _no_validation: bool) -> *mut c_void {
     match gfx::real_device5(device) {
         Some(d) => at::make(this, d),
         // No builder: the object holds nothing, every call after is answered as for no builder.
@@ -107,7 +111,7 @@ unsafe extern "system" fn ctor(this: *mut c_void, device: *mut c_void, _no_valid
     this
 }
 
-unsafe extern "system" fn dtor(this: *mut c_void) {
+unsafe extern "win64" fn dtor(this: *mut c_void) {
     let words = this as *mut *mut Mutex<Builder>;
     let b = words.read();
     words.write(std::ptr::null_mut());
@@ -127,7 +131,7 @@ unsafe fn this_builder<'a>(this: *mut c_void) -> Option<std::sync::MutexGuard<'a
     Some((*b).lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-unsafe extern "system" fn build_batched(this: *mut c_void, game_list: *mut c_void, count: u32, descs: *const BatchedDesc2) {
+unsafe extern "win64" fn build_batched(this: *mut c_void, game_list: *mut c_void, count: u32, descs: *const BatchedDesc2) {
     if count == 0 || descs.is_null() {
         return;
     }
@@ -145,7 +149,7 @@ unsafe fn release(this: *mut c_void) {
     }
 }
 
-unsafe extern "system" fn prebuild(this: *mut c_void, inputs: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, _stream: *const c_void, out: *mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO) {
+unsafe extern "win64" fn prebuild(this: *mut c_void, inputs: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, _stream: *const c_void, out: *mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO) {
     if out.is_null() {
         return host::stop!("rt: prebuild sizes asked for with nowhere to put them", ());
     }
@@ -158,7 +162,7 @@ unsafe extern "system" fn prebuild(this: *mut c_void, inputs: *const D3D12_BUILD
     };
 }
 
-unsafe extern "system" fn copy(this: *mut c_void, game_list: *mut c_void, dest: u64, src: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) {
+unsafe extern "win64" fn copy(this: *mut c_void, game_list: *mut c_void, dest: u64, src: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) {
     let Some(l) = list(game_list) else { return };
     if at::copy(this, &l, dest, src, mode) {
         gfx::restore_compute(game_list);
@@ -166,7 +170,7 @@ unsafe extern "system" fn copy(this: *mut c_void, game_list: *mut c_void, dest: 
     release(this);
 }
 
-unsafe extern "system" fn rehydrate(this: *mut c_void, game_list: *mut c_void, count: u32, descs: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, blobs: *const u64) -> HRESULT {
+unsafe extern "win64" fn rehydrate(this: *mut c_void, game_list: *mut c_void, count: u32, descs: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, blobs: *const u64) -> HRESULT {
     if count == 0 || descs.is_null() {
         return HRESULT(0);
     }
@@ -233,7 +237,7 @@ pub mod at {
     }
 }
 
-unsafe extern "system" fn morton64(_this: *mut c_void, _on: bool) {
+unsafe extern "win64" fn morton64(_this: *mut c_void, _on: bool) {
     KNOBS.hit();
 }
 
@@ -246,13 +250,13 @@ macro_rules! export {
 }
 
 static EXPORTS: [host::Export; 7] = [
-    export!("??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z", ctor as unsafe extern "system" fn(_, _, _) -> _),
-    export!("??1XboxBvhBuilder@@QEAA@XZ", dtor as unsafe extern "system" fn(_)),
-    export!("?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z", build_batched as unsafe extern "system" fn(_, _, _, _)),
-    export!("?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z", prebuild as unsafe extern "system" fn(_, _, _, _)),
-    export!("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z", copy as unsafe extern "system" fn(_, _, _, _, _)),
-    export!("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z", rehydrate as unsafe extern "system" fn(_, _, _, _, _) -> _),
-    export!("?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z", morton64 as unsafe extern "system" fn(_, _)),
+    export!("??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z", ctor as unsafe extern "win64" fn(_, _, _) -> _),
+    export!("??1XboxBvhBuilder@@QEAA@XZ", dtor as unsafe extern "win64" fn(_)),
+    export!("?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z", build_batched as unsafe extern "win64" fn(_, _, _, _)),
+    export!("?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z", prebuild as unsafe extern "win64" fn(_, _, _, _)),
+    export!("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z", copy as unsafe extern "win64" fn(_, _, _, _, _)),
+    export!("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z", rehydrate as unsafe extern "win64" fn(_, _, _, _, _) -> _),
+    export!("?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z", morton64 as unsafe extern "win64" fn(_, _)),
 ];
 
 /// The console-only imports this crate answers, for the binder in `host`.

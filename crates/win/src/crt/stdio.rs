@@ -362,6 +362,17 @@ unsafe extern "win64" fn vfwprintf(_options: u64, s: *mut Stream, fmt: *const u1
     if unsafe { (*s).write(out.as_bytes()) } == out.len() { text.len() as i32 } else { -1 }
 }
 
+/// The scanf entry points over a buffer: (options, the text, its length in characters or all
+/// ones for "up to the NUL", the format, the locale, the destinations).
+unsafe extern "win64" fn vsscanf(_options: u64, text: *const u8, count: usize, fmt: *const u8, _locale: usize, args: *const u64) -> i32 {
+    let input: Vec<u16> = (0..count).map(|i| unsafe { *text.add(i) }).take_while(|&b| b != 0).map(|b| b as u16).collect();
+    unsafe { super::scan::scan(&input, &narrow_fmt(fmt), &mut Args(args), false) }
+}
+unsafe extern "win64" fn vswscanf(_options: u64, text: *const u16, count: usize, fmt: *const u16, _locale: usize, args: *const u64) -> i32 {
+    let input: Vec<u16> = (0..count).map(|i| unsafe { *text.add(i) }).take_while(|&c| c != 0).collect();
+    unsafe { super::scan::scan(&input, &wide_fmt(fmt), &mut Args(args), true) }
+}
+
 // ---- the "C" locale ----
 /// Each byte's classes as Microsoft's table numbers them: upper 1, lower 2, digit 4, space 8,
 /// punctuation 0x10, control 0x20, blank 0x40, hexadecimal 0x80, alphabetic 0x100. One entry
@@ -486,7 +497,7 @@ pub(super) fn written() -> Vec<(&'static str, usize)> {
         "_lock_file" = lock_file, "_unlock_file" = unlock_file, "__p__commode" = p_commode, "_set_fmode" = set_fmode,
         "__stdio_common_vsprintf" = vsprintf, "__stdio_common_vsprintf_s" = vsprintf_s, "__stdio_common_vswprintf" = vswprintf,
         "__stdio_common_vswprintf_s" = vswprintf_s, "__stdio_common_vsnwprintf_s" = vsnwprintf_s, "__stdio_common_vfprintf" = vfprintf,
-        "__stdio_common_vfwprintf" = vfwprintf,
+        "__stdio_common_vfwprintf" = vfwprintf, "__stdio_common_vsscanf" = vsscanf, "__stdio_common_vswscanf" = vswscanf,
         "__pctype_func" = pctype_func, "___lc_codepage_func" = lc_codepage_func, "___lc_collate_cp_func" = lc_codepage_func,
         "___mb_cur_max_func" = mb_cur_max_func, "___lc_locale_name_func" = lc_locale_name_func, "setlocale" = setlocale,
         "_configthreadlocale" = configthreadlocale, "_lock_locales" = lock_locales, "_unlock_locales" = unlock_locales, "localeconv" = localeconv,
@@ -546,6 +557,12 @@ mod tests {
             assert_eq!(String::from_utf16_lossy(&w[..4]), "7-ok");
             assert_eq!(vsnwprintf_s(0, w.as_mut_ptr(), 3, usize::MAX, wf.as_ptr(), 0, wa.as_ptr()), -1);
             assert_eq!(String::from_utf16_lossy(&w[..3]), "7-\0", "cut to the room when asked to");
+            // Reading back through the buffer entry point, the length given or left to the NUL.
+            let (mut major, mut minor) = (0i32, 0i32);
+            let dst = [&mut major as *mut i32 as u64, &mut minor as *mut i32 as u64];
+            assert_eq!(vsscanf(0, c"v12.7 rest".as_ptr() as _, usize::MAX, c"v%d.%d".as_ptr() as _, 0, dst.as_ptr()), 2);
+            assert_eq!((major, minor), (12, 7));
+            assert_eq!(vsscanf(0, c"v12.7".as_ptr() as _, 3, c"v%d.%d".as_ptr() as _, 0, dst.as_ptr()), 1, "only the three characters given");
             // The "C" locale's tables.
             let t = pctype_func();
             assert_eq!((*t.add(b'A' as usize), *t.add(b'z' as usize), *t.add(b'7' as usize), *t.add(b' ' as usize), *t.add(200), *t.sub(1)), (0x181, 0x102, 0x84, 0x48, 0, 0));

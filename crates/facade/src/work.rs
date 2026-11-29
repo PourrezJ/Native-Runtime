@@ -1,0 +1,943 @@
+//! The card's work, as Direct3D 12 hands it over: fences, command queues, allocators and
+//! lists, over the card's one Vulkan queue.
+//!
+//! How it runs:
+//! - A command allocator is a Vulkan command pool, and a list records into one command buffer
+//!   of the allocator it was last reset with (`Close` ends the buffer; `Reset` takes a fresh
+//!   one from the allocator; the allocator's own `Reset` takes all of them back at once).
+//! - A queue is a thread of its own with its calls in the order they were made
+//!   (ExecuteCommandLists, Signal, Wait, a swap chain's present). The thread gives each to
+//!   the card's one Vulkan queue (`vk::Card::submit`, under the card's lock), so every
+//!   Direct3D queue's work reaches the card in one order; a `Wait` holds the thread, and so
+//!   the queue's later calls, until the fence has the value, as Direct3D holds a queue.
+//! - A fence is a number of ours (`Fence`). A queue's `Signal` submits nothing but a Vulkan
+//!   fence, which the card signals when all that was submitted before it is done; one thread
+//!   (`waiter`) waits for those in order and then writes the Direct3D fence's value, sets the
+//!   events waiting for it and wakes the queues waiting on it. So a fence gets a value only
+//!   after the work submitted before its `Signal` is done by the card. (Since all queues
+//!   share the Vulkan queue, "before" is over all of them, never less than Direct3D's own.)
+//!
+//! Layouts. A Vulkan picture is in one layout at a time and each command names it, so the
+//! layout must be known where a list is recorded, whatever other lists did. It is, because a
+//! Direct3D state or barrier layout is turned into a Vulkan layout by a rule with no memory
+//! (`layout_of_state`, `layout_of`):
+//! - RENDER_TARGET is COLOR_ATTACHMENT_OPTIMAL, DEPTH_WRITE (DEPTH_STENCIL_WRITE) is
+//!   DEPTH_STENCIL_ATTACHMENT_OPTIMAL, DEPTH_READ (DEPTH_STENCIL_READ) is
+//!   DEPTH_STENCIL_READ_ONLY_OPTIMAL, UNDEFINED is UNDEFINED;
+//! - every other one (common, present, the copy and resolve ones, the shader-resource ones,
+//!   generic read, unordered access) is GENERAL, the one Vulkan layout that allows all the
+//!   uses Direct3D allows a texture in several of those at once (a copy from a texture in
+//!   COMMON or GENERIC_READ or COPY_SOURCE must name one layout for all three).
+//! So a copy names GENERAL, a clear of a render target finds it in COLOR_ATTACHMENT_OPTIMAL
+//! and a clear of depth in DEPTH_STENCIL_ATTACHMENT_OPTIMAL, since Direct3D asks those states
+//! of the caller. A new texture is taken from Vulkan's UNDEFINED to its first layout by a
+//! small list of ours that runs before the next submission of any queue (`Engine::first`).
+//! Sampling a picture in GENERAL is allowed and may cost on some cards; that is a later
+//! refinement, not a fault. A depth-stencil picture's two planes move together here (Vulkan
+//! moves them apart only with separateDepthStencilLayouts, which is not turned on).
+//!
+//! NOT YET WRITTEN, each said where it would be: bundles; draws, dispatches, pipelines, root
+//! signatures, queries (their list calls do nothing and say so once); a clear of rectangles
+//! of a view rather than the whole of it; a copy whose buffer rows are not whole texels.
+
+use crate::core::{Error, Result};
+use crate::formats::Numbers;
+use crate::object::{Kind, Object};
+use crate::Win32::Foundation::{E_FAIL, E_INVALIDARG, RECT};
+use crate::Win32::Graphics::Direct3D12::*;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use vk::ash::vk as raw;
+
+/// DXGI's word for a device the card has dropped.
+const DXGI_ERROR_DEVICE_REMOVED: crate::core::HRESULT = crate::core::HRESULT(0x887A_0005u32 as i32);
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A call that is not yet written over Vulkan and has no result to say so with: said once,
+/// on the error stream, the first time it is made.
+macro_rules! owed {
+    ($what:expr) => {{
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("facade: NOT YET WRITTEN over Vulkan: {} (nothing is done; said once)", $what);
+        }
+    }};
+}
+pub(crate) use owed;
+
+// ---- Layouts. ----
+
+/// The Vulkan layout of a texture in a Direct3D resource state (the module's text has the rule).
+pub(crate) fn layout_of_state(state: D3D12_RESOURCE_STATES) -> raw::ImageLayout {
+    if state.0 & D3D12_RESOURCE_STATE_RENDER_TARGET.0 != 0 {
+        raw::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    } else if state.0 & D3D12_RESOURCE_STATE_DEPTH_WRITE.0 != 0 {
+        raw::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    } else if state.0 & D3D12_RESOURCE_STATE_DEPTH_READ.0 != 0 {
+        raw::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+    } else {
+        raw::ImageLayout::GENERAL
+    }
+}
+
+/// The Vulkan layout of a texture in a Direct3D barrier layout (the module's text has the rule).
+pub(crate) fn layout_of(layout: D3D12_BARRIER_LAYOUT) -> raw::ImageLayout {
+    match layout {
+        D3D12_BARRIER_LAYOUT_UNDEFINED => raw::ImageLayout::UNDEFINED,
+        D3D12_BARRIER_LAYOUT_RENDER_TARGET => raw::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE => raw::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ => raw::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        _ => raw::ImageLayout::GENERAL,
+    }
+}
+
+/// A layout a picture of these planes can be in: a colour picture asked a depth layout (or
+/// the other way) by a caller's mistake stays in GENERAL, which every picture may be in.
+fn fitting(layout: raw::ImageLayout, aspects: raw::ImageAspectFlags) -> raw::ImageLayout {
+    let colour = aspects == raw::ImageAspectFlags::COLOR;
+    match layout {
+        raw::ImageLayout::COLOR_ATTACHMENT_OPTIMAL if !colour => raw::ImageLayout::GENERAL,
+        raw::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL | raw::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL if colour => raw::ImageLayout::GENERAL,
+        l => l,
+    }
+}
+
+/// Everything a barrier may have read or written before it, and may after it.
+const ANY_ACCESS: raw::AccessFlags = raw::AccessFlags::from_raw(raw::AccessFlags::MEMORY_READ.as_raw() | raw::AccessFlags::MEMORY_WRITE.as_raw());
+
+/// A picture's move from one layout to another, after everything recorded before it and
+/// before everything after.
+fn moved(image: raw::Image, range: raw::ImageSubresourceRange, from: raw::ImageLayout, to: raw::ImageLayout) -> raw::ImageMemoryBarrier<'static> {
+    raw::ImageMemoryBarrier::default().old_layout(from).new_layout(to).src_access_mask(if from == raw::ImageLayout::UNDEFINED { raw::AccessFlags::empty() } else { ANY_ACCESS }).dst_access_mask(ANY_ACCESS).src_queue_family_index(raw::QUEUE_FAMILY_IGNORED).dst_queue_family_index(raw::QUEUE_FAMILY_IGNORED).image(image).subresource_range(range)
+}
+
+unsafe fn barriers(card: &vk::Card, cb: raw::CommandBuffer, memory: bool, images: &[raw::ImageMemoryBarrier]) {
+    if !memory && images.is_empty() {
+        return;
+    }
+    let all = [raw::MemoryBarrier::default().src_access_mask(ANY_ACCESS).dst_access_mask(ANY_ACCESS)];
+    unsafe { card.device.cmd_pipeline_barrier(cb, raw::PipelineStageFlags::ALL_COMMANDS, raw::PipelineStageFlags::ALL_COMMANDS, raw::DependencyFlags::empty(), if memory { &all[..] } else { &[] }, &[], images) };
+}
+
+// ---- The engine: what all queues share. ----
+
+/// A new texture's first move, from Vulkan's undefined layout to its first Direct3D one.
+struct First {
+    image: raw::Image,
+    aspects: raw::ImageAspectFlags,
+    to: raw::ImageLayout,
+    /// Where the number of the submission that makes the move is written (`Texture::started`).
+    started: *const AtomicU64,
+}
+unsafe impl Send for First {}
+
+/// What the waiting thread is handed: a Vulkan fence to wait for, and what to do once the
+/// card has signalled it.
+struct Done {
+    fence: raw::Fence,
+    /// Direct3D fences that then get a value.
+    signals: Vec<(ID3D12Fence, u64)>,
+    /// Command buffers of the engine's own pool that are then free.
+    scratch: Vec<raw::CommandBuffer>,
+    /// The number of a submission of first moves that is then done (0: none).
+    first: u64,
+}
+
+pub(crate) struct Engine {
+    card: Arc<vk::Card>,
+    /// The first moves not yet recorded. Held from taking them to their submission.
+    firsts: Mutex<Vec<First>>,
+    /// The number of the last submission of first moves made, and of the last the card has done.
+    first_made: AtomicU64,
+    first_done: Mutex<u64>,
+    first_reached: Condvar,
+    /// A command pool for the engine's own small lists.
+    scratch: Mutex<raw::CommandPool>,
+    done: Mutex<Sender<Done>>,
+    /// Why the card stopped taking work, once it has (a failed submission): the device is removed.
+    removed: Mutex<Option<String>>,
+}
+
+/// The engine over the process's card, started at the first ask.
+pub(crate) fn engine() -> Result<&'static Engine> {
+    static E: OnceLock<std::result::Result<Engine, String>> = OnceLock::new();
+    E.get_or_init(|| {
+        let card = crate::card::shared()?;
+        let pool = unsafe { card.device.create_command_pool(&raw::CommandPoolCreateInfo::default().queue_family_index(card.family).flags(raw::CommandPoolCreateFlags::TRANSIENT), None) }.map_err(|e| format!("vk: a command pool: {e:?}"))?;
+        let (tx, rx) = channel();
+        std::thread::Builder::new().name("facade: the card's fences".into()).spawn(move || waiter(rx)).map_err(|e| format!("no thread to wait for the card: {e}"))?;
+        Ok(Engine { card, firsts: Mutex::new(Vec::new()), first_made: AtomicU64::new(0), first_done: Mutex::new(0), first_reached: Condvar::new(), scratch: Mutex::new(pool), done: Mutex::new(tx), removed: Mutex::new(None) })
+    })
+    .as_ref()
+    .map_err(|e| Error::new(E_FAIL, e))
+}
+
+/// The thread that waits for the card: each Vulkan fence in the order it was submitted, and
+/// then what was to follow it.
+fn waiter(rx: Receiver<Done>) {
+    let Ok(e) = engine() else { return };
+    for d in rx {
+        // The card signals the fence when all work submitted before it is done. A card that
+        // is lost signals nothing more: that is said, and what waits is let go, since no
+        // work will ever finish on it (Direct3D too completes a removed device's fences).
+        loop {
+            match unsafe { e.card.device.wait_for_fences(&[d.fence], true, 1_000_000_000) } {
+                Ok(()) => break,
+                Err(raw::Result::TIMEOUT) => continue,
+                Err(err) => {
+                    e.lost(format!("vk: the wait for the card: {err:?}"));
+                    break;
+                }
+            }
+        }
+        unsafe { e.card.device.destroy_fence(d.fence, None) };
+        if !d.scratch.is_empty() {
+            let pool = locked(&e.scratch);
+            unsafe { e.card.device.free_command_buffers(*pool, &d.scratch) };
+        }
+        if d.first != 0 {
+            *locked(&e.first_done) = d.first;
+            e.first_reached.notify_all();
+        }
+        for (fence, value) in d.signals {
+            fence.fence().signal(value);
+        }
+    }
+}
+
+impl Engine {
+    /// The card stopped taking work: said once, and kept as the device's removal reason.
+    fn lost(&self, why: String) {
+        let mut r = locked(&self.removed);
+        if r.is_none() {
+            eprintln!("facade: the card takes no more work: {why}");
+            *r = Some(why);
+        }
+    }
+
+    /// GetDeviceRemovedReason's answer: nothing while the card takes work.
+    pub(crate) fn removed(&self) -> Result<()> {
+        match &*locked(&self.removed) {
+            None => Ok(()),
+            Some(why) => Err(Error::new(DXGI_ERROR_DEVICE_REMOVED, why)),
+        }
+    }
+
+    /// A new texture's first move is owed: made before the next submission.
+    pub(crate) fn first(&self, texture: &crate::card::Texture, to: raw::ImageLayout) {
+        let to = fitting(to, texture.aspects());
+        if to == raw::ImageLayout::UNDEFINED {
+            texture.started().store(u64::MAX, Ordering::Release);
+            return;
+        }
+        locked(&self.firsts).push(First { image: texture.image(), aspects: texture.aspects(), to, started: texture.started() });
+    }
+
+    /// `lists` to the card, after the first moves owed: one submission that starts once
+    /// `wait` are signalled and signals `signal` and `fence` (null: none) when it is done.
+    /// A failure is the card's loss: said, and kept.
+    pub(crate) fn submit(&self, lists: &[raw::CommandBuffer], wait: &[(raw::Semaphore, raw::PipelineStageFlags)], signal: &[raw::Semaphore], fence: raw::Fence) {
+        let mut firsts = locked(&self.firsts);
+        if firsts.is_empty() {
+            drop(firsts);
+            if let Err(e) = self.card.submit(lists, wait, signal, fence) {
+                self.lost(e);
+            }
+            return;
+        }
+        // The first moves, in a list of the engine's own, ahead of the caller's lists in the
+        // same submission; a Vulkan fence of its own says when the list can be freed.
+        let d = &self.card.device;
+        let number = self.first_made.load(Ordering::Relaxed) + 1;
+        let made = (|| unsafe {
+            let pool = locked(&self.scratch);
+            let cb = d.allocate_command_buffers(&raw::CommandBufferAllocateInfo::default().command_pool(*pool).level(raw::CommandBufferLevel::PRIMARY).command_buffer_count(1)).map_err(|e| format!("vk: a command buffer: {e:?}"))?[0];
+            d.begin_command_buffer(cb, &raw::CommandBufferBeginInfo::default().flags(raw::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("vk: begin: {e:?}"))?;
+            let moves: Vec<_> = firsts.iter().map(|f| moved(f.image, raw::ImageSubresourceRange { aspect_mask: f.aspects, base_mip_level: 0, level_count: raw::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: raw::REMAINING_ARRAY_LAYERS }, raw::ImageLayout::UNDEFINED, f.to)).collect();
+            barriers(&self.card, cb, false, &moves);
+            d.end_command_buffer(cb).map_err(|e| format!("vk: end: {e:?}"))?;
+            Ok::<_, String>(cb)
+        })();
+        let cb = match made {
+            Ok(cb) => cb,
+            Err(e) => return self.lost(e),
+        };
+        let own = match unsafe { d.create_fence(&raw::FenceCreateInfo::default(), None) } {
+            Ok(f) => f,
+            Err(e) => return self.lost(format!("vk: a fence: {e:?}")),
+        };
+        // Two submissions with nothing between them (the queue is held): the first moves with
+        // their fence, then the caller's lists with the caller's.
+        let (semaphores, stages): (Vec<_>, Vec<_>) = wait.iter().copied().unzip();
+        let nothing = lists.is_empty() && wait.is_empty() && signal.is_empty();
+        let r = {
+            let _queue = self.card.queue_lock();
+            unsafe { d.queue_submit(self.card.queue, &[raw::SubmitInfo::default().command_buffers(&[cb])], own) }.and_then(|()| {
+                if nothing && fence == raw::Fence::null() {
+                    Ok(())
+                } else if nothing {
+                    unsafe { d.queue_submit(self.card.queue, &[], fence) }
+                } else {
+                    unsafe { d.queue_submit(self.card.queue, &[raw::SubmitInfo::default().command_buffers(lists).wait_semaphores(&semaphores).wait_dst_stage_mask(&stages).signal_semaphores(signal)], fence) }
+                }
+            })
+        };
+        if let Err(e) = r {
+            self.lost(format!("vk: submit: {e:?}"));
+        }
+        for f in firsts.drain(..) {
+            unsafe { (*f.started).store(number, Ordering::Release) };
+        }
+        self.first_made.store(number, Ordering::Relaxed);
+        drop(firsts);
+        let _ = locked(&self.done).send(Done { fence: own, signals: Vec::new(), scratch: vec![cb], first: number });
+    }
+
+    /// Everything submitted so far is done by the card: waited for here. (For a caller that
+    /// is about to destroy what lists may still use, as a swap chain's pictures.)
+    pub(crate) fn settle(&self) {
+        let d = &self.card.device;
+        let Ok(f) = (unsafe { d.create_fence(&raw::FenceCreateInfo::default(), None) }) else { return };
+        if self.card.submit(&[], &[], &[], f).is_ok() {
+            while let Err(raw::Result::TIMEOUT) = unsafe { d.wait_for_fences(&[f], true, 1_000_000_000) } {}
+        }
+        unsafe { d.destroy_fence(f, None) };
+    }
+}
+
+/// A texture is going: its first move is taken off the list when it was never recorded
+/// (`started` 0), or waited for when the card may still be making it.
+pub(crate) fn forget(image: raw::Image, started: u64) {
+    let Ok(e) = engine() else { return };
+    let started = if started == 0 {
+        // Under the list's lock: either it is still there (and is taken off), or a
+        // submission took it meanwhile and has written its number.
+        let mut firsts = locked(&e.firsts);
+        match firsts.iter().position(|f| f.image == image) {
+            Some(i) => {
+                firsts.remove(i);
+                return;
+            }
+            None => e.first_made.load(Ordering::Relaxed),
+        }
+    } else {
+        started
+    };
+    if started == u64::MAX || started == 0 {
+        return;
+    }
+    let mut done = locked(&e.first_done);
+    while *done < started && locked(&e.removed).is_none() {
+        done = e.first_reached.wait_timeout(done, std::time::Duration::from_millis(100)).unwrap_or_else(|p| p.into_inner()).0;
+    }
+}
+
+// ---- Fences. ----
+
+#[derive(Default)]
+struct FenceState {
+    value: u64,
+    /// Events to set when the value reaches theirs: (value, a handle of `win`'s table).
+    events: Vec<(u64, isize)>,
+}
+
+/// A Direct3D fence: a number, events set when it reaches a value, and threads waiting for one.
+#[derive(Default)]
+pub(crate) struct Fence {
+    state: Mutex<FenceState>,
+    reached: Condvar,
+}
+
+impl Fence {
+    pub(crate) fn new(value: u64) -> Fence {
+        Fence { state: Mutex::new(FenceState { value, events: Vec::new() }), reached: Condvar::new() }
+    }
+
+    /// GetCompletedValue: the value last signalled.
+    pub(crate) fn completed(&self) -> u64 {
+        locked(&self.state).value
+    }
+
+    /// The fence gets `value` (Direct3D takes any, a lower one too): the events waiting for
+    /// a value it now has are set, and the waiting threads look again.
+    pub(crate) fn signal(&self, value: u64) {
+        let ready: Vec<isize> = {
+            let mut s = locked(&self.state);
+            s.value = value;
+            let (ready, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut s.events).into_iter().partition(|e| e.0 <= value);
+            s.events = rest;
+            ready.into_iter().map(|e| e.1).collect()
+        };
+        self.reached.notify_all();
+        for event in ready {
+            unsafe { win::files::SetEvent(event) };
+        }
+    }
+
+    /// SetEventOnCompletion: `event` is set once the fence has `value` (at once when it has
+    /// it already). With no event the call itself waits until then, as Direct3D's does.
+    pub(crate) fn on_completion(&self, value: u64, event: isize) {
+        let mut s = locked(&self.state);
+        if event == 0 {
+            while s.value < value {
+                s = self.reached.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+        } else if s.value >= value {
+            drop(s);
+            unsafe { win::files::SetEvent(event) };
+        } else {
+            s.events.push((value, event));
+        }
+    }
+
+    /// Waits until the fence has `value` or `stop` is set (looked at ten times a second).
+    fn wait(&self, value: u64, stop: &AtomicBool) {
+        let mut s = locked(&self.state);
+        while s.value < value && !stop.load(Ordering::Relaxed) {
+            s = self.reached.wait_timeout(s, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
+// ---- Queues. ----
+
+enum Op {
+    Run(Vec<raw::CommandBuffer>),
+    Signal(ID3D12Fence, u64),
+    Wait(ID3D12Fence, u64),
+    Call(Box<dyn FnOnce() + Send>),
+}
+
+/// A Direct3D command queue: a thread that hands its calls to the card in their order.
+pub(crate) struct Queue {
+    tx: Mutex<Option<Sender<Op>>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Queue {
+    pub(crate) fn new() -> Result<Queue> {
+        let e = engine()?;
+        let (tx, rx) = channel::<Op>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("facade: a command queue".into())
+            .spawn(move || {
+                for op in rx {
+                    match op {
+                        Op::Run(lists) => e.submit(&lists, &[], &[], raw::Fence::null()),
+                        Op::Signal(fence, value) => match unsafe { e.card.device.create_fence(&raw::FenceCreateInfo::default(), None) } {
+                            Ok(f) => {
+                                e.submit(&[], &[], &[], f);
+                                let _ = locked(&e.done).send(Done { fence: f, signals: vec![(fence, value)], scratch: Vec::new(), first: 0 });
+                            }
+                            Err(err) => e.lost(format!("vk: a fence: {err:?}")),
+                        },
+                        Op::Wait(fence, value) => fence.fence().wait(value, &stopping),
+                        Op::Call(f) => f(),
+                    }
+                }
+            })
+            .map_err(|e| Error::new(E_FAIL, format!("no thread for a command queue: {e}")))?;
+        Ok(Queue { tx: Mutex::new(Some(tx)), thread: Mutex::new(Some(thread)), stop })
+    }
+
+    fn send(&self, op: Op) {
+        if let Some(tx) = &*locked(&self.tx) {
+            let _ = tx.send(op);
+        }
+    }
+
+    /// ExecuteCommandLists: the closed lists' command buffers to the card, in order, after
+    /// the queue's earlier calls. A list still open is left out (Direct3D drops such a call
+    /// with an error message; here the open list alone is dropped, and it is said).
+    pub(crate) fn execute(&self, lists: &[&Object]) {
+        let mut buffers = Vec::with_capacity(lists.len());
+        for l in lists {
+            let Kind::CommandList { list: Some(list), .. } = &l.kind else { continue };
+            let r = locked(&list.state);
+            if r.open || r.cb == raw::CommandBuffer::null() {
+                eprintln!("facade: ExecuteCommandLists was given {l:?}, which is not closed: it is left out");
+                continue;
+            }
+            buffers.push(r.cb);
+        }
+        self.send(Op::Run(buffers));
+    }
+
+    /// Signal: `fence` gets `value` once all the card was given before this call is done.
+    pub(crate) fn signal(&self, fence: ID3D12Fence, value: u64) {
+        self.send(Op::Signal(fence, value));
+    }
+
+    /// Wait: the queue's later calls are held until `fence` has `value`.
+    pub(crate) fn wait(&self, fence: ID3D12Fence, value: u64) {
+        self.send(Op::Wait(fence, value));
+    }
+
+    /// `f` run on the queue's thread after its earlier calls, and waited for: its answer.
+    pub(crate) fn call<R: Send + 'static>(&self, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+        let (tx, rx) = channel();
+        self.send(Op::Call(Box::new(move || {
+            let _ = tx.send(f());
+        })));
+        rx.recv().ok()
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // The thread ends when it has done what it was sent (a Wait is let go), and is waited for.
+        self.stop.store(true, Ordering::Relaxed);
+        *locked(&self.tx) = None;
+        if let Some(t) = locked(&self.thread).take() {
+            let _ = t.join();
+        }
+    }
+}
+
+// ---- Allocators and lists. ----
+
+struct Pool {
+    pool: raw::CommandPool,
+    free: Vec<raw::CommandBuffer>,
+    used: Vec<raw::CommandBuffer>,
+    /// Lists recording into one of its buffers now.
+    recording: u32,
+}
+
+/// A command allocator: a Vulkan command pool and its command buffers.
+pub(crate) struct Allocator {
+    card: Arc<vk::Card>,
+    pool: Mutex<Pool>,
+}
+
+impl Allocator {
+    pub(crate) fn new() -> Result<Allocator> {
+        let card = engine()?.card.clone();
+        let pool = unsafe { card.device.create_command_pool(&raw::CommandPoolCreateInfo::default().queue_family_index(card.family), None) }.map_err(|e| crate::card::failed(format!("vk: a command pool: {e:?}")))?;
+        Ok(Allocator { card, pool: Mutex::new(Pool { pool, free: Vec::new(), used: Vec::new(), recording: 0 }) })
+    }
+
+    /// Reset: every command buffer of the pool is empty and free again. E_FAIL while a list
+    /// is recording into one, as Direct3D refuses it.
+    pub(crate) fn reset(&self) -> Result<()> {
+        let mut p = locked(&self.pool);
+        if p.recording != 0 {
+            return Err(Error::new(E_FAIL, "ID3D12CommandAllocator::Reset: a command list is recording with this allocator"));
+        }
+        unsafe { self.card.device.reset_command_pool(p.pool, raw::CommandPoolResetFlags::empty()) }.map_err(|e| crate::card::failed(format!("vk: a command pool's reset: {e:?}")))?;
+        let used = std::mem::take(&mut p.used);
+        p.free.extend(used);
+        Ok(())
+    }
+
+    /// A command buffer of the pool, begun.
+    fn begin(&self) -> Result<raw::CommandBuffer> {
+        let mut p = locked(&self.pool);
+        let d = &self.card.device;
+        let cb = match p.free.pop() {
+            Some(cb) => cb,
+            None => unsafe { d.allocate_command_buffers(&raw::CommandBufferAllocateInfo::default().command_pool(p.pool).level(raw::CommandBufferLevel::PRIMARY).command_buffer_count(1)) }.map_err(|e| crate::card::failed(format!("vk: a command buffer: {e:?}")))?[0],
+        };
+        if let Err(e) = unsafe { d.begin_command_buffer(cb, &raw::CommandBufferBeginInfo::default().flags(raw::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) } {
+            p.free.push(cb);
+            return Err(crate::card::failed(format!("vk: begin: {e:?}")));
+        }
+        p.used.push(cb);
+        p.recording += 1;
+        Ok(cb)
+    }
+}
+
+impl Drop for Allocator {
+    fn drop(&mut self) {
+        let p = self.pool.get_mut().unwrap_or_else(|e| e.into_inner());
+        unsafe { self.card.device.destroy_command_pool(p.pool, None) };
+    }
+}
+
+struct Recording {
+    /// The allocator the list records with; None once closed.
+    allocator: Option<ID3D12CommandAllocator>,
+    cb: raw::CommandBuffer,
+    open: bool,
+}
+
+/// A command list: what it records goes into a command buffer of its allocator.
+pub(crate) struct List {
+    card: Arc<vk::Card>,
+    state: Mutex<Recording>,
+}
+
+/// The allocator behind its interface.
+fn pool_of(a: &ID3D12CommandAllocator) -> Result<&Allocator> {
+    match &a.0.kind {
+        Kind::CommandAllocator { pool, .. } => Ok(pool),
+        _ => Err(Error::new(E_INVALIDARG, "not a command allocator")),
+    }
+}
+
+impl List {
+    /// A list, open and recording with `allocator`, as Direct3D makes one.
+    pub(crate) fn new(allocator: ID3D12CommandAllocator) -> Result<List> {
+        let card = engine()?.card.clone();
+        let cb = pool_of(&allocator)?.begin()?;
+        Ok(List { card, state: Mutex::new(Recording { allocator: Some(allocator), cb, open: true }) })
+    }
+
+    /// Close: the recording ends. E_FAIL for a list already closed.
+    pub(crate) fn close(&self) -> Result<()> {
+        let mut r = locked(&self.state);
+        if !r.open {
+            return Err(Error::new(E_FAIL, "ID3D12GraphicsCommandList::Close: the list is closed already"));
+        }
+        r.open = false;
+        if let Some(a) = r.allocator.take() {
+            if let Ok(p) = pool_of(&a) {
+                locked(&p.pool).recording -= 1;
+            }
+        }
+        unsafe { self.card.device.end_command_buffer(r.cb) }.map_err(|e| crate::card::failed(format!("vk: end: {e:?}")))
+    }
+
+    /// Reset: the list records anew, into a fresh command buffer of `allocator`. E_FAIL for
+    /// a list that is still open. What it recorded before stays in its old command buffer,
+    /// which the card may still be given or be running.
+    pub(crate) fn reset(&self, allocator: ID3D12CommandAllocator) -> Result<()> {
+        let mut r = locked(&self.state);
+        if r.open {
+            return Err(Error::new(E_FAIL, "ID3D12GraphicsCommandList::Reset: the list is still open"));
+        }
+        r.cb = pool_of(&allocator)?.begin()?;
+        r.allocator = Some(allocator);
+        r.open = true;
+        Ok(())
+    }
+
+    /// The open list's command buffer given to `record`; a closed list records nothing.
+    fn record(&self, record: impl FnOnce(&vk::Card, raw::CommandBuffer)) {
+        let r = locked(&self.state);
+        if r.open {
+            record(&self.card, r.cb);
+        }
+    }
+
+    /// ResourceBarrier: each transition of a texture is its move between the two states'
+    /// layouts (a subresource or all of them), after what was recorded before; every barrier,
+    /// of a buffer too, also orders all reads and writes before it against all after it.
+    /// The first half of a split transition (BEGIN_ONLY) does nothing: the move is made at
+    /// its second half.
+    pub(crate) fn resource_barrier(&self, list: &[D3D12_RESOURCE_BARRIER]) {
+        self.record(|card, cb| {
+            let mut moves = Vec::new();
+            for b in list {
+                if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || b.Flags.0 & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 != 0 {
+                    continue;
+                }
+                let t = unsafe { &b.Anonymous.Transition };
+                let Some(texture) = t.pResource.as_ref().and_then(|r| r.texture()) else { continue };
+                let (from, to) = (fitting(layout_of_state(t.StateBefore), texture.aspects()), fitting(layout_of_state(t.StateAfter), texture.aspects()));
+                if from == to {
+                    continue;
+                }
+                match whole_planes(texture, subresources(texture, t.Subresource)) {
+                    Some(range) => moves.push(moved(texture.image(), range, from, to)),
+                    None => eprintln!("facade: ResourceBarrier names subresource {} of a texture that has no such one: left out", t.Subresource),
+                }
+            }
+            unsafe { barriers(card, cb, true, &moves) };
+        });
+    }
+
+    /// Barrier (enhanced barriers): a texture barrier is the texture's move between the two
+    /// layouts over the subresources named (from UNDEFINED, or with the discard flag, its
+    /// old contents are let go); every group, buffers' and global ones too, orders all reads
+    /// and writes before it against all after it.
+    pub(crate) fn barrier(&self, groups: &[D3D12_BARRIER_GROUP]) {
+        self.record(|card, cb| {
+            let mut moves = Vec::new();
+            for g in groups {
+                if g.Type != D3D12_BARRIER_TYPE_TEXTURE || g.NumBarriers == 0 {
+                    continue;
+                }
+                for b in unsafe { std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, g.NumBarriers as usize) } {
+                    let Some(texture) = b.pResource.as_ref().and_then(|r| r.texture()) else { continue };
+                    let discard = b.Flags.0 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 != 0;
+                    let (from, to) = (if discard { raw::ImageLayout::UNDEFINED } else { fitting(layout_of(b.LayoutBefore), texture.aspects()) }, fitting(layout_of(b.LayoutAfter), texture.aspects()));
+                    if from == to || to == raw::ImageLayout::UNDEFINED {
+                        continue;
+                    }
+                    let s = &b.Subresources;
+                    let range = if s.NumMipLevels == 0 {
+                        subresources(texture, s.IndexOrFirstMipLevel)
+                    } else {
+                        let (levels, layers) = texture.counts();
+                        let aspects = (s.FirstPlane..s.FirstPlane + s.NumPlanes.max(1)).filter_map(|p| texture.plane(p)).fold(raw::ImageAspectFlags::empty(), |a, b| a | b);
+                        (s.IndexOrFirstMipLevel < levels && s.FirstArraySlice < layers && !aspects.is_empty()).then(|| raw::ImageSubresourceRange { aspect_mask: aspects, base_mip_level: s.IndexOrFirstMipLevel, level_count: s.NumMipLevels.min(levels - s.IndexOrFirstMipLevel), base_array_layer: s.FirstArraySlice, layer_count: s.NumArraySlices.max(1).min(layers - s.FirstArraySlice) })
+                    };
+                    match whole_planes(texture, range) {
+                        Some(range) => moves.push(moved(texture.image(), range, from, to)),
+                        None => eprintln!("facade: Barrier names subresources {s:?} that the texture has not: left out"),
+                    }
+                }
+            }
+            unsafe { barriers(card, cb, true, &moves) };
+        });
+    }
+
+    /// CopyBufferRegion: `bytes` from one buffer to another.
+    pub(crate) fn copy_buffer(&self, dst: &ID3D12Resource, dst_offset: u64, src: &ID3D12Resource, src_offset: u64, bytes: u64) {
+        let (Some(d), Some(s)) = (dst.buffer(), src.buffer()) else {
+            return eprintln!("facade: CopyBufferRegion between resources that are not both buffers on the card: nothing is copied");
+        };
+        if bytes == 0 {
+            return;
+        }
+        self.record(|card, cb| unsafe { card.device.cmd_copy_buffer(cb, s.raw(), d.raw(), &[raw::BufferCopy { src_offset, dst_offset, size: bytes }]) });
+    }
+
+    /// CopyTextureRegion: a box of one subresource to a place in another, between two
+    /// textures, or between a texture and a buffer laid out as a footprint says. Both
+    /// pictures are in the layout their Direct3D state gives them for a copy (GENERAL).
+    pub(crate) fn copy_texture_region(&self, dst: &D3D12_TEXTURE_COPY_LOCATION, at: (u32, u32, u32), src: &D3D12_TEXTURE_COPY_LOCATION, src_box: Option<&D3D12_BOX>) {
+        let (Some(d), Some(s)) = (dst.pResource.as_ref(), src.pResource.as_ref()) else { return };
+        let general = raw::ImageLayout::GENERAL;
+        let offset = |x: u32, y: u32, z: u32| raw::Offset3D { x: x as i32, y: y as i32, z: z as i32 };
+        // A subresource of a texture as Vulkan names it: one level, one layer, one plane.
+        let layers = |t: &crate::card::Texture, index: u32| {
+            let (level, layer, plane) = crate::formats::subresource(t.desc(), index)?;
+            Some((raw::ImageSubresourceLayers { aspect_mask: t.plane(plane)?, mip_level: level, base_array_layer: layer, layer_count: 1 }, t.extent(level)))
+        };
+        // The box copied, in the source's texels: all of the source when none is given.
+        let boxed = |whole: raw::Extent3D| match src_box {
+            Some(b) => (offset(b.left, b.top, b.front), raw::Extent3D { width: b.right.saturating_sub(b.left), height: b.bottom.saturating_sub(b.top), depth: b.back.saturating_sub(b.front) }),
+            None => (offset(0, 0, 0), whole),
+        };
+        // A footprint's rows as Vulkan counts them: in texels, so the pitch must be whole blocks.
+        let rows = |f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| {
+            let i = crate::formats::info(f.Footprint.Format)?;
+            (f.Footprint.RowPitch % i.bytes == 0).then(|| (f.Footprint.RowPitch / i.bytes * i.block.0, f.Footprint.Height.next_multiple_of(i.block.1)))
+        };
+        unsafe {
+            match (d.texture(), dst.Type, s.texture(), src.Type) {
+                (Some(dt), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Some(st), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) => {
+                    let (Some((dl, _)), Some((sl, whole))) = (layers(dt, dst.Anonymous.SubresourceIndex), layers(st, src.Anonymous.SubresourceIndex)) else {
+                        return eprintln!("facade: CopyTextureRegion names a subresource a texture has not: nothing is copied");
+                    };
+                    let (from, extent) = boxed(whole);
+                    self.record(|card, cb| card.device.cmd_copy_image(cb, st.image(), general, dt.image(), general, &[raw::ImageCopy { src_subresource: sl, src_offset: from, dst_subresource: dl, dst_offset: offset(at.0, at.1, at.2), extent }]));
+                }
+                (Some(dt), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, None, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) => {
+                    let (Some(sb), f) = (s.buffer(), &src.Anonymous.PlacedFootprint) else { return };
+                    let (Some((dl, _)), Some((row, height))) = (layers(dt, dst.Anonymous.SubresourceIndex), rows(f)) else {
+                        return owed!("ID3D12GraphicsCommandList::CopyTextureRegion from a buffer whose rows are not whole texels of a format in the table, or to a subresource the texture has not");
+                    };
+                    let (from, extent) = boxed(raw::Extent3D { width: f.Footprint.Width, height: f.Footprint.Height, depth: f.Footprint.Depth });
+                    // The box's first texel lies in the buffer at the footprint's start plus its rows and blocks before it.
+                    let i = crate::formats::info(f.Footprint.Format).expect("checked by rows");
+                    let start = f.Offset + (from.z as u64 * (height / i.block.1) as u64 + (from.y as u32 / i.block.1) as u64) * f.Footprint.RowPitch as u64 + (from.x as u32 / i.block.0) as u64 * i.bytes as u64;
+                    self.record(|card, cb| card.device.cmd_copy_buffer_to_image(cb, sb.raw(), dt.image(), general, &[raw::BufferImageCopy { buffer_offset: start, buffer_row_length: row, buffer_image_height: height, image_subresource: dl, image_offset: offset(at.0, at.1, at.2), image_extent: extent }]));
+                }
+                (None, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Some(st), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) => {
+                    let (Some(db), f) = (d.buffer(), &dst.Anonymous.PlacedFootprint) else { return };
+                    let (Some((sl, whole)), Some((row, height))) = (layers(st, src.Anonymous.SubresourceIndex), rows(f)) else {
+                        return owed!("ID3D12GraphicsCommandList::CopyTextureRegion to a buffer whose rows are not whole texels of a format in the table, or from a subresource the texture has not");
+                    };
+                    let (from, extent) = boxed(whole);
+                    let i = crate::formats::info(f.Footprint.Format).expect("checked by rows");
+                    let start = f.Offset + (at.2 as u64 * (height / i.block.1) as u64 + (at.1 / i.block.1) as u64) * f.Footprint.RowPitch as u64 + (at.0 / i.block.0) as u64 * i.bytes as u64;
+                    self.record(|card, cb| card.device.cmd_copy_image_to_buffer(cb, st.image(), general, db.raw(), &[raw::BufferImageCopy { buffer_offset: start, buffer_row_length: row, buffer_image_height: height, image_subresource: sl, image_offset: from, image_extent: extent }]));
+                }
+                _ => eprintln!("facade: CopyTextureRegion between locations that are neither two texture subresources nor a texture subresource and a buffer footprint: nothing is copied"),
+            }
+        }
+    }
+
+    /// CopyResource: all of one resource to another of the same kind and size: a buffer's
+    /// bytes, or every subresource of a texture.
+    pub(crate) fn copy_resource(&self, dst: &ID3D12Resource, src: &ID3D12Resource) {
+        match ((dst.buffer(), src.buffer()), (dst.texture(), src.texture())) {
+            ((Some(d), Some(s)), _) => {
+                let bytes = unsafe { dst.GetDesc() }.Width.min(unsafe { src.GetDesc() }.Width);
+                self.record(|card, cb| unsafe { card.device.cmd_copy_buffer(cb, s.raw(), d.raw(), &[raw::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]) });
+            }
+            (_, (Some(d), Some(s))) => {
+                let ((levels, layers), aspects) = (s.counts(), s.aspects());
+                if d.counts() != (levels, layers) || d.aspects() != aspects || d.extent(0) != s.extent(0) {
+                    return eprintln!("facade: CopyResource between textures that differ in size, levels, layers or planes: nothing is copied");
+                }
+                // One region a level and a plane, all layers at once.
+                let planes: Vec<_> = [raw::ImageAspectFlags::COLOR, raw::ImageAspectFlags::DEPTH, raw::ImageAspectFlags::STENCIL].into_iter().filter(|a| aspects.contains(*a)).collect();
+                let regions: Vec<_> = (0..levels)
+                    .flat_map(|level| planes.iter().map(move |a| (level, *a)))
+                    .map(|(level, a)| {
+                        let l = raw::ImageSubresourceLayers { aspect_mask: a, mip_level: level, base_array_layer: 0, layer_count: layers };
+                        raw::ImageCopy { src_subresource: l, src_offset: raw::Offset3D::default(), dst_subresource: l, dst_offset: raw::Offset3D::default(), extent: s.extent(level) }
+                    })
+                    .collect();
+                self.record(|card, cb| unsafe { card.device.cmd_copy_image(cb, s.image(), raw::ImageLayout::GENERAL, d.image(), raw::ImageLayout::GENERAL, &regions) });
+            }
+            _ => eprintln!("facade: CopyResource between resources that are not two buffers or two textures on the card: nothing is copied"),
+        }
+    }
+
+    /// ClearRenderTargetView: the view's level and layers set to a colour. Direct3D asks the
+    /// texture to be in the render-target state, so the picture is found in
+    /// COLOR_ATTACHMENT_OPTIMAL: it is moved to the layout a clear takes, cleared
+    /// (vkCmdClearColorImage), and moved back. The colour is given as Direct3D gives it,
+    /// floats in linear light: for an integer format the floats' whole parts, and where the
+    /// view and the picture differ in the sRGB curve the colour is put through it here, so
+    /// the bytes written are the ones the view's format means. Rectangles are not yet written.
+    pub(crate) fn clear_render_target(&self, view: D3D12_CPU_DESCRIPTOR_HANDLE, colour: &[f32; 4], rects: &[RECT]) {
+        let Some((resource, desc)) = crate::descriptors::target(view, crate::descriptors::RTV) else {
+            return eprintln!("facade: ClearRenderTargetView of a handle that holds no render-target view: nothing is cleared");
+        };
+        let Some(texture) = resource.texture() else { return };
+        if !rects.is_empty() {
+            return owed!("ID3D12GraphicsCommandList::ClearRenderTargetView of rectangles");
+        }
+        let Some((format, range)) = render_target_range(texture, desc.as_ref()) else {
+            return owed!("ID3D12GraphicsCommandList::ClearRenderTargetView of a view of a part of a volume's depth, or of a kind not written");
+        };
+        let (Some(view_format), Some(picture)) = (crate::formats::info(format), crate::formats::info(texture.desc().Format)) else { return };
+        // The picture's own Vulkan format decides how the card reads the colour; the view's says what was meant.
+        let stored_srgb = matches!(texture.format(), raw::Format::R8G8B8A8_SRGB | raw::Format::B8G8R8A8_SRGB);
+        let _ = picture;
+        let mut c = *colour;
+        if view_format.srgb != stored_srgb {
+            for x in &mut c[..3] {
+                *x = if view_format.srgb { crate::formats::linear_to_srgb(x.clamp(0.0, 1.0)) } else { crate::formats::srgb_to_linear(x.clamp(0.0, 1.0)) };
+            }
+        }
+        let value = match view_format.numbers {
+            Numbers::Uint => raw::ClearColorValue { uint32: c.map(|x| x as u32) },
+            Numbers::Sint => raw::ClearColorValue { int32: c.map(|x| x as i32) },
+            _ => raw::ClearColorValue { float32: c },
+        };
+        let (target, clear) = (raw::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, raw::ImageLayout::TRANSFER_DST_OPTIMAL);
+        self.record(|card, cb| unsafe {
+            barriers(card, cb, false, &[moved(texture.image(), range, target, clear)]);
+            card.device.cmd_clear_color_image(cb, texture.image(), clear, &value, &[range]);
+            barriers(card, cb, false, &[moved(texture.image(), range, clear, target)]);
+        });
+    }
+
+    /// ClearDepthStencilView: the view's level and layers set to a depth, a stencil, or both.
+    /// Direct3D asks the texture to be in the depth-write state, so the picture is found in
+    /// DEPTH_STENCIL_ATTACHMENT_OPTIMAL: moved to the layout a clear takes, cleared
+    /// (vkCmdClearDepthStencilImage) and moved back. Rectangles are not yet written.
+    pub(crate) fn clear_depth_stencil(&self, view: D3D12_CPU_DESCRIPTOR_HANDLE, flags: D3D12_CLEAR_FLAGS, depth: f32, stencil: u8, rects: &[RECT]) {
+        let Some((resource, desc)) = crate::descriptors::target(view, crate::descriptors::DSV) else {
+            return eprintln!("facade: ClearDepthStencilView of a handle that holds no depth-stencil view: nothing is cleared");
+        };
+        let Some(texture) = resource.texture() else { return };
+        if !rects.is_empty() {
+            return owed!("ID3D12GraphicsCommandList::ClearDepthStencilView of rectangles");
+        }
+        let Some(mut range) = depth_stencil_range(texture, desc.as_ref()) else {
+            return owed!("ID3D12GraphicsCommandList::ClearDepthStencilView of a view of a kind not written");
+        };
+        let mut planes = raw::ImageAspectFlags::empty();
+        if flags.0 & D3D12_CLEAR_FLAG_DEPTH.0 != 0 {
+            planes |= raw::ImageAspectFlags::DEPTH;
+        }
+        if flags.0 & D3D12_CLEAR_FLAG_STENCIL.0 != 0 {
+            planes |= raw::ImageAspectFlags::STENCIL;
+        }
+        let planes = planes & texture.aspects();
+        if planes.is_empty() || texture.aspects() == raw::ImageAspectFlags::COLOR {
+            return;
+        }
+        // Both planes move (they share one layout); the planes asked are cleared.
+        let both = range;
+        range.aspect_mask = planes;
+        let (target, clear) = (raw::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, raw::ImageLayout::TRANSFER_DST_OPTIMAL);
+        self.record(|card, cb| unsafe {
+            barriers(card, cb, false, &[moved(texture.image(), both, target, clear)]);
+            card.device.cmd_clear_depth_stencil_image(cb, texture.image(), clear, &raw::ClearDepthStencilValue { depth, stencil: stencil as u32 }, &[range]);
+            barriers(card, cb, false, &[moved(texture.image(), both, clear, target)]);
+        });
+    }
+}
+
+impl Drop for List {
+    fn drop(&mut self) {
+        // A list dropped while open no longer records with its allocator; its command buffer
+        // stays the allocator's.
+        let r = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let (true, Some(a)) = (r.open, r.allocator.take()) {
+            if let Ok(p) = pool_of(&a) {
+                locked(&p.pool).recording -= 1;
+            }
+        }
+    }
+}
+
+/// The subresources a Direct3D index names, as a Vulkan range: all of them for all ones,
+/// else one level of one layer of one plane. None for an index the texture has not.
+fn subresources(texture: &crate::card::Texture, index: u32) -> Option<raw::ImageSubresourceRange> {
+    if index == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+        return Some(raw::ImageSubresourceRange { aspect_mask: texture.aspects(), base_mip_level: 0, level_count: raw::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: raw::REMAINING_ARRAY_LAYERS });
+    }
+    let (level, layer, plane) = crate::formats::subresource(texture.desc(), index)?;
+    Some(raw::ImageSubresourceRange { aspect_mask: texture.plane(plane)?, base_mip_level: level, level_count: 1, base_array_layer: layer, layer_count: 1 })
+}
+
+/// A range with all the picture's planes: a layout is the whole picture's, depth and stencil together.
+fn whole_planes(texture: &crate::card::Texture, range: Option<raw::ImageSubresourceRange>) -> Option<raw::ImageSubresourceRange> {
+    range.map(|r| raw::ImageSubresourceRange { aspect_mask: texture.aspects(), ..r })
+}
+
+/// What a render-target view covers: its format, and the level and layers as a Vulkan range.
+/// With no description: the texture's own format, level 0, every layer. None for a view of
+/// some of a volume's depth slices only (Vulkan clears a volume's level whole) and for a
+/// buffer's view.
+fn render_target_range(texture: &crate::card::Texture, desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>) -> Option<(crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, raw::ImageSubresourceRange)> {
+    let (levels, layers) = texture.counts();
+    let range = |level: u32, first: u32, count: u32| (level < levels && first < layers).then(|| raw::ImageSubresourceRange { aspect_mask: raw::ImageAspectFlags::COLOR, base_mip_level: level, level_count: 1, base_array_layer: first, layer_count: count.min(layers - first) });
+    let Some(d) = desc else { return Some((texture.desc().Format, range(0, 0, layers)?)) };
+    let format = if d.Format.0 == 0 { texture.desc().Format } else { d.Format };
+    let a = &d.Anonymous;
+    // The view's dimension by Direct3D's numbers: 2 and 3 one-dimensional (and its array), 4
+    // and 5 two-dimensional, 6 and 7 multisampled, 8 a volume.
+    let r = unsafe {
+        match d.ViewDimension.0 {
+            2 => range(a.Texture1D.MipSlice, 0, 1),
+            3 => range(a.Texture1DArray.MipSlice, a.Texture1DArray.FirstArraySlice, a.Texture1DArray.ArraySize),
+            4 if a.Texture2D.PlaneSlice == 0 => range(a.Texture2D.MipSlice, 0, 1),
+            5 if a.Texture2DArray.PlaneSlice == 0 => range(a.Texture2DArray.MipSlice, a.Texture2DArray.FirstArraySlice, a.Texture2DArray.ArraySize),
+            6 => range(0, 0, 1),
+            7 => range(0, a.Texture2DMSArray.FirstArraySlice, a.Texture2DMSArray.ArraySize),
+            8 if a.Texture3D.FirstWSlice == 0 && a.Texture3D.WSize >= texture.extent(a.Texture3D.MipSlice).depth => range(a.Texture3D.MipSlice, 0, 1),
+            _ => None,
+        }
+    }?;
+    Some((format, r))
+}
+
+/// What a depth-stencil view covers, as a Vulkan range of both planes. With no description:
+/// level 0, every layer.
+fn depth_stencil_range(texture: &crate::card::Texture, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> Option<raw::ImageSubresourceRange> {
+    let (levels, layers) = texture.counts();
+    let range = |level: u32, first: u32, count: u32| (level < levels && first < layers).then(|| raw::ImageSubresourceRange { aspect_mask: texture.aspects(), base_mip_level: level, level_count: 1, base_array_layer: first, layer_count: count.min(layers - first) });
+    let Some(d) = desc else { return range(0, 0, layers) };
+    let a = &d.Anonymous;
+    // Direct3D's numbers: 1 and 2 one-dimensional (and its array), 3 and 4 two-dimensional, 5 and 6 multisampled.
+    unsafe {
+        match d.ViewDimension.0 {
+            1 => range(a.Texture1D.MipSlice, 0, 1),
+            2 => range(a.Texture1DArray.MipSlice, a.Texture1DArray.FirstArraySlice, a.Texture1DArray.ArraySize),
+            3 => range(a.Texture2D.MipSlice, 0, 1),
+            4 => range(a.Texture2DArray.MipSlice, a.Texture2DArray.FirstArraySlice, a.Texture2DArray.ArraySize),
+            5 => range(0, 0, 1),
+            6 => range(0, a.Texture2DMSArray.FirstArraySlice, a.Texture2DMSArray.ArraySize),
+            _ => None,
+        }
+    }
+}

@@ -1,0 +1,517 @@
+//! The card behind the Direct3D 12 and DXGI names: the one Vulkan card of the process, and what
+//! stands behind a heap and a buffer on it.
+//!
+//! One card is opened for the process, at the first call that needs it, and shared by every
+//! device and adapter object (`shared`): a Vulkan device is not opened per call.
+//!
+//! A heap is a block of the card's memory (`HeapMemory`), or processor memory the card was
+//! given (VK_EXT_external_memory_host). A buffer is a Vulkan buffer bound into one (`Buffer`).
+//!
+//! The mapping, which is where this port's memory model rests: a game GPU address is the
+//! processor address of the same bytes, so the memory crate needs a card heap mapped at an
+//! address it chose. On Windows it cannot tell the driver where to map: it reserves every other
+//! free range of the heap's size (its fence), so the one place left for the driver's mapping
+//! is the hole it left. Here the same thing is done with the driver told instead of cornered:
+//! at a heap's first Map, a range of exactly the heap's size is taken in `win`'s table
+//! (`win::memory::held_for_mapping`) and the card's memory is mapped over that very range
+//! (VK_EXT_map_memory_placed, `vk::Card::map_at`). The range is the place the calling thread
+//! released last, when the heap fits there (the memory crate frees the place it wants a heap
+//! at just before it makes the heap, on Windows and here alike); else the lowest free range
+//! that fits (under the memory crate's fence, the hole; with no fence, low, as Windows gives
+//! addresses). The first rule is this port's one hook into how the memory crate works, and
+//! it lives in `win`, not in the memory crate: nothing there was changed. It is needed
+//! because a hole is not always the only place under the fence here: the lowest-first
+//! placement of `win` can leave a free sliver, too small to be fenced, right before a hole on
+//! a coarser line, and "the lowest free range that fits" then starts in the sliver (seen in a
+//! run of the game: the pool's first heap landed 1.4 MiB under its place, in the sliver
+//! between the window before the pool and the pool's 2 MiB line). Nothing can land in the
+//! range between the choice and the mapping, and the memory crate's own check ("heap 0
+//! mapped at X, not Y") reads the address it wanted. A card that cannot place a mapping maps
+//! where its driver chooses, and the memory crate's check then says where.
+
+use crate::core::{Error, Result};
+use crate::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, LUID};
+use std::sync::{Arc, Mutex, OnceLock};
+use vk::ash::vk as raw;
+
+/// DXGI's "this system cannot do that": no card, or a card without what the call needs.
+pub(crate) const DXGI_ERROR_UNSUPPORTED: crate::core::HRESULT = crate::core::HRESULT(0x887A_0004u32 as i32);
+
+/// Direct3D's line for heaps and buffers: 64 KiB.
+pub(crate) const LINE: u64 = 0x1_0000;
+
+/// The process's card, opened at the first ask (`VICTORY_VK_CARD` picks it, see `vk`); the
+/// reason when there is none to open, the same at every ask.
+pub(crate) fn shared() -> std::result::Result<Arc<vk::Card>, String> {
+    static CARD: OnceLock<std::result::Result<Arc<vk::Card>, String>> = OnceLock::new();
+    CARD.get_or_init(|| vk::Card::open().map(Arc::new)).clone()
+}
+
+/// A Vulkan failure as Direct3D says it: out of memory by its name, anything else E_FAIL, with
+/// Vulkan's own text as the error's.
+pub(crate) fn failed(e: String) -> Error {
+    Error::new(if e.contains("OUT_OF_DEVICE_MEMORY") || e.contains("OUT_OF_HOST_MEMORY") { E_OUTOFMEMORY } else { E_FAIL }, e)
+}
+
+/// The adapter's locally unique identifier: the driver's own where it has one (Windows'
+/// drivers), else the first eight bytes of the card's Vulkan identifier, which is what Linux
+/// drivers have that is the card's own and stays the same for the process; and 1 should those
+/// bytes all be zero, so that no adapter is named by the identifier that names none.
+pub(crate) fn luid(card: &vk::Card) -> LUID {
+    let f = card.facts();
+    let b = f.luid.unwrap_or_else(|| f.uuid[..8].try_into().unwrap());
+    let (low, high) = (u32::from_le_bytes(b[..4].try_into().unwrap()), i32::from_le_bytes(b[4..].try_into().unwrap()));
+    if (low, high) == (0, 0) { LUID { LowPart: 1, HighPart: 0 } } else { LUID { LowPart: low, HighPart: high } }
+}
+
+/// Where a heap's memory came from.
+enum Origin {
+    /// Allocated on the card; whether the processor is given a mapping of it. A default
+    /// heap's memory is not, as Direct3D refuses its Map, even on a card all of whose memory
+    /// the processor could reach.
+    Made { visible: bool },
+    /// The caller's own memory at this address, given to the card.
+    Address(usize),
+    /// A view of a section, mapped by us at this address for the heap's life and given to the
+    /// card; unmapped when the heap goes.
+    Section(usize),
+}
+
+/// A heap's mapping for the processor.
+enum Mapped {
+    No,
+    /// The card's memory mapped over a range held in `win`'s table, at this address.
+    Held(usize),
+    /// Mapped where the driver chose (a card that cannot place a mapping).
+    Driver(usize),
+}
+
+/// The memory behind a heap. Buffers placed in the heap hold it too, so it lives until the
+/// heap and every buffer in it are gone, as a Direct3D heap's memory does.
+pub(crate) struct HeapMemory {
+    card: Arc<vk::Card>,
+    memory: raw::DeviceMemory,
+    ty: u32,
+    /// The bytes allocated: the heap's size, up to the line a mapping sits on.
+    size: u64,
+    origin: Origin,
+    mapped: Mutex<Mapped>,
+}
+
+impl HeapMemory {
+    /// `bytes` of the card's memory of kind `place`, zeroed unless `zeroed` is false (Direct3D
+    /// gives a heap zeroed unless asked not to; Vulkan promises nothing, so the card fills it).
+    /// E_INVALIDARG when the card has no memory of that kind; E_OUTOFMEMORY when it has no more.
+    pub(crate) fn made(card: &Arc<vk::Card>, place: vk::Place, bytes: u64, zeroed: bool) -> Result<Arc<HeapMemory>> {
+        let ty = card.memory_type_for(place).ok_or_else(|| Error::new(E_INVALIDARG, format!("{} has no memory of the kind asked ({place:?})", card.name())))?;
+        // On the line a placed mapping sits on (and the page's), so the whole of it can be mapped at an address.
+        let size = bytes.next_multiple_of(card.placed_alignment().unwrap_or(1).max(0x1000));
+        let memory = card.allocate_type(ty, size).map_err(failed)?;
+        let heap = HeapMemory { card: card.clone(), memory, ty, size, origin: Origin::Made { visible: place != vk::Place::Card && card.type_is(ty).1 }, mapped: Mutex::new(Mapped::No) };
+        if zeroed {
+            card.zero(memory, size).map_err(failed)?;
+        }
+        Ok(Arc::new(heap))
+    }
+
+    /// The `size` bytes of this process's memory at `at` as a heap of the card
+    /// (VK_EXT_external_memory_host). DXGI_ERROR_UNSUPPORTED when the card takes no processor
+    /// memory at all; when its driver refuses this memory (the kind of mapping, its
+    /// protection), E_INVALIDARG with the driver's code in the text, or E_OUTOFMEMORY when
+    /// that is the driver's word. Nothing is tried in a refusal's place.
+    fn given(card: &Arc<vk::Card>, at: usize, size: usize, origin: Origin) -> Result<Arc<HeapMemory>> {
+        if card.host_import_alignment().is_none() {
+            return Err(Error::new(DXGI_ERROR_UNSUPPORTED, format!("{} takes no processor memory as a heap (VK_EXT_external_memory_host)", card.name())));
+        }
+        let (memory, ty) = unsafe { card.import_host(at as *mut _, size as u64) }.map_err(|e| Error::new(if e.contains("OUT_OF_") { E_OUTOFMEMORY } else { E_INVALIDARG }, e))?;
+        Ok(Arc::new(HeapMemory { card: card.clone(), memory, ty, size: size as u64, origin, mapped: Mutex::new(Mapped::No) }))
+    }
+
+    /// The allocation of this process that starts at `at` (one of `win`'s: VirtualAlloc's, or a
+    /// section's view) as a heap. E_INVALIDARG when no allocation starts there.
+    pub(crate) fn over_address(card: &Arc<vk::Card>, at: usize) -> Result<Arc<HeapMemory>> {
+        let size = win::memory::allocation_size(at).ok_or_else(|| Error::new(E_INVALIDARG, format!("{at:#x} is not the start of an allocation of this process")))?;
+        Self::given(card, at, size, Origin::Address(at))
+    }
+
+    /// The section behind `section` as a heap: a view of all of it is mapped (readable and
+    /// writable, anywhere) and given to the card, and stays mapped for the heap's life. The
+    /// handle's error when it is no section or cannot be seen so; the card's refusal as
+    /// `given` says it, the view unmapped again.
+    pub(crate) fn over_section(card: &Arc<vk::Card>, section: isize) -> Result<Arc<HeapMemory>> {
+        const PAGE_READWRITE: u32 = 4;
+        let view = unsafe { win::files::section_view(section, 0, 0, 0, PAGE_READWRITE, false) };
+        if view == 0 {
+            return Err(Error::from_thread());
+        }
+        let size = win::memory::allocation_size(view).expect("a view just mapped is in the table");
+        Self::given(card, view, size, Origin::Section(view)).inspect_err(|_| unsafe {
+            win::memory::unmap_view(view, false);
+        })
+    }
+
+    pub(crate) fn card(&self) -> &Arc<vk::Card> {
+        &self.card
+    }
+
+    /// The bytes behind the heap (its size, up to the mapping's line).
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Whether the memory is the processor's own, given to the card.
+    fn given_memory(&self) -> bool {
+        !matches!(self.origin, Origin::Made { .. })
+    }
+
+    /// The processor address of the heap's first byte, mapping the heap at its first ask (see
+    /// the module's text for where). The mapping then stays until the heap is destroyed, as
+    /// Direct3D keeps a heap's. E_INVALIDARG for card memory the processor cannot reach (a
+    /// default heap, as Direct3D refuses its Map); E_OUTOFMEMORY when no address range is free.
+    pub(crate) fn address(&self) -> Result<usize> {
+        let visible = match self.origin {
+            Origin::Address(at) | Origin::Section(at) => return Ok(at),
+            Origin::Made { visible } => visible,
+        };
+        if !visible {
+            return Err(Error::new(E_INVALIDARG, "the heap is card memory the processor cannot reach: it has no mapping"));
+        }
+        let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
+        match *mapped {
+            Mapped::Held(at) | Mapped::Driver(at) => Ok(at),
+            Mapped::No => {
+                let Some(line) = self.card.placed_alignment() else {
+                    let at = self.card.map(self.memory).map_err(failed)? as usize;
+                    *mapped = Mapped::Driver(at);
+                    return Ok(at);
+                };
+                // The place this thread released last when the heap fits there, else the lowest
+                // free range of the heap's size (`held_for_mapping` says which is which and why).
+                let at = unsafe { win::memory::held_for_mapping(self.size as usize, win::memory::Requirements { lowest: 0, highest_end: 0, alignment: line.max(LINE) as usize }) };
+                if at == 0 {
+                    return Err(Error::new(E_OUTOFMEMORY, format!("no free address range of {:#x} bytes for the heap's mapping", self.size)));
+                }
+                if let Err(e) = unsafe { self.card.map_at(self.memory, self.size, at as *mut _) } {
+                    // The range is still the reservation it was: given back.
+                    unsafe { win::memory::unmap_view(at, false) };
+                    return Err(failed(e));
+                }
+                *mapped = Mapped::Held(at);
+                Ok(at)
+            }
+        }
+    }
+}
+
+impl Drop for HeapMemory {
+    fn drop(&mut self) {
+        match *self.mapped.get_mut().unwrap_or_else(|e| e.into_inner()) {
+            // The mapping ends with its range left reserved, then the range is given back to
+            // `win`'s table and the system in one step: no other mapping can take the range
+            // in between and be unmapped in its place. Should the driver refuse to end it so,
+            // the range stays in the table, held for the rest of the run, and that is said.
+            Mapped::Held(at) => match self.card.unmap_reserving(self.memory) {
+                Ok(()) => unsafe {
+                    win::memory::unmap_view(at, false);
+                },
+                Err(e) => eprintln!("facade: a heap's mapping at {at:#x} could not be ended ({e}): its {:#x} bytes of address space stay held", self.size),
+            },
+            Mapped::Driver(_) => self.card.unmap(self.memory),
+            Mapped::No => {}
+        }
+        unsafe { self.card.free(self.memory, self.ty, self.size) };
+        if let Origin::Section(view) = self.origin {
+            unsafe { win::memory::unmap_view(view, false) };
+        }
+    }
+}
+
+/// A buffer on the card: a Vulkan buffer bound at an offset of a heap's memory.
+pub(crate) struct Buffer {
+    memory: Arc<HeapMemory>,
+    offset: u64,
+    buffer: raw::Buffer,
+    /// The address the card reads the buffer at (VK_KHR_buffer_device_address); 0: the card gives none.
+    gpu: u64,
+}
+
+impl Buffer {
+    /// A buffer of `width` bytes at `offset` of `memory`. E_INVALIDARG when it does not fit
+    /// there: past the heap's end, off the line the card needs, or in memory of a type the
+    /// card does not put buffers in.
+    pub(crate) fn placed(memory: &Arc<HeapMemory>, offset: u64, width: u64) -> Result<Buffer> {
+        let card = memory.card();
+        let (buffer, needs) = card.buffer(width, memory.given_memory()).map_err(failed)?;
+        let fits = if offset % needs.alignment != 0 {
+            Err(format!("a buffer at offset {offset:#x} is off the {:#x} line the card needs", needs.alignment))
+        } else if offset + needs.size > memory.size {
+            Err(format!("a buffer of {:#x} bytes at offset {offset:#x} runs past the heap's {:#x}", needs.size, memory.size))
+        } else if needs.memory_type_bits & (1 << memory.ty) == 0 {
+            Err("the heap's memory is of a type the card puts no buffer in".to_string())
+        } else {
+            Ok(())
+        };
+        let bound = fits.map_err(|e| Error::new(E_INVALIDARG, e)).and_then(|()| unsafe { card.device.bind_buffer_memory(buffer, memory.memory, offset) }.map_err(|e| failed(format!("vk: a buffer's place in memory: {e:?}"))));
+        if let Err(e) = bound {
+            unsafe { card.device.destroy_buffer(buffer, None) };
+            return Err(e);
+        }
+        Ok(Buffer { memory: memory.clone(), offset, buffer, gpu: card.address(buffer) })
+    }
+
+    /// A buffer of `width` bytes in memory of its own of kind `place`, zeroed: a committed resource's.
+    pub(crate) fn committed(card: &Arc<vk::Card>, place: vk::Place, width: u64) -> Result<Buffer> {
+        // What the card needs for such a buffer, asked of one that is then let go.
+        let (probe, needs) = card.buffer(width, false).map_err(failed)?;
+        unsafe { card.device.destroy_buffer(probe, None) };
+        Self::placed(&HeapMemory::made(card, place, needs.size, true)?, 0, width)
+    }
+
+    /// The processor address of the buffer's first byte (its heap's mapping, made at the
+    /// first ask, plus its offset).
+    pub(crate) fn address(&self) -> Result<usize> {
+        Ok(self.memory.address()? + self.offset as usize)
+    }
+
+    pub(crate) fn gpu(&self) -> u64 {
+        self.gpu
+    }
+
+    /// The Vulkan buffer, for what records commands on it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn raw(&self) -> raw::Buffer {
+        self.buffer
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // The buffer goes before its memory can (the field after it holds the memory).
+        unsafe { self.memory.card.device.destroy_buffer(self.buffer, None) };
+    }
+}
+
+/// What the card needs to hold a buffer of `width` bytes: (bytes, line), each at least
+/// Direct3D's own 64 KiB line, which is what Direct3D itself answers for a buffer.
+pub(crate) fn buffer_needs(card: &vk::Card, width: u64) -> Result<(u64, u64)> {
+    let (probe, needs) = card.buffer(width, false).map_err(failed)?;
+    unsafe { card.device.destroy_buffer(probe, None) };
+    Ok((needs.size.max(width).next_multiple_of(LINE), needs.alignment.max(LINE)))
+}
+
+/// A texture on the card: a Vulkan picture bound at an offset of a heap's memory.
+///
+/// Its Vulkan format is the table's for its DXGI format (`formats::image_format`). Its uses
+/// are what its Direct3D flags allow: copies always; sampling unless the flags deny it (and
+/// where the card samples the format); a colour target, a depth-stencil target, storage
+/// (unordered access) by their flags. A typeless format, or a list of castable formats, makes
+/// the picture one whose views may be of another format of the same texel size (Vulkan's
+/// mutable format, with the castable formats as its list of view formats); a depth picture
+/// is never so, as Vulkan views one in its own format only.
+pub(crate) struct Texture {
+    memory: Arc<HeapMemory>,
+    image: raw::Image,
+    format: raw::Format,
+    aspects: raw::ImageAspectFlags,
+    /// The description with its level count filled in.
+    desc: crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    /// The number of the submission that takes it from Vulkan's undefined layout to its first
+    /// one (`work::Engine`); 0 until that is recorded, u64::MAX when there is none to make.
+    started: std::sync::atomic::AtomicU64,
+}
+
+impl Texture {
+    /// The Vulkan picture a description asks for, made and not yet bound to memory.
+    /// E_INVALIDARG, with the reason, for a description that is no texture Direct3D makes, a
+    /// format not in the table, or a picture the card does not make (its format with these
+    /// uses, its size, its sample count).
+    fn picture(card: &vk::Card, desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, castable: &[crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT]) -> Result<(raw::Image, raw::Format)> {
+        use crate::Win32::Graphics::Direct3D12::*;
+        use raw::ImageUsageFlags as U;
+        let no = |why: String| Error::new(E_INVALIDARG, why);
+        let d = crate::formats::resolved(desc);
+        let ty = match d.Dimension {
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D => raw::ImageType::TYPE_1D,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D => raw::ImageType::TYPE_2D,
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D => raw::ImageType::TYPE_3D,
+            other => return Err(no(format!("resource dimension {} is no texture's", other.0))),
+        };
+        let three = ty == raw::ImageType::TYPE_3D;
+        if d.Width == 0 || d.Width > u32::MAX as u64 || d.Height == 0 || d.DepthOrArraySize == 0 || (ty == raw::ImageType::TYPE_1D && d.Height != 1) || ![D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE].contains(&d.Layout) {
+            return Err(no(format!("not a texture's description as Direct3D asks it: {d:?}")));
+        }
+        let info = crate::formats::info(d.Format).ok_or_else(|| no(format!("DXGI format {} is not in the table of formats written over Vulkan", d.Format.0)))?;
+        let format = crate::formats::image_format(d.Format, d.Flags).expect("a format in the table has a picture format");
+        let aspects = crate::formats::aspects(format);
+        let depth = aspects != raw::ImageAspectFlags::COLOR;
+        let samples = match d.SampleDesc.Count {
+            1 => raw::SampleCountFlags::TYPE_1,
+            2 => raw::SampleCountFlags::TYPE_2,
+            4 => raw::SampleCountFlags::TYPE_4,
+            8 => raw::SampleCountFlags::TYPE_8,
+            16 => raw::SampleCountFlags::TYPE_16,
+            n => return Err(no(format!("{n} samples a texel is no count Direct3D has"))),
+        };
+        let mut usage = U::TRANSFER_SRC | U::TRANSFER_DST;
+        if !d.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) && card.format_properties(format).optimal_tiling_features.contains(raw::FormatFeatureFlags::SAMPLED_IMAGE) {
+            usage |= U::SAMPLED;
+        }
+        if d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
+            usage |= U::COLOR_ATTACHMENT;
+        }
+        if d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+            usage |= U::DEPTH_STENCIL_ATTACHMENT;
+        }
+        if d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+            usage |= U::STORAGE;
+        }
+        if depth && usage.intersects(U::COLOR_ATTACHMENT | U::STORAGE) || !depth && usage.contains(U::DEPTH_STENCIL_ATTACHMENT) {
+            return Err(no(format!("DXGI format {} cannot be used as its flags {:#x} ask", d.Format.0, d.Flags.0)));
+        }
+        // The formats its views may have: any of its texel size for a typeless one (no list),
+        // its own and the castable ones for a list. A depth picture is viewed as itself only.
+        let mut views = vec![format];
+        for c in castable {
+            let v = crate::formats::info(*c).ok_or_else(|| no(format!("castable DXGI format {} is not in the table of formats written over Vulkan", c.0)))?;
+            if (v.bytes, v.block) != (info.bytes, info.block) {
+                return Err(no(format!("DXGI format {} cannot be cast to {}: their texels differ in size", d.Format.0, c.0)));
+            }
+            if !views.contains(&v.vk) {
+                views.push(v.vk);
+            }
+        }
+        let mutable = !depth && (info.typeless || views.len() > 1);
+        let mut flags = raw::ImageCreateFlags::empty();
+        if mutable {
+            // With the extended-usage flag a use need only be one some view format has (a
+            // typeless picture written as storage through one of its family's formats).
+            flags |= raw::ImageCreateFlags::MUTABLE_FORMAT | raw::ImageCreateFlags::EXTENDED_USAGE;
+        }
+        if ty == raw::ImageType::TYPE_2D && d.Width == d.Height as u64 && d.DepthOrArraySize >= 6 && d.SampleDesc.Count == 1 {
+            flags |= raw::ImageCreateFlags::CUBE_COMPATIBLE;
+        }
+        if three && d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
+            flags |= raw::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
+        }
+        let extent = raw::Extent3D { width: d.Width as u32, height: d.Height, depth: if three { d.DepthOrArraySize as u32 } else { 1 } };
+        let layers = if three { 1 } else { d.DepthOrArraySize as u32 };
+        let Some(limits) = card.image_format_properties(format, ty, usage, flags) else {
+            return Err(no(format!("{} makes no picture of {format:?} (DXGI format {}) with uses {usage:?} and flags {flags:?}", card.name(), d.Format.0)));
+        };
+        if extent.width > limits.max_extent.width || extent.height > limits.max_extent.height || extent.depth > limits.max_extent.depth || layers > limits.max_array_layers || d.MipLevels as u32 > limits.max_mip_levels.max(1) || !limits.sample_counts.contains(samples) {
+            return Err(no(format!("{} makes no picture of {format:?} this large: {}x{}x{}, {layers} layers, {} levels, {} samples (its limits: {limits:?})", card.name(), extent.width, extent.height, extent.depth, d.MipLevels, d.SampleDesc.Count)));
+        }
+        let mut list = raw::ImageFormatListCreateInfo::default().view_formats(&views);
+        let mut create = raw::ImageCreateInfo::default().flags(flags).image_type(ty).format(format).extent(extent).mip_levels(d.MipLevels as u32).array_layers(layers).samples(samples).tiling(raw::ImageTiling::OPTIMAL).usage(usage).sharing_mode(raw::SharingMode::EXCLUSIVE).initial_layout(raw::ImageLayout::UNDEFINED);
+        if mutable && !info.typeless && card.facts().api_version >= raw::API_VERSION_1_2 {
+            create = create.push_next(&mut list);
+        }
+        let image = unsafe { card.device.create_image(&create, None) }.map_err(|e| failed(format!("vk: a picture: {e:?}")))?;
+        Ok((image, format))
+    }
+
+    /// What the card needs to hold the described texture: (bytes, line), from
+    /// vkGetImageMemoryRequirements on such a picture, as Direct3D rounds them: the line is
+    /// Direct3D's 64 KiB at least (4 MiB for a multisampled texture, as Direct3D places
+    /// those), and the bytes are whole lines. A description that asks the 4 KiB line
+    /// (`Alignment` 4096) gets it only where Direct3D gives it: one sample, no target, and a
+    /// picture the card itself holds in 64 KiB on a 4 KiB line; else E_INVALIDARG, which the
+    /// caller answers as Direct3D does (it asks again with the default line).
+    pub(crate) fn needs(card: &vk::Card, desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, castable: &[crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT]) -> Result<(u64, u64)> {
+        use crate::Win32::Graphics::Direct3D12::*;
+        let (image, _) = Self::picture(card, desc, castable)?;
+        let needs = unsafe { card.device.get_image_memory_requirements(image) };
+        unsafe { card.device.destroy_image(image, None) };
+        let many = desc.SampleDesc.Count > 1;
+        let line = match desc.Alignment {
+            0 => if many { 0x40_0000 } else { LINE },
+            0x1000 if !many && (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 == 0 && needs.size <= LINE && needs.alignment <= 0x1000 => 0x1000,
+            0x1_0000 if !many => LINE,
+            0x1_0000 if many && needs.size <= 0x40_0000 => LINE,
+            0x40_0000 if many => 0x40_0000,
+            other => return Err(Error::new(E_INVALIDARG, format!("a texture on a {other:#x} line is none Direct3D places so"))),
+        };
+        let line = line.max(needs.alignment);
+        Ok((needs.size.next_multiple_of(line), line))
+    }
+
+    /// The described texture at `offset` of `memory`. E_INVALIDARG when it does not fit
+    /// there: past the heap's end, off the line the card needs, or in memory of a type the
+    /// card does not put this picture in.
+    pub(crate) fn placed(memory: &Arc<HeapMemory>, offset: u64, desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, castable: &[crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT]) -> Result<Texture> {
+        let card = memory.card();
+        let (image, format) = Self::picture(card, desc, castable)?;
+        let needs = unsafe { card.device.get_image_memory_requirements(image) };
+        let fits = if offset % needs.alignment != 0 {
+            Err(format!("a texture at offset {offset:#x} is off the {:#x} line the card needs", needs.alignment))
+        } else if offset + needs.size > memory.size {
+            Err(format!("a texture of {:#x} bytes at offset {offset:#x} runs past the heap's {:#x}", needs.size, memory.size))
+        } else if needs.memory_type_bits & (1 << memory.ty) == 0 {
+            Err(format!("the heap's memory is of a type (number {}) the card does not put this picture in (it allows {:#x})", memory.ty, needs.memory_type_bits))
+        } else {
+            Ok(())
+        };
+        let bound = fits.map_err(|e| Error::new(E_INVALIDARG, e)).and_then(|()| unsafe { card.device.bind_image_memory(image, memory.memory, offset) }.map_err(|e| failed(format!("vk: a picture's place in memory: {e:?}"))));
+        if let Err(e) = bound {
+            unsafe { card.device.destroy_image(image, None) };
+            return Err(e);
+        }
+        Ok(Texture { memory: memory.clone(), image, format, aspects: crate::formats::aspects(format), desc: crate::formats::resolved(desc), started: std::sync::atomic::AtomicU64::new(0) })
+    }
+
+    /// The described texture in memory of its own of kind `place`: a committed resource's.
+    /// The memory is not zeroed: a texture's first bytes are not defined in Vulkan whatever
+    /// its memory held, and Direct3D asks a target to be cleared before it is read.
+    pub(crate) fn committed(card: &Arc<vk::Card>, place: vk::Place, desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, castable: &[crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT]) -> Result<Texture> {
+        let (probe, _) = Self::picture(card, desc, castable)?;
+        let needs = unsafe { card.device.get_image_memory_requirements(probe) };
+        unsafe { card.device.destroy_image(probe, None) };
+        Self::placed(&HeapMemory::made(card, place, needs.size, false)?, 0, desc, castable)
+    }
+
+    pub(crate) fn image(&self) -> raw::Image {
+        self.image
+    }
+    /// The Vulkan format the picture was made as.
+    pub(crate) fn format(&self) -> raw::Format {
+        self.format
+    }
+    /// All its planes.
+    pub(crate) fn aspects(&self) -> raw::ImageAspectFlags {
+        self.aspects
+    }
+    /// Its description, the level count filled in.
+    pub(crate) fn desc(&self) -> &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC {
+        &self.desc
+    }
+    /// Levels and array layers.
+    pub(crate) fn counts(&self) -> (u32, u32) {
+        (self.desc.MipLevels as u32, crate::formats::layers_planes(&self.desc).0)
+    }
+    /// The size of one level in texels.
+    pub(crate) fn extent(&self, level: u32) -> raw::Extent3D {
+        let three = self.desc.Dimension == crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        raw::Extent3D { width: ((self.desc.Width >> level) as u32).max(1), height: (self.desc.Height >> level).max(1), depth: if three { (self.desc.DepthOrArraySize as u32 >> level).max(1) } else { 1 } }
+    }
+    /// The plane of a format's aspects that Direct3D numbers `plane` (0: colour or depth; 1: stencil).
+    pub(crate) fn plane(&self, plane: u32) -> Option<raw::ImageAspectFlags> {
+        match (self.aspects, plane) {
+            (a, 0) if a.contains(raw::ImageAspectFlags::DEPTH) => Some(raw::ImageAspectFlags::DEPTH),
+            (a, 1) if a.contains(raw::ImageAspectFlags::DEPTH | raw::ImageAspectFlags::STENCIL) => Some(raw::ImageAspectFlags::STENCIL),
+            (a, 0) => Some(a),
+            _ => None,
+        }
+    }
+    pub(crate) fn started(&self) -> &std::sync::atomic::AtomicU64 {
+        &self.started
+    }
+}
+
+impl Drop for Texture {
+    fn drop(&mut self) {
+        // Its first layout's submission, if one is on its way, is done before the picture
+        // goes; and one not yet recorded is taken off the list.
+        crate::work::forget(self.image, self.started.load(std::sync::atomic::Ordering::Acquire));
+        unsafe { self.memory.card.device.destroy_image(self.image, None) };
+    }
+}

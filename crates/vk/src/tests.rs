@@ -116,3 +116,254 @@ mod placed {
         }
     }
 }
+
+/// What the card says of itself is read at its opening, and its heaps' budget and use are told.
+#[test]
+fn the_card_is_described_and_its_heaps_are_measured() {
+    let card = Card::open().unwrap();
+    let f = card.facts();
+    assert!(!card.name().is_empty() && f.vendor_id != 0 && f.api_version >= vk::API_VERSION_1_1, "{f:?}");
+    assert!(!(f.discrete && f.software), "a card is not both its own and the processor's");
+    let heaps = card.budget();
+    assert!(!heaps.is_empty() && heaps.iter().all(|h| h.size > 0 && h.budget > 0), "{heaps:?}");
+    assert!(heaps.iter().any(|h| h.device_local), "a card has memory it calls its own: {heaps:?}");
+    eprintln!("{}: vendor {:#x} device {:#x}, Vulkan {}.{}, heaps {heaps:?}", card.name(), f.vendor_id, f.device_id, vk::api_version_major(f.api_version), vk::api_version_minor(f.api_version));
+}
+
+/// Each kind of memory is a type of the kind asked, or the card has none of it.
+#[test]
+fn memory_is_found_by_who_reaches_it() {
+    let card = Card::open().unwrap();
+    let own = card.memory_type_for(Place::Card).expect("a card has memory of its own");
+    assert!(card.type_is(own).0);
+    for place in [Place::System, Place::SystemCached] {
+        let t = card.memory_type_for(place).expect("memory the processor writes");
+        assert!(card.type_is(t).1, "{place:?} is memory the processor reaches");
+    }
+    match card.memory_type_for(Place::CardWritable) {
+        Some(t) => assert_eq!(card.type_is(t), (true, true)),
+        None => eprintln!("{}: none of its own memory is the processor's to write", card.name()),
+    }
+}
+
+/// A buffer of ours in memory of a type asked for: bound, addressed, written by the processor
+/// through a mapping the driver places, read by the card; and the memory is counted while held.
+#[test]
+fn a_buffer_in_memory_of_a_kind_is_written_by_the_processor_and_read_by_the_card() {
+    let card = Card::open().unwrap();
+    let d = &card.device;
+    let size = 1u64 << 20;
+    let ty = card.memory_type_for(Place::System).unwrap();
+    let (from, need) = card.buffer(size, false).unwrap();
+    let (to, _) = card.buffer(size, false).unwrap();
+    assert!(need.memory_type_bits & (1 << ty) != 0 && need.size >= size);
+    let (fm, tm) = (card.allocate_type(ty, need.size).unwrap(), card.allocate_type(ty, need.size).unwrap());
+    unsafe {
+        d.bind_buffer_memory(from, fm, 0).unwrap();
+        d.bind_buffer_memory(to, tm, 0).unwrap();
+        // A card address where the card gives them: two buffers, two addresses.
+        let (fa, ta) = (card.address(from), card.address(to));
+        assert_eq!(fa != 0, card.facts().buffer_device_address);
+        assert!(fa == 0 || fa != ta);
+        let p = card.map(fm).unwrap() as *mut u8;
+        let bytes = std::slice::from_raw_parts_mut(p, size as usize);
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i * 7 + i / 251) as u8;
+        }
+        card.run(|list| d.cmd_copy_buffer(list, from, to, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size }])).unwrap();
+        let q = card.map(tm).unwrap() as *const u8;
+        assert!(std::slice::from_raw_parts(q, size as usize) == &*bytes, "the card read what was written on {}", card.name());
+        // Zeroed by the card: every byte the processor wrote reads 0 afterwards.
+        card.zero(fm, need.size).unwrap();
+        assert!(bytes.iter().all(|&b| b == 0), "the memory reads zero after the card's fill");
+        card.unmap(fm);
+        card.unmap(tm);
+        d.destroy_buffer(from, None);
+        d.destroy_buffer(to, None);
+        card.free(fm, ty, need.size);
+        card.free(tm, ty, need.size);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod memory {
+    use super::*;
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+        fn memfd_create(name: *const u8, flags: u32) -> i32;
+        fn ftruncate(fd: i32, len: i64) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+    const RW: i32 = 3;
+    const MAP_SHARED: i32 = 1;
+    const MAP_PRIVATE: i32 = 2;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    const MAP_NORESERVE: i32 = 0x4000;
+    const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
+    const FAILED: *mut c_void = usize::MAX as *mut c_void;
+
+    /// A placed mapping ended with its range kept: the range is still held (nothing else can
+    /// be mapped there) until its holder lets it go.
+    #[test]
+    fn a_placed_mapping_ends_with_its_range_still_held() {
+        let card = Card::open().unwrap();
+        let Some(line) = card.placed_alignment() else {
+            eprintln!("skipped: {} cannot place a mapping", card.name());
+            assert!(card.unmap_reserving(vk::DeviceMemory::null()).is_err());
+            return;
+        };
+        let size = (1u64 << 20).next_multiple_of(line);
+        let want = 0x5600_1000_0000usize as *mut c_void;
+        let ty = card.memory_type_for(Place::System).unwrap();
+        unsafe {
+            assert_eq!(mmap(want, size as usize, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0), want);
+            let m = card.allocate_type(ty, size).unwrap();
+            card.map_at(m, size, want).unwrap();
+            *(want as *mut u64) = 0x1234;
+            card.unmap_reserving(m).unwrap();
+            assert_eq!(mmap(want, size as usize, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0), FAILED, "the range is still held after the mapping ended");
+            card.free(m, ty, size);
+            assert_eq!(munmap(want, size as usize), 0);
+        }
+    }
+
+    /// `import_host` on `size` bytes at `at`, holding `pattern`: when the card takes them, a
+    /// buffer over them is copied by the card and compared. Ok(()): taken and read; Err: the
+    /// refusal's text.
+    unsafe fn taken_and_read(card: &Card, at: *mut c_void, size: u64) -> Res<()> {
+        let d = &card.device;
+        unsafe {
+            let bytes = std::slice::from_raw_parts_mut(at as *mut u8, size as usize);
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = (i * 13 + i / 4096) as u8;
+            }
+            let (m, ty) = card.import_host(at, size)?;
+            let (over, need) = card.buffer(size, true).unwrap();
+            assert!(need.size <= size && need.memory_type_bits & (1 << ty) != 0);
+            d.bind_buffer_memory(over, m, 0).unwrap();
+            let (back, br) = card.buffer(size, false).unwrap();
+            let bt = card.memory_type_for(Place::System).unwrap();
+            let bm = card.allocate_type(bt, br.size).unwrap();
+            d.bind_buffer_memory(back, bm, 0).unwrap();
+            card.run(|list| d.cmd_copy_buffer(list, over, back, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size }])).unwrap();
+            let p = card.map(bm).unwrap() as *const u8;
+            assert!(std::slice::from_raw_parts(p, size as usize) == &*bytes, "the card read the processor's own pages on {}", card.name());
+            card.unmap(bm);
+            d.destroy_buffer(over, None);
+            d.destroy_buffer(back, None);
+            card.free(bm, bt, br.size);
+            card.free(m, ty, size);
+            Ok(())
+        }
+    }
+
+    /// The processor's own memory given to the card (VK_EXT_external_memory_host): anonymous
+    /// pages are taken and read by the card, or refused with the driver's code; pages of a
+    /// shared file are the driver's to take or refuse (this machine's Radeon driver refuses
+    /// them), and either way the answer is the driver's own, said as it is.
+    #[test]
+    fn the_processors_own_memory_is_taken_by_the_card_or_refused_with_the_drivers_word() {
+        let card = Card::open().unwrap();
+        let Some(line) = card.host_import_alignment() else {
+            eprintln!("{} takes no processor memory", card.name());
+            assert!(unsafe { card.import_host(0x5600_2000_0000usize as *mut c_void, 4096) }.is_err());
+            return;
+        };
+        let size = (1usize << 20).next_multiple_of(line as usize);
+        unsafe {
+            let own = mmap(0x5600_2000_0000usize as *mut c_void, size, RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            assert_eq!(own as usize, 0x5600_2000_0000);
+            match taken_and_read(&card, own, size as u64) {
+                Ok(()) => eprintln!("{}: anonymous processor memory taken and read by the card", card.name()),
+                Err(e) => {
+                    assert!(e.contains("refused") || e.contains("not the card's"), "{e}");
+                    eprintln!("{}: anonymous processor memory refused: {e}", card.name());
+                }
+            }
+            // Off the card's line: refused by us, with the reason.
+            assert!(card.import_host((own as usize + 1) as *mut c_void, size as u64).unwrap_err().contains("line"));
+            assert_eq!(munmap(own, size), 0);
+
+            let fd = memfd_create(c"vk-test-shared".as_ptr() as _, 0);
+            assert!(fd >= 0 && ftruncate(fd, size as i64) == 0);
+            let shared = mmap(0x5600_3000_0000usize as *mut c_void, size, RW, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
+            assert_eq!(shared as usize, 0x5600_3000_0000);
+            match taken_and_read(&card, shared, size as u64) {
+                Ok(()) => eprintln!("{}: a shared file's pages taken and read by the card", card.name()),
+                Err(e) => {
+                    assert!(e.contains("refused") || e.contains("not the card's"), "{e}");
+                    eprintln!("{}: a shared file's pages refused: {e}", card.name());
+                }
+            }
+            assert_eq!((munmap(shared, size), close(fd)), (0, 0));
+        }
+    }
+}
+
+/// A fence given to the queue with no work of its own is signalled only when the work given
+/// before it is done: a long fill, then the fence, and when the fence is signalled the last
+/// byte the fill wrote is there. And the queue takes submissions from several threads at once.
+#[test]
+fn a_fence_submitted_alone_follows_the_work_before_it() {
+    let card = Card::open().unwrap();
+    let d = &card.device;
+    let size = 64u64 << 20;
+    unsafe {
+        let (b, needs) = buffer(&card, size, vk::BufferUsageFlags::TRANSFER_DST);
+        let m = card.allocate(needs, needs.size, SEEN_BY_PROCESSOR).unwrap();
+        d.bind_buffer_memory(b, m, 0).unwrap();
+        let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(card.family), None).unwrap();
+        let list = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)).unwrap()[0];
+        d.begin_command_buffer(list, &vk::CommandBufferBeginInfo::default()).unwrap();
+        for value in 1..=8u32 {
+            d.cmd_fill_buffer(list, b, 0, vk::WHOLE_SIZE, value * 0x0101_0101);
+        }
+        d.end_command_buffer(list).unwrap();
+        let after = d.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
+        card.submit(&[list], &[], &[], vk::Fence::null()).unwrap();
+        card.submit(&[], &[], &[], after).unwrap();
+        d.wait_for_fences(&[after], true, 30_000_000_000).unwrap();
+        let p = d.map_memory(m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).unwrap() as *const u8;
+        assert_eq!((*p, *p.add(size as usize - 1)), (8, 8), "the fills were done when the fence was signalled, on {}", card.name());
+        d.unmap_memory(m);
+        // Several threads submit at once: each is taken in turn (the queue's lock), none is lost.
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..16 {
+                        card.run(|_| {}).unwrap();
+                    }
+                });
+            }
+        });
+        d.destroy_fence(after, None);
+        d.destroy_command_pool(pool, None);
+        d.destroy_buffer(b, None);
+        d.free_memory(m, None);
+    }
+}
+
+/// What the card says of a format is its own word: the formats every Vulkan card must have
+/// are there, a picture too large is refused, and the figures read at opening are in range.
+#[test]
+fn the_card_answers_for_formats_and_its_descriptor_limits() {
+    let card = Card::open().unwrap();
+    use vk::FormatFeatureFlags as F;
+    let rgba = card.format_properties(vk::Format::R8G8B8A8_UNORM).optimal_tiling_features;
+    assert!(rgba.contains(F::SAMPLED_IMAGE | F::SAMPLED_IMAGE_FILTER_LINEAR | F::COLOR_ATTACHMENT | F::COLOR_ATTACHMENT_BLEND), "the specification's required uses of R8G8B8A8_UNORM: {rgba:?}");
+    assert!(!rgba.contains(F::DEPTH_STENCIL_ATTACHMENT));
+    let depth = [vk::Format::D32_SFLOAT, vk::Format::X8_D24_UNORM_PACK32].iter().any(|f| card.format_properties(*f).optimal_tiling_features.contains(F::DEPTH_STENCIL_ATTACHMENT));
+    assert!(depth, "one of the two depth formats a card must have");
+    let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+    let limits = card.image_format_properties(vk::Format::R8G8B8A8_UNORM, vk::ImageType::TYPE_2D, usage, vk::ImageCreateFlags::empty()).unwrap();
+    assert!(limits.max_extent.width >= 4096 && limits.max_mip_levels >= 13 && limits.sample_counts.contains(vk::SampleCountFlags::TYPE_1), "{limits:?}");
+    assert!(card.image_format_properties(vk::Format::R8G8B8A8_UNORM, vk::ImageType::TYPE_2D, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT, vk::ImageCreateFlags::empty()).is_none(), "a colour format is no depth target");
+    assert_eq!(card.format_properties(vk::Format::BC1_RGBA_UNORM_BLOCK).optimal_tiling_features.contains(F::SAMPLED_IMAGE), card.facts().core.texture_compression_bc == vk::TRUE);
+    let f = card.facts();
+    assert!(f.max_sampler_anisotropy >= 1.0);
+    if f.descriptor_indexing {
+        assert!(f.max_set_sampled_images > 0 && f.max_set_samplers > 0 && f.max_set_storage_images > 0 && f.max_set_uniform_buffers > 0 && f.max_set_storage_buffers > 0);
+    }
+    eprintln!("{}: shows on windows {}, update-after-bind sampled pictures a set {}, samplers a set {}, all pools {}", card.name(), card.shows(), f.max_set_sampled_images, f.max_set_samplers, f.max_update_after_bind_descriptors);
+}
