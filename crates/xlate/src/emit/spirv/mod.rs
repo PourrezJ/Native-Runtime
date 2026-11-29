@@ -26,6 +26,7 @@
 //! | view heap (`ResourceDescriptorHeap`)| set 2, one binding per kind of view, each an array indexed by the title's heap index |
 //! | sampler heap                       | set 3 binding 0: array of samplers, the title's index           |
 //! | (texture atomics)                  | set 2 binding 112 + shape: R32_UINT storage images              |
+//! | (64-bit texture atomics)           | set 2 binding 128 + shape: R64_UINT storage images              |
 //!
 //! `i` is the title's root parameter index, as in `.bind` (`root_cbv`, `root_srv`, `root_uav`)
 //! and the special slots (243-255) the same way. The user data and root constants are a
@@ -57,9 +58,17 @@
 //! Stages: vertex, pixel, compute, and mesh (VK_EXT_mesh_shader: `MeshEXT`, the per-vertex
 //! outputs arrays over the declared maximum, the position in a `gl_MeshVerticesEXT`-style
 //! block, the triangles' indices in `PrimitiveTriangleIndicesEXT`, per-primitive outputs
-//! decorated `PerPrimitiveEXT`; a pixel program reading them must be paired by the host).
-//! Not written, each failing by name: geometry programs (the rectangle stage and legacy
-//! geometry), mesh programs of lines, ray queries (native ray tracing), 64-bit texture atomics.
+//! decorated `PerPrimitiveEXT`; a pixel program reading them must be paired by the host), and
+//! geometry (the rectangle stage and legacy geometry: triangles in, each input an array over the
+//! three vertices at its location, the position from a `gl_in[]` block; triangle strips out,
+//! the outputs as a vertex program's; `OpEmitVertex`, `OpEndPrimitive`). `SV_ClipDistance` and
+//! `SV_CullDistance` are the `ClipDistance` / `CullDistance` arrays (in a mesh program, members
+//! of the per-vertex block): the elements of each kind in semantic-index order, each its
+//! channels, as Direct3D numbers them (shaderClipDistance, shaderCullDistance). A sample's
+//! level clamp is the `MinLod` operand (shaderResourceMinLod). Not written, each failing by
+//! name: mesh programs of lines, ray queries (native ray tracing). 64-bit texture atomics read
+//! the view as R64_UINT at [`binding::image_atomic64`] (VK_EXT_shader_image_atomic_int64's
+//! shaderImageInt64Atomics).
 //! The console's own interpolation (`SV_Barycentrics`, `attributeAtVertex`) uses
 //! VK_KHR_fragment_shader_barycentric (`BaryCoordKHR`, `PerVertexKHR` inputs). Texture atomics
 //! read the view as R32_UINT at [`binding::image_atomic`]. Vertex programs' `SV_VertexID` is
@@ -117,6 +126,11 @@ pub mod binding {
     /// shape.
     pub const fn image_atomic(shape: u32) -> u32 {
         112 + shape
+    }
+    /// Set 2: storage textures read as one 64-bit unsigned channel (R64_UINT) for 64-bit
+    /// atomics (VK_EXT_shader_image_atomic_int64), by shape.
+    pub const fn image_atomic64(shape: u32) -> u32 {
+        128 + shape
     }
     /// Set 2: raw and structured buffers read only, and written.
     pub const HEAP_BUFFER: u32 = 96;

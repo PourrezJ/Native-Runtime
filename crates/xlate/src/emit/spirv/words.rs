@@ -204,6 +204,8 @@ pub mod op {
     pub const DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
     pub const IS_HELPER_INVOCATION: u16 = 5381;
     pub const SET_MESH_OUTPUTS: u16 = 5295;
+    pub const EMIT_VERTEX: u16 = 218;
+    pub const END_PRIMITIVE: u16 = 219;
 }
 
 /// Capabilities (3.31).
@@ -214,12 +216,14 @@ pub mod cap {
     pub const FLOAT64: u32 = 10;
     pub const INT64: u32 = 11;
     pub const INT64_ATOMICS: u32 = 12;
+    pub const INT64_IMAGE_EXT: u32 = 5016;
     pub const IMAGE_GATHER_EXTENDED: u32 = 25;
     pub const STORAGE_IMAGE_MULTISAMPLE: u32 = 27;
     pub const CLIP_DISTANCE: u32 = 32;
     pub const CULL_DISTANCE: u32 = 33;
     pub const IMAGE_CUBE_ARRAY: u32 = 34;
     pub const SAMPLE_RATE_SHADING: u32 = 35;
+    pub const MIN_LOD: u32 = 42;
     pub const SAMPLED_1D: u32 = 43;
     pub const IMAGE_1D: u32 = 44;
     pub const SAMPLED_CUBE_ARRAY: u32 = 45;
@@ -286,6 +290,8 @@ pub mod deco {
 #[allow(dead_code)]
 pub mod builtin {
     pub const POSITION: u32 = 0;
+    pub const CLIP_DISTANCE: u32 = 3;
+    pub const CULL_DISTANCE: u32 = 4;
     pub const PRIMITIVE_ID: u32 = 7;
     pub const LAYER: u32 = 9;
     pub const VIEWPORT_INDEX: u32 = 10;
@@ -329,6 +335,10 @@ pub mod class {
 #[allow(dead_code)]
 pub mod exec {
     pub const VERTEX: u32 = 0;
+    pub const GEOMETRY: u32 = 3;
+    pub const INVOCATIONS: u32 = 0;
+    pub const TRIANGLES: u32 = 22;
+    pub const OUTPUT_TRIANGLE_STRIP: u32 = 29;
     pub const FRAGMENT: u32 = 4;
     pub const GL_COMPUTE: u32 = 5;
     pub const MESH: u32 = 5365;
@@ -431,6 +441,9 @@ pub struct Builder {
     modes: Vec<u32>,
     names: Vec<u32>,
     decorations: Vec<u32>,
+    /// The decorations written ((id, decoration, literals)): each once, as SPIR-V allows a
+    /// decoration such as NonUniform on an id only once.
+    decorated: std::collections::HashSet<Vec<u32>>,
     globals: Vec<u32>,
     functions: Vec<u32>,
     types: HashMap<Type, u32>,
@@ -475,6 +488,7 @@ impl Builder {
             modes: Vec::new(),
             names: Vec::new(),
             decorations: Vec::new(),
+            decorated: std::collections::HashSet::new(),
             globals: Vec::new(),
             functions: Vec::new(),
             types: HashMap::new(),
@@ -551,7 +565,9 @@ impl Builder {
     pub fn decorate(&mut self, id: u32, decoration: u32, literals: &[u32]) {
         let mut ops = vec![id, decoration];
         ops.extend_from_slice(literals);
-        inst(&mut self.decorations, op::DECORATE, &ops);
+        if self.decorated.insert(ops.clone()) {
+            inst(&mut self.decorations, op::DECORATE, &ops);
+        }
     }
 
     pub fn member_decorate(&mut self, id: u32, member: u32, decoration: u32, literals: &[u32]) {

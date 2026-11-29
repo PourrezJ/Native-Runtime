@@ -451,6 +451,9 @@ fn graph(succ: &[&[usize]], copyable: &[usize]) -> Input {
         succ: succ.iter().map(|s| s.to_vec()).collect(),
         phis: vec![Vec::new(); succ.len()],
         copyable: (0..succ.len()).map(|b| copyable.contains(&b)).collect(),
+        def_of: Vec::new(),
+        joinable: Vec::new(),
+        uses: vec![Vec::new(); succ.len()],
     }
 }
 
@@ -562,6 +565,297 @@ fn an_irreducible_graph_is_refused_by_name() {
     // 0 -> {1, 2}; 1 -> 2; 2 -> 1: a loop entered at two blocks.
     let e = cfg::plan(&graph(&[&[1, 2], &[2], &[1, 3], &[]], &[])).err().unwrap_or_default();
     assert!(e.contains("irreducible"), "{e}");
+}
+
+/// A graph with values: block `b` defines value `b` (instruction `b`) and reads `reads[b]`
+/// (instructions); `phis` are (block, instruction, incoming (instruction, block)), the
+/// instructions numbered from the block count on.
+fn valued(succ: &[&[usize]], copyable: &[usize], reads: &[&[u32]], phis: &[(usize, u32, &[(u32, usize)])]) -> Input {
+    let n = succ.len();
+    let mut g = graph(succ, copyable);
+    let count = n + phis.len();
+    g.def_of = (0..count).map(|i| if i < n { i } else { phis[i - n].0 }).collect();
+    g.joinable = vec![true; count];
+    for (b, r) in reads.iter().enumerate() {
+        g.uses[b] = r.iter().map(|&i| V::Inst(i)).filter(|v| matches!(v, V::Inst(i) if g.def_of[*i as usize] != b)).collect();
+    }
+    for &(b, i, inc) in phis {
+        g.phis[b].push((i, inc.iter().map(|&(v, p)| (V::Inst(v), p)).collect()));
+    }
+    g
+}
+
+/// A plan laid out as a module with its values: block `b` defines its value as a sum of 1 and
+/// the values it reads (`input.uses[b]` and its own joins, renamed as the plan says), all 32-bit
+/// unsigned; joins as the plan has them; a block's two-way branch tests its value, an added
+/// block's its selector. Validated, so the values' dominance and the joins' parents are checked
+/// with the structure.
+fn laid_out_with_values(what: &str, input: &Input, plan: &cfg::Plan) -> Vec<u32> {
+    use cfg::PVal;
+    let mut b = Builder::new();
+    b.capability(cap::SHADER);
+    b.memory_model(0, 1);
+    let void = b.void();
+    let fnty = b.ty(Type::Function(void, vec![]));
+    let main = b.id();
+    let u = b.u32();
+    let boolt = b.bool();
+    let one = b.const_u32(1);
+    let five = b.const_u32(5);
+    b.entry_point(exec::GL_COMPUTE, main, "main", &[]);
+    b.execution_mode(main, exec::LOCAL_SIZE, &[1, 1, 1]);
+    let labels: std::collections::HashMap<usize, u32> = plan.order.iter().map(|&k| (k, b.id())).collect();
+    let ids: Vec<u32> = (0..input.def_of.len().max(input.succ.len())).map(|_| b.id()).collect();
+    let mut synth: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+    let mut pval = |b: &mut Builder, v: PVal| -> u32 {
+        match v {
+            PVal::Orig(V::Inst(i)) => ids[i as usize],
+            PVal::Synth(s) => *synth.entry(s).or_insert_with(|| b.id()),
+            PVal::Const(k) => b.const_u32(k),
+            _ => b.undef(u),
+        }
+    };
+    let mut f = Vec::new();
+    inst(&mut f, op::FUNCTION, &[void, main, 0, fnty]);
+    for &k in &plan.order {
+        let n = &plan.nodes[k];
+        inst(&mut f, op::LABEL, &[labels[&k]]);
+        for phi in &n.phis {
+            let mut ops = vec![u, pval(&mut b, phi.key)];
+            for &(v, from) in &phi.incoming {
+                ops.push(pval(&mut b, v));
+                ops.push(labels[&from]);
+            }
+            inst(&mut f, op::PHI, &ops);
+        }
+        let mut value = None;
+        if let Some(c) = n.content {
+            let mut acc = one;
+            let own: Vec<V> = input.phis[c].iter().map(|(i, _)| V::Inst(*i)).collect();
+            for &v in input.uses[c].iter().chain(&own) {
+                let r = match plan.rename.get(&(k, v)) {
+                    Some(&r) => pval(&mut b, r),
+                    None => pval(&mut b, PVal::Orig(v)),
+                };
+                let next = b.id();
+                inst(&mut f, op::I_ADD, &[u, next, acc, r]);
+                acc = next;
+            }
+            let id = if n.copy { b.id() } else { ids[c] };
+            inst(&mut f, op::I_ADD, &[u, id, acc, one]);
+            value = Some(id);
+        }
+        let cond = (n.succ.len() == 2).then(|| {
+            let c = b.id();
+            match (n.test, value) {
+                (Some((sel, k)), _) => {
+                    let s = pval(&mut b, sel);
+                    let kk = b.const_u32(k);
+                    inst(&mut f, op::I_EQUAL, &[boolt, c, s, kk]);
+                }
+                (None, Some(v)) => inst(&mut f, op::U_GREATER_THAN, &[boolt, c, v, five]),
+                (None, None) => panic!("{what}: a two-way branch with no condition: {n:?}"),
+            }
+            c
+        });
+        match n.merge {
+            Merge::None => {}
+            Merge::Selection(m) => inst(&mut f, op::SELECTION_MERGE, &[labels[&m], 0]),
+            Merge::Loop(m, c) => inst(&mut f, op::LOOP_MERGE, &[labels[&m], labels[&c], 0]),
+        }
+        match n.succ[..] {
+            [] if n.content.is_some() => inst(&mut f, op::RETURN, &[]),
+            [] => inst(&mut f, op::UNREACHABLE, &[]),
+            [t] => inst(&mut f, op::BRANCH, &[labels[&t]]),
+            [t, e] => inst(&mut f, op::BRANCH_CONDITIONAL, &[cond.unwrap(), labels[&t], labels[&e]]),
+            _ => unreachable!(),
+        }
+    }
+    inst(&mut f, op::FUNCTION_END, &[]);
+    b.function(&f);
+    let w = b.words();
+    validated(what, &w);
+    w
+}
+
+#[test]
+fn a_jump_past_an_enclosing_constructs_code_leaves_through_its_merge() {
+    // The console's skip: 0 -> {1, 3}; 1 -> {4 (past 3), 2}; 2 -> 3; 3 -> 4; 4 ends. 3 is a
+    // join of 0's paths that 1's jump to 4 does not pass: no construct of 1 can end at 4.
+    let g = valued(&[&[1, 3], &[4, 2], &[3], &[4], &[]], &[], &[&[], &[0], &[1], &[0], &[0]], &[(4, 5, &[(1, 1), (3, 3)])]);
+    let p = cfg::plan(&g).unwrap();
+    let Merge::Selection(m0) = p.nodes[0].merge else { panic!("{:?}", p.nodes[0]) };
+    assert!(p.nodes[m0].content.is_none() && p.nodes[m0].test.is_some(), "0 merges at a block that sends each path on: {:?}", p.nodes[m0]);
+    laid_out_with_values("jump past", &g, &p);
+}
+
+#[test]
+fn a_selection_whose_paths_meet_only_past_a_shared_block_is_laid_out() {
+    // 0 -> {1, 2}; 1 -> {3, 5}; 2 -> {3, 4}; 3 -> 5; 4 -> 5; 5 ends: 1's paths meet at 5 only,
+    // through 3, which 2 reaches too (the paths of 1 meet only at a block 1 does not reach first).
+    let g = valued(&[&[1, 2], &[3, 5], &[3, 4], &[5], &[5], &[]], &[], &[&[], &[0], &[0], &[0], &[2], &[0]], &[(3, 6, &[(1, 1), (2, 2)])]);
+    let p = cfg::plan(&g).unwrap();
+    laid_out_with_values("shared block", &g, &p);
+}
+
+#[test]
+fn a_loop_whose_exits_meet_after_code_reached_from_outside_gets_one_merge() {
+    // 0 -> {1, 6}; 1 (header) -> 2; 2 -> {5, 3}; 3 -> {1, 4}; 4 -> 6; 5 -> 7; 6 -> 7; 7 ends.
+    // The exits (to 5 and 4) meet at 7 only after 6, which 0 reaches past the loop.
+    let g = valued(
+        &[&[1, 6], &[2], &[5, 3], &[1, 4], &[6], &[7], &[7], &[]],
+        &[],
+        &[&[], &[0], &[1], &[2], &[3], &[2], &[0], &[0]],
+        &[(6, 8, &[(0, 0), (3, 4)])],
+    );
+    let p = cfg::plan(&g).unwrap();
+    let Merge::Loop(m, _) = p.nodes[1].merge else { panic!("{:?}", p.nodes[1]) };
+    assert!(p.nodes[m].test.is_some(), "the loop's merge sends each exit on: {:?}", p.nodes[m]);
+    laid_out_with_values("loop exits past outside code", &g, &p);
+}
+
+#[test]
+fn a_loop_whose_exits_never_meet_gets_one_merge() {
+    // 0 -> 1 (header) -> {2, 4}; 2 -> {1, 3}; 3 -> 5 (returns after more code); 4 returns;
+    // 5 -> {6, 7}; 6, 7 return: the exits 4 and 3 never meet.
+    let g = valued(&[&[1], &[2, 4], &[1, 3], &[5], &[], &[6, 7], &[], &[]], &[], &[&[], &[0], &[1], &[2], &[1], &[3], &[5], &[5]], &[]);
+    let p = cfg::plan(&g).unwrap();
+    laid_out_with_values("loop exits never meet", &g, &p);
+}
+
+#[test]
+fn a_value_read_past_a_loops_merge_is_joined() {
+    // 0 -> {1, 7}; 1 (header) -> {2, 5}; 2 -> {3, 6}; 3 -> {1, 4}; 4 -> 7; 5 -> 7; 6 -> 8;
+    // 7 -> 8; 8 ends. The exits meet at 8 only after 7, which 0 reaches too, so they go through
+    // one merge block; 6 reads 2's value, which no longer dominates 6 then.
+    let g = valued(
+        &[&[1, 7], &[2, 5], &[3, 6], &[1, 4], &[7], &[7], &[8], &[8], &[]],
+        &[],
+        &[&[], &[0], &[1], &[2], &[3], &[1], &[2], &[0], &[0]],
+        &[],
+    );
+    let p = cfg::plan(&g).unwrap();
+    assert!(!p.rename.is_empty(), "6's read of 2's value is joined");
+    laid_out_with_values("value past a loop", &g, &p);
+}
+
+/// A small deterministic generator (xorshift64*).
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+/// A random reducible graph of `n` blocks with values: forward edges to the next few blocks
+/// (every block reached), back edges to a dominator, blocks that end the program (some
+/// copyable), each block reading values of blocks that dominate it, and joins whose incoming
+/// values dominate their edges.
+fn random_graph(r: &mut Rng, n: usize) -> Input {
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut has_pred = vec![false; n];
+    has_pred[0] = true;
+    for i in 0..n - 1 {
+        let reach = |r: &mut Rng| i + 1 + r.below((n - i - 1).min(5));
+        let mut first = reach(r);
+        if !has_pred[i + 1] {
+            first = i + 1;
+        }
+        match r.below(10) {
+            0 if i > 0 && has_pred[i + 1] => {}
+            1..=5 => succ[i].push(first),
+            _ => {
+                succ[i].push(first);
+                let second = reach(r);
+                if second != first {
+                    succ[i].push(second);
+                }
+            }
+        }
+        for &s in &succ[i] {
+            has_pred[s] = true;
+        }
+    }
+    // Dominators of the forward graph (unchanged by back edges to dominators).
+    let mut idom = vec![usize::MAX; n];
+    idom[0] = 0;
+    let doms = |idom: &[usize], b: usize| -> Vec<usize> {
+        let mut d = vec![b];
+        let mut x = b;
+        while idom[x] != x {
+            x = idom[x];
+            d.push(x);
+        }
+        d
+    };
+    for b in 1..n {
+        let preds: Vec<usize> = (0..b).filter(|&p| succ[p].contains(&b)).collect();
+        let mut chains: Vec<Vec<usize>> = preds.iter().map(|&p| doms(&idom, p)).collect();
+        let first = chains.remove(0);
+        idom[b] = *first.iter().find(|x| chains.iter().all(|c| c.contains(x))).unwrap();
+    }
+    for u in 1..n {
+        if succ[u].len() == 1 && r.below(4) == 0 {
+            let d = doms(&idom, u);
+            let h = d[r.below(d.len())];
+            succ[u].push(h);
+        }
+    }
+    let copyable: Vec<usize> = (1..n).filter(|&b| succ[b].is_empty() && r.below(2) == 0).collect();
+    let mut reads: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (b, rd) in reads.iter_mut().enumerate() {
+        let d = doms(&idom, b);
+        for _ in 0..r.below(3) {
+            let x = d[r.below(d.len())];
+            if x != b && !rd.contains(&(x as u32)) {
+                rd.push(x as u32);
+            }
+        }
+    }
+    let mut phis: Vec<(usize, u32, Vec<(u32, usize)>)> = Vec::new();
+    for b in 1..n {
+        let preds: Vec<usize> = (0..n).filter(|&p| succ[p].contains(&b)).collect();
+        if preds.len() >= 2 && !copyable.contains(&b) && r.below(2) == 0 {
+            let inc = preds
+                .iter()
+                .map(|&p| {
+                    let d = doms(&idom, p);
+                    (d[r.below(d.len())] as u32, p)
+                })
+                .collect();
+            phis.push((b, (n + phis.len()) as u32, inc));
+        }
+    }
+    let succ_refs: Vec<&[usize]> = succ.iter().map(|s| s.as_slice()).collect();
+    let read_refs: Vec<&[u32]> = reads.iter().map(|s| s.as_slice()).collect();
+    let phi_refs: Vec<(usize, u32, &[(u32, usize)])> = phis.iter().map(|(b, i, inc)| (*b, *i, inc.as_slice())).collect();
+    valued(&succ_refs, &copyable, &read_refs, &phi_refs)
+}
+
+#[test]
+fn random_reducible_graphs_come_out_valid() {
+    // Every reducible graph is laid out, and its module (structure, values, joins) validates.
+    if super::external_validate(&[]).is_none() {
+        eprintln!("spirv-val is not installed: the random graphs are not checked");
+        return;
+    }
+    let mut r = Rng(0x9E37_79B9_7F4A_7C15);
+    let cases: usize = std::env::var("XLATE_CFG_CASES").ok().and_then(|c| c.parse().ok()).unwrap_or(1500);
+    if let Ok(seed) = std::env::var("XLATE_CFG_SEED") {
+        r = Rng(seed.parse().unwrap_or(1));
+    }
+    for case in 0..cases {
+        let n = 3 + r.below(if case < 1000 { 12 } else { 40 });
+        let g = random_graph(&mut r, n);
+        let p = cfg::plan(&g).unwrap_or_else(|e| panic!("case {case}: {e}: {:?}", g.succ));
+        laid_out_with_values(&format!("case {case}: {:?}", g.succ), &g, &p);
+    }
 }
 
 // ---- programs ----
@@ -1364,4 +1658,250 @@ fn a_container_translates_to_spirv_through_the_public_entry() {
 #[ignore]
 fn write_the_fspx_container() {
     std::fs::write(std::env::var("XLATE_WRITE_CONTAINER").expect("XLATE_WRITE_CONTAINER"), fspx_container()).unwrap();
+}
+
+
+/// Runs `g` from its entry for at most `steps` blocks, each branch decided by `decide(block,
+/// its visit)`: the blocks run with the values they define (a mix of the block, its visit and
+/// the values it reads and its joins).
+fn run_graph(g: &Input, steps: usize, decide: &dyn Fn(usize, usize) -> bool) -> Vec<(usize, u64)> {
+    let mix = |b: usize, visit: usize, reads: &[u64]| -> u64 {
+        let mut h = (b as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ visit as u64;
+        for &r in reads {
+            h = (h ^ r).wrapping_mul(0x100_0000_01B3).rotate_left(17);
+        }
+        h
+    };
+    let mut vals: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut visits = vec![0usize; g.succ.len()];
+    let mut trace = Vec::new();
+    let (mut b, mut from) = (0usize, usize::MAX);
+    while trace.len() < steps {
+        let joined: Vec<(u32, u64)> = g.phis[b].iter().map(|(i, inc)| (*i, inc.iter().find(|x| x.1 == from).map(|&(v, _)| match v {
+            V::Inst(j) => vals[&j],
+            _ => 0,
+        }).expect("a join's value from its predecessor"))).collect();
+        vals.extend(joined);
+        let own: Vec<V> = g.phis[b].iter().map(|(i, _)| V::Inst(*i)).collect();
+        let reads: Vec<u64> = g.uses[b]
+            .iter()
+            .chain(&own)
+            .map(|v| match v {
+                V::Inst(j) => vals[j],
+                _ => 0,
+            })
+            .collect();
+        let x = mix(b, visits[b], &reads);
+        vals.insert(b as u32, x);
+        trace.push((b, x));
+        let next = match g.succ[b][..] {
+            [] => break,
+            [t] => t,
+            [t, f] => if decide(b, visits[b]) { t } else { f },
+            _ => unreachable!(),
+        };
+        visits[b] += 1;
+        from = b;
+        b = next;
+    }
+    trace
+}
+
+/// Runs the plan of `g` the same way (its added blocks and joins, the renamed reads, the tests
+/// on selectors): the program's blocks it runs and their values. An undefined value read, or
+/// tested, fails.
+fn run_plan(g: &Input, p: &cfg::Plan, steps: usize, decide: &dyn Fn(usize, usize) -> bool) -> Vec<(usize, u64)> {
+    use cfg::PVal;
+    const UNDEF: u64 = u64::MAX;
+    let mix = |b: usize, visit: usize, reads: &[u64]| -> u64 {
+        let mut h = (b as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ visit as u64;
+        for &r in reads {
+            h = (h ^ r).wrapping_mul(0x100_0000_01B3).rotate_left(17);
+        }
+        h
+    };
+    let mut vals: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut synth: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+    let eval = |v: PVal, vals: &std::collections::HashMap<u32, u64>, synth: &std::collections::HashMap<usize, u64>| -> u64 {
+        match v {
+            PVal::Orig(V::Inst(j)) => vals.get(&j).copied().unwrap_or(UNDEF),
+            PVal::Synth(s) => synth.get(&s).copied().unwrap_or(UNDEF),
+            PVal::Const(c) => u64::from(c),
+            _ => UNDEF,
+        }
+    };
+    let mut visits = vec![0usize; g.succ.len()];
+    let mut trace = Vec::new();
+    let mut k = p.order[0];
+    let mut from = usize::MAX;
+    for _ in 0..steps * 64 {
+        let n = &p.nodes[k];
+        let joined: Vec<(PVal, u64)> = n.phis.iter().map(|phi| (phi.key, phi.incoming.iter().find(|x| x.1 == from).map_or(UNDEF, |&(v, _)| eval(v, &vals, &synth)))).collect();
+        for (key, x) in joined {
+            match key {
+                PVal::Orig(V::Inst(j)) => {
+                    vals.insert(j, x);
+                }
+                PVal::Synth(s) => {
+                    synth.insert(s, x);
+                }
+                _ => unreachable!(),
+            }
+        }
+        let mut cond = None;
+        if let Some(b) = n.content {
+            let own: Vec<V> = g.phis[b].iter().map(|(i, _)| V::Inst(*i)).collect();
+            let reads: Vec<u64> = g.uses[b]
+                .iter()
+                .chain(&own)
+                .map(|&v| {
+                    let x = eval(p.rename.get(&(k, v)).copied().unwrap_or(PVal::Orig(v)), &vals, &synth);
+                    assert_ne!(x, UNDEF, "block {b} (node {k}) reads {v:?} undefined");
+                    x
+                })
+                .collect();
+            let x = mix(b, visits[b], &reads);
+            vals.insert(b as u32, x);
+            trace.push((b, x));
+            if trace.len() >= steps {
+                break;
+            }
+            cond = Some(decide(b, visits[b]));
+            visits[b] += 1;
+        }
+        if let Some((s, c)) = n.test {
+            let x = eval(s, &vals, &synth);
+            assert_ne!(x, UNDEF, "node {k} tests an undefined selector");
+            cond = Some(x == u64::from(c));
+        }
+        let next = match n.succ[..] {
+            [] => break,
+            [t] => t,
+            [t, f] => if cond.expect("a two-way branch with a condition") { t } else { f },
+            _ => unreachable!(),
+        };
+        from = k;
+        k = next;
+    }
+    trace
+}
+
+#[test]
+fn random_reducible_graphs_compute_what_they_did() {
+    // The plan runs the program's blocks in the same order with the same values, whatever the
+    // branches decide (several deciders per graph).
+    let mut r = Rng(0x0DDB_A11C_AFE5_EED5);
+    let cases: usize = std::env::var("XLATE_CFG_CASES").ok().and_then(|c| c.parse().ok()).unwrap_or(1500);
+    for case in 0..cases {
+        let n = 3 + r.below(if case < 1000 { 12 } else { 40 });
+        let g = random_graph(&mut r, n);
+        let p = cfg::plan(&g).unwrap_or_else(|e| panic!("case {case}: {e}: {:?}", g.succ));
+        for seed in 0..4u64 {
+            let decide = move |b: usize, visit: usize| -> bool {
+                let h = (b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (visit as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ seed.wrapping_mul(0x94D0_49BB_1331_11EB);
+                (h >> 29) % 3 != 0 || visit > 6
+            };
+            let want = run_graph(&g, 300, &decide);
+            let got = run_plan(&g, &p, 300, &decide);
+            assert_eq!(got, want, "case {case} seed {seed}: {:?}", g.succ);
+        }
+    }
+}
+
+#[test]
+fn a_geometry_program_converts_and_validates() {
+    // The rectangle stage (`emit::rect`): triangles in, a strip of six out, each input an array
+    // over the three vertices, the position from `gl_in[]`.
+    let (i, o) = full_screen_vertex_signatures();
+    let (vs, _) = through_engine(&full_screen_vertex(), &i, &o);
+    let (gs, made) = super::with_spirv(|| super::super::rect::rect_list_gs(&vs.dxil, None));
+    let gs = gs.unwrap();
+    let w = super::spirv_of(&made, &gs).unwrap_or_else(|e| panic!("{e}"));
+    validated("geometry program", &w);
+    if let Some(text) = disassembly(&w) {
+        for want in ["OpEntryPoint Geometry", "Triangles", "OutputTriangleStrip", "OutputVertices 6", "OpEmitVertex", "OpEndPrimitive", "BuiltIn Position"] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+    }
+}
+
+#[test]
+fn clip_distances_are_one_array_in_semantic_order() {
+    // SV_ClipDistance1 (two channels) and SV_ClipDistance0 (one): the array is 0's channel,
+    // then 1's two.
+    let sig = |kind, index, cols| element_with("SV_ClipDistance", index, kind, cols);
+    let outs = [sig(6, 1, 2), sig(6, 0, 1), sig(7, 0, 3)];
+    assert_eq!(super::body::distance_slot(&outs, 6, 0), (0, 3));
+    assert_eq!(super::body::distance_slot(&outs, 6, 1), (1, 3));
+    assert_eq!(super::body::distance_slot(&outs, 7, 0), (0, 3));
+}
+
+fn element_with(name: &str, index: u32, kind: u8, cols: u8) -> SigElement {
+    SigElement { name: name.into(), index, kind, comp: 9, interp: 0, row: Some(index + 1), col: 0, cols, usage: (1 << cols) - 1, half: false }
+}
+
+#[test]
+fn a_sample_with_a_level_clamp_and_a_64_bit_texture_atomic_convert_and_validate() {
+    // pixel: sample and sampleBias with their clamp (MinLod)
+    let mut s = Shader::new(true);
+    s.outputs.push(element("SV_Target", 0, 16, 9, 0, 15));
+    let mut tc = element("TEXCOORD", 0, 0, 9, 0, 3);
+    tc.interp = 2;
+    s.inputs.push(tc);
+    s.samplers = 1;
+    let e = s.entry;
+    let (i32t, f32t, void, res) = (s.t.i32, s.t.f32, s.t.void, s.t.res_ret);
+    let (iu, fu) = (s.m.undef(i32t), s.m.undef(f32t));
+    let load = |s: &mut Shader, col: u8| {
+        let a = [s.m.i32(0), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+        s.op(e, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &a)
+    };
+    let (u, v) = (load(&mut s, 0), load(&mut s, 1));
+    let idx = s.m.i32(3);
+    let tex = s.heap_handle(e, idx, false, false, (2, 9 | 4 << 8));
+    let smp = s.sampler_handle(e, 0);
+    let (clamp, bias) = (s.m.f32(2f32.to_bits()), s.m.f32(0.5f32.to_bits()));
+    let r0 = s.op(e, "sample.f32", Attr::ReadOnly, res, 60, &[tex, smp, u, v, fu, fu, iu, iu, iu, clamp]);
+    let r1 = s.op(e, "sampleBias.f32", Attr::ReadOnly, res, 61, &[tex, smp, u, v, fu, fu, iu, iu, iu, bias, clamp]);
+    let (x0, x1) = (s.m.extract(e, r0, 0), s.m.extract(e, r1, 0));
+    let x = s.m.bin(e, super::super::bitcode::Bin::Add, x0, x1);
+    for c in 0..4u8 {
+        let a = [s.m.i32(0), s.m.i32(0), s.m.i8(c), x];
+        s.op(e, "storeOutput.f32", Attr::NoUnwind, void, 5, &a);
+    }
+    s.m.terminate(e, Term::Ret);
+    let (dxil, made) = super::with_spirv(|| s.finish());
+    let w = super::spirv_of(&made, &dxil).unwrap_or_else(|e| panic!("{e}"));
+    validated("level clamp", &w);
+    if let Some(text) = disassembly(&w) {
+        assert!(text.contains("MinLod"), "{text}");
+    }
+
+    // compute: InterlockedMax on an RWTexture2D<uint64_t> (component type u64, 7)
+    let mut s = Shader::new(false);
+    s.threads = Some([8, 8, 1]);
+    let e = s.entry;
+    let i32t = s.t.i32;
+    let i64t = s.m.int(64);
+    let iu = s.m.undef(i32t);
+    let (c0, c1) = (s.m.i32(0), s.m.i32(1));
+    let x = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[c0]);
+    let y = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[c1]);
+    let i7 = s.m.i32(7);
+    let at = s.heap_handle(e, i7, false, true, (2 | 0x1000, 7 | 1 << 8));
+    let wide = s.m.cast(e, super::super::bitcode::Cast::ZExt, x, i64t);
+    let umax = s.m.i32(7);
+    s.op(e, "atomicBinOp.i64", Attr::NoUnwind, i64t, 78, &[at, umax, x, y, iu, wide]);
+    s.m.terminate(e, Term::Ret);
+    let (dxil, made) = super::with_spirv(|| s.finish());
+    let w = super::spirv_of(&made, &dxil).unwrap_or_else(|e| panic!("{e}"));
+    validated("64-bit texture atomic", &w);
+    if let Some(text) = disassembly(&w) {
+        assert!(text.contains("Int64ImageEXT") && text.contains("R64ui") && text.contains("OpAtomicUMax") && text.contains("OpTypeInt 64 0"), "{text}");
+        assert!(text.contains(&format!("Binding {}", super::binding::image_atomic64(super::binding::SHAPE_2D))), "{text}");
+        // NonUniform on each id once.
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("NonUniform")).collect();
+        let mut seen = std::collections::HashSet::new();
+        assert!(lines.iter().all(|l| seen.insert(*l)), "a decoration twice: {lines:?}");
+    }
 }

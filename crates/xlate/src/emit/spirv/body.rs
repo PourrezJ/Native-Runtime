@@ -17,10 +17,10 @@
 
 use std::collections::HashMap;
 
-use super::super::bitcode::{Bin, Cast, Const, Module, Op, Rmw, Term, Ty, TypeDef, V, pred};
+use super::super::bitcode::{Bin, Cast, Const, Module, Op, Rmw, Term, Ty, TypeDef, V, for_each_operand, pred};
 use super::super::container::SigElement;
 use super::super::shader::{ROOT_CBV_SPACE, SAMPLER_SPACE, Shader, USER_DATA_SPACE};
-use super::cfg::{self, Merge, PVal};
+use super::cfg::{self, Merge, PTy, PVal};
 use super::words::{Builder, Type, builtin, cap, class, deco, exec, glsl, inst, mem, op};
 use super::{binding, set};
 
@@ -34,6 +34,9 @@ pub(crate) enum Stage {
     Compute,
     /// A mesh program (VK_EXT_mesh_shader): per-vertex and per-primitive outputs as arrays.
     Mesh,
+    /// A geometry program: triangles in (each input an array over the three vertices), triangle
+    /// strips out, its outputs as a vertex program's.
+    Geometry,
 }
 
 /// A field of a structure a call returned: its value, or why there is none.
@@ -52,9 +55,10 @@ enum Res {
     RootUav(u8),
     /// Immediate sampler `s<n>`.
     Static(u32),
-    /// A descriptor heap entry: the index's id, whether a sampler, whether it may differ
+    /// A descriptor heap entry: the index (its id is taken where the handle is used, which the
+    /// structuriser may have given a join of its own), whether a sampler, whether it may differ
     /// between lanes.
-    Heap { index: u32, sampler: bool, nonuniform: bool },
+    Heap { index: V, sampler: bool, nonuniform: bool },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -144,6 +148,8 @@ pub(crate) struct Conv<'a> {
     synth: HashMap<usize, u32>,
     /// The node being written is a copy: the values it defines get new ids.
     copying: bool,
+    /// What the node being written reads for a value instead (`cfg::Plan::rename`).
+    renamed: HashMap<V, PVal>,
     aggs: HashMap<V, Vec<Field>>,
     handles: HashMap<V, Handle>,
     types: HashMap<u32, u32>,
@@ -164,6 +170,9 @@ pub(crate) struct Conv<'a> {
     per_vertex: Vec<usize>,
     /// A mesh program's per-vertex block holding the position.
     mesh_position: Option<u32>,
+    /// Clip and cull distance outputs (by output key): (the member of the mesh per-vertex block
+    /// holding them, 0 outside mesh programs; their first entry in the built-in array).
+    distance_at: HashMap<usize, (u32, u32)>,
     /// Heap buffer arrays: the pointer type to one of their blocks.
     block_pointers: HashMap<u32, u32>,
 }
@@ -193,6 +202,22 @@ pub(crate) fn ops_of(m: &Module) -> Vec<(u32, String)> {
     out
 }
 
+/// Where the clip (`kind` 6) or cull (7) distance element of semantic index `index` sits in its
+/// built-in array: the elements of that kind in `sig` in semantic-index order, each its
+/// channels: (its first entry, the entries of all).
+pub(crate) fn distance_slot(sig: &[SigElement], kind: u8, index: u32) -> (u32, u32) {
+    let mut els: Vec<&SigElement> = sig.iter().filter(|x| x.kind == kind).collect();
+    els.sort_by_key(|x| x.index);
+    let (mut base, mut total) = (0, 0);
+    for x in els {
+        if x.index == index {
+            base = total;
+        }
+        total += u32::from(x.cols.max(1));
+    }
+    (base, total)
+}
+
 impl<'a> Conv<'a> {
     fn new(s: &'a Shader) -> R<Self> {
         let stage = if s.mesh.is_some() && !s.mesh_twin {
@@ -201,7 +226,7 @@ impl<'a> Conv<'a> {
             }
             Stage::Mesh
         } else if s.geometry.is_some() {
-            return Err("a geometry program (no SPIR-V geometry stage written yet)".into());
+            Stage::Geometry
         } else if s.threads.is_some() {
             Stage::Compute
         } else if s.pixel {
@@ -217,6 +242,7 @@ impl<'a> Conv<'a> {
             ids: HashMap::new(),
             synth: HashMap::new(),
             copying: false,
+            renamed: HashMap::new(),
             aggs: HashMap::new(),
             handles: HashMap::new(),
             types: HashMap::new(),
@@ -233,6 +259,7 @@ impl<'a> Conv<'a> {
             stencil: false,
             per_vertex: Vec::new(),
             mesh_position: None,
+            distance_at: HashMap::new(),
             block_pointers: HashMap::new(),
         })
     }
@@ -306,6 +333,12 @@ impl<'a> Conv<'a> {
             V::Const(i) => self.constant(i),
             V::Global(g) => self.global(g),
             V::Inst(_) => {
+                if let Some(&r) = self.renamed.get(&v)
+                    && r != PVal::Orig(v)
+                {
+                    let ty = self.ty(self.type_of(v))?;
+                    return self.pval(r, ty);
+                }
                 if self.aggs.contains_key(&v) {
                     return Err("a DXIL structure used whole".into());
                 }
@@ -433,6 +466,9 @@ impl<'a> Conv<'a> {
 
     fn run(&mut self) -> R<()> {
         self.b.capability(cap::SHADER);
+        if self.stage == Stage::Geometry {
+            self.b.capability(cap::GEOMETRY);
+        }
         if self.stage == Stage::Mesh {
             self.b.extension("SPV_EXT_mesh_shader");
             self.b.capability(cap::MESH_SHADING);
@@ -462,6 +498,32 @@ impl<'a> Conv<'a> {
         let mut succ = Vec::with_capacity(n);
         let mut phis = Vec::with_capacity(n);
         let mut copyable = Vec::with_capacity(n);
+        // Where each instruction is defined, whether its value can be joined, and what each
+        // block reads from others (a heap handle read as its index, which is what its use takes).
+        let mut def_of = vec![usize::MAX; self.m.insts.len()];
+        for (b, blk) in self.m.blocks.iter().enumerate() {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                def_of[i as usize] = b;
+            }
+        }
+        let joinable: Vec<bool> = self.m.insts.iter().map(|ins| matches!(self.m.types[ins.ty.0 as usize], TypeDef::Int(1 | 32 | 64) | TypeDef::Float | TypeDef::Double)).collect();
+        let mut uses: Vec<Vec<V>> = vec![Vec::new(); n];
+        for (b, blk) in self.m.blocks.iter().enumerate() {
+            let read = |v: V, uses: &mut Vec<Vec<V>>| {
+                if let Some(V::Inst(i)) = self.read_of(v)
+                    && def_of[i as usize] != b
+                    && !uses[b].contains(&V::Inst(i))
+                {
+                    uses[b].push(V::Inst(i));
+                }
+            };
+            for &i in &blk.body {
+                for_each_operand(&self.m.insts[i as usize].op, |v| read(v, &mut uses));
+            }
+            if let Some(Term::CondBr(c, ..)) = blk.term {
+                read(c, &mut uses);
+            }
+        }
         for blk in &self.m.blocks {
             succ.push(match blk.term {
                 Some(Term::Br(t)) => vec![t],
@@ -484,7 +546,7 @@ impl<'a> Conv<'a> {
                 return Err(format!("block {b} has no terminator"));
             }
         }
-        let plan = cfg::plan(&cfg::Input { succ, phis, copyable })?;
+        let plan = cfg::plan(&cfg::Input { succ, phis, copyable, def_of, joinable, uses })?;
         let heads: HashMap<usize, u32> = plan.order.iter().map(|&k| (k, self.b.id())).collect();
         let mut tails: HashMap<usize, u32> = HashMap::new();
         // (word index of a join's parent label, the node whose last label goes there)
@@ -495,24 +557,30 @@ impl<'a> Conv<'a> {
             let node = plan.nodes[k].clone();
             self.label_now(heads[&k]);
             for phi in &node.phis {
-                let t = self.m.insts[phi.ty_inst as usize].ty;
-                let ty = self.ty(t)?;
+                let ty = match phi.ty {
+                    PTy::Of(i) => {
+                        let t = self.m.insts[i as usize].ty;
+                        self.ty(t)?
+                    }
+                    PTy::Selector => self.b.u32(),
+                };
                 let id = match phi.key {
                     PVal::Orig(v) => self.def(v),
                     PVal::Synth(s) => self.synth_id(s),
+                    _ => return Err("a join that is no value".into()),
                 };
                 let mut ops = vec![ty, id];
                 for &(v, from) in &phi.incoming {
-                    let vid = match v {
-                        PVal::Orig(v) => self.val(v)?,
-                        PVal::Synth(s) => self.synth_id(s),
-                    };
+                    let vid = self.pval(v, ty)?;
                     ops.push(vid);
                     patches.push((self.f.len() + 1 + ops.len(), from));
                     ops.push(0);
                 }
                 inst(&mut self.f, op::PHI, &ops);
             }
+            // (A join's incoming values are the predecessors' own, rewritten in the plan where
+            // renamed; the block's instructions and branch read the renames.)
+            self.renamed = plan.rename.iter().filter(|((at, _), _)| *at == k).map(|(&(_, v), &r)| (v, r)).collect();
             self.copying = node.copy;
             let mut cond = None;
             if let Some(b) = node.content {
@@ -521,10 +589,18 @@ impl<'a> Conv<'a> {
                     self.inst(V::Inst(i))?;
                 }
                 if let Some(Term::CondBr(c, ..)) = self.m.blocks[b].term {
-                    cond = Some(c);
+                    cond = Some(self.val(c)?);
                 }
             }
+            if let Some((sel, k)) = node.test {
+                let u = self.b.u32();
+                let s = self.pval(sel, u)?;
+                let kk = self.u32c(k);
+                let bool_t = self.b.bool();
+                cond = Some(self.emit(op::I_EQUAL, bool_t, &[s, kk]));
+            }
             self.copying = false;
+            self.renamed.clear();
             match node.merge {
                 Merge::None => {}
                 Merge::Selection(m) => self.void(op::SELECTION_MERGE, &[heads[&m], 0]),
@@ -535,7 +611,7 @@ impl<'a> Conv<'a> {
                 [] => self.void(op::UNREACHABLE, &[]),
                 [t] => self.void(op::BRANCH, &[heads[&t]]),
                 [t, f] => {
-                    let c = self.val(cond.ok_or("a two-way branch without its condition")?)?;
+                    let c = cond.ok_or("a two-way branch without its condition")?;
                     self.void(op::BRANCH_CONDITIONAL, &[c, heads[&t], heads[&f]]);
                 }
                 _ => return Err("a block with more than two successors".into()),
@@ -550,6 +626,7 @@ impl<'a> Conv<'a> {
         // The entry point, its modes, and the function.
         let model = match self.stage {
             Stage::Vertex => exec::VERTEX,
+            Stage::Geometry => exec::GEOMETRY,
             Stage::Pixel => exec::FRAGMENT,
             Stage::Compute => exec::GL_COMPUTE,
             Stage::Mesh => exec::MESH,
@@ -584,11 +661,46 @@ impl<'a> Conv<'a> {
                 self.b.execution_mode(main, exec::OUTPUT_PRIMITIVES, &[m.max_primitives]);
                 self.b.execution_mode(main, exec::OUTPUT_TRIANGLES, &[]);
             }
+            Stage::Geometry => {
+                let g = self.s.geometry.ok_or("a geometry program without its state")?;
+                self.b.execution_mode(main, exec::TRIANGLES, &[]);
+                self.b.execution_mode(main, exec::INVOCATIONS, &[1]);
+                self.b.execution_mode(main, exec::OUTPUT_TRIANGLE_STRIP, &[]);
+                self.b.execution_mode(main, exec::OUTPUT_VERTICES, &[g.max_vertices]);
+            }
             Stage::Vertex => {}
         }
         let f = std::mem::take(&mut self.f);
         self.b.function(&f);
         Ok(())
+    }
+
+    /// The id of a join's value (or a renamed read's) of type `ty`.
+    fn pval(&mut self, v: PVal, ty: u32) -> R<u32> {
+        Ok(match v {
+            PVal::Orig(v) => self.val(v)?,
+            PVal::Synth(s) => self.synth_id(s),
+            PVal::Undef => self.b.undef(ty),
+            PVal::Const(k) => self.u32c(k),
+        })
+    }
+
+    /// What a block's read of `v` takes from where it is defined: a heap handle's index (the
+    /// handle itself is no value; its use takes the index's id), nothing for a handle to a
+    /// binding, else `v`.
+    fn read_of(&self, v: V) -> Option<V> {
+        let mut v = v;
+        for _ in 0..8 {
+            let V::Inst(i) = v else { return Some(v) };
+            let Op::Call(_, args) = &self.m.insts[i as usize].op else { return Some(v) };
+            match args.first().and_then(|&a| self.m.int_value(a)) {
+                Some(218) if args.len() > 1 => return Some(args[1]),
+                Some(216) if args.len() > 1 => v = args[1],
+                Some(217) => return None,
+                _ => return Some(v),
+            }
+        }
+        Some(v)
     }
 
     fn synth_id(&mut self, s: usize) -> u32 {
@@ -877,6 +989,11 @@ impl<'a> Conv<'a> {
                     return Err("an input read past its element's first row".into());
                 }
                 let col = self.int_arg(a[2], "an input channel")? as u32;
+                if self.stage == Stage::Geometry {
+                    let k = self.int_arg(a[3], "an input vertex")? as u32;
+                    let r = self.load_geometry_input(id, col, k)?;
+                    put!(r)
+                }
                 let r = self.load_input(id, col)?;
                 put!(r)
             }
@@ -1086,7 +1203,8 @@ impl<'a> Conv<'a> {
                     o => return Err(format!("atomic operation {o}")),
                 };
                 let (sc, sem) = (self.u32c(mem::DEVICE), self.u32c(0));
-                put!(self.emit(opcode, u32t, &[ptr, sc, sem, x]))
+                let t = self.ty(ret)?;
+                put!(self.emit(opcode, t, &[ptr, sc, sem, x]))
             }
             // atomicCompareExchange(handle, c0, c1, c2, compare, new)
             79 => {
@@ -1094,7 +1212,24 @@ impl<'a> Conv<'a> {
                 let ptr = if self.is_texture(h) { self.texel_ptr(h, &a[1..4])? } else { self.raw_dword_ptr(h, a[1], None, "an atomic compare-exchange")? };
                 let (cmp, new) = (self.val(a[4])?, self.val(a[5])?);
                 let (sc, sem) = (self.u32c(mem::DEVICE), self.u32c(0));
-                put!(self.emit(op::ATOMIC_COMPARE_EXCHANGE, u32t, &[ptr, sc, sem, sem, new, cmp]))
+                let t = self.ty(ret)?;
+                put!(self.emit(op::ATOMIC_COMPARE_EXCHANGE, t, &[ptr, sc, sem, sem, new, cmp]))
+            }
+            // emitStream(stream), cutStream(stream), emitThenCutStream(stream): one stream.
+            97..=99 => {
+                if self.stage != Stage::Geometry {
+                    return Err(format!("dx.op.{dx} outside a geometry program"));
+                }
+                if self.int_arg(a[0], "a stream")? != 0 {
+                    return Err("a geometry stream other than 0".into());
+                }
+                if code != 98 {
+                    self.void(op::EMIT_VERTEX, &[]);
+                }
+                if code != 97 {
+                    self.void(op::END_PRIMITIVE, &[]);
+                }
+                Ok(())
             }
             // barrier(flags): 1 the group waits, 2 device memory, 4 group-visible device
             // memory, 8 group-shared memory.
@@ -1279,7 +1414,10 @@ impl<'a> Conv<'a> {
             }
             // createHandleFromHeap(index, sampler, nonuniform)
             218 => {
-                let index = self.val(a[0])?;
+                let index = a[0];
+                if !matches!(index, V::Inst(_) | V::Const(_)) {
+                    return Err("a heap index that is not a value".into());
+                }
                 let sampler = self.int_arg(a[1], "a heap kind")? != 0;
                 let nonuniform = self.int_arg(a[2], "a heap index's uniformity")? != 0;
                 self.handles.insert(v, Handle { res: Res::Heap { index, sampler, nonuniform }, props: None });
@@ -1437,17 +1575,18 @@ impl<'a> Conv<'a> {
     /// view read as a single 32-bit unsigned channel (R32_UINT), as the DXIL contract binds it.
     fn texel_ptr(&mut self, h: Handle, cs: &[V]) -> R<u32> {
         let Res::Heap { index, nonuniform, .. } = h.res else { unreachable!() };
+        let index = self.val(index)?;
         let props = h.props.ok_or("an atomic without the handle's properties")?;
         if props.0 & 0x1000 == 0 {
             return Err("an atomic on a texture that is not written".into());
         }
         let k = props.0 & 0xFF;
         let (dim, arrayed, ms, shape, n) = image_shape(k).ok_or("an atomic on an unknown texture kind")?;
-        match props.1 & 0xFF {
-            4 | 5 => {}
-            6 | 7 => return Err("a 64-bit texture atomic (an R64 storage image, Int64ImageEXT)".into()),
+        let wide = match props.1 & 0xFF {
+            4 | 5 => false,
+            6 | 7 => true,
             c => return Err(format!("a texture atomic of component type {c}")),
-        }
+        };
         if ms == 1 {
             return Err("an atomic on a multisampled texture".into());
         }
@@ -1459,9 +1598,18 @@ impl<'a> Conv<'a> {
             self.b.capability(cap::IMAGE_CUBE_ARRAY);
         }
         self.heap_caps(nonuniform, cap::STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING, cap::STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
-        // R32ui (33): an atomic's image names its format.
-        let img = self.b.ty(Type::Image(u, dim, 0, arrayed, 0, 2, 33));
-        let var = self.resource(set::VIEWS, binding::image_atomic(shape), 0, |c| {
+        // R32ui (33), R64ui (40): an atomic's image names its format.
+        let (texel_t, format, bind) = if wide {
+            self.b.extension("SPV_EXT_shader_image_int64");
+            self.b.capability(cap::INT64);
+            self.b.capability(cap::INT64_ATOMICS);
+            self.b.capability(cap::INT64_IMAGE_EXT);
+            (self.b.ty(Type::Int(64, false)), 40, binding::image_atomic64(shape))
+        } else {
+            (u, 33, binding::image_atomic(shape))
+        };
+        let img = self.b.ty(Type::Image(texel_t, dim, 0, arrayed, 0, 2, format));
+        let var = self.resource(set::VIEWS, bind, 0, |c| {
             let arr = c.b.ty(Type::RuntimeArray(img, None));
             (c.b.pointer(class::UNIFORM_CONSTANT, arr), class::UNIFORM_CONSTANT)
         });
@@ -1472,7 +1620,7 @@ impl<'a> Conv<'a> {
             self.b.decorate(p, deco::NON_UNIFORM, &[]);
         }
         let coords = self.coords(cs, n, u)?;
-        let tp = self.b.pointer(class::IMAGE, u);
+        let tp = self.b.pointer(class::IMAGE, texel_t);
         let zero = self.u32c(0);
         let texel = self.emit(op::IMAGE_TEXEL_POINTER, tp, &[p, coords, zero]);
         if nonuniform {
@@ -1551,6 +1699,7 @@ impl<'a> Conv<'a> {
                 (var, vec![zero, row])
             }
             Res::Heap { index, sampler: false, nonuniform } if h.props.is_some_and(|p| p.0 & 0xFF == kind::CBUFFER) => {
+                let index = self.val(index)?;
                 self.heap_caps(nonuniform, cap::UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING, cap::UNIFORM_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
                 let var = self.resource(set::VIEWS, binding::HEAP_CBV, 0, |c| {
                     let s = c.rows_block(4096);
@@ -1639,6 +1788,7 @@ impl<'a> Conv<'a> {
                 (var, vec![], false)
             }
             Res::Heap { index, sampler: false, nonuniform } => {
+                let index = self.val(index)?;
                 let props = h.props.ok_or("a heap buffer without its properties")?;
                 if !matches!(props.0 & 0xFF, kind::RAW_BUFFER | kind::STRUCTURED_BUFFER) {
                     return Err(format!("{what} through a heap resource of kind {}", props.0 & 0xFF));
@@ -1672,6 +1822,7 @@ impl<'a> Conv<'a> {
         let Res::Heap { index, sampler: false, nonuniform } = h.res else {
             return Err(format!("an image through {:?}", h.res));
         };
+        let index = self.val(index)?;
         let props = h.props.ok_or("an image without its properties")?;
         let k = props.0 & 0xFF;
         let uav = props.0 & 0x1000 != 0;
@@ -1738,6 +1889,7 @@ impl<'a> Conv<'a> {
                 Ok(self.emit(op::LOAD, st, &[var]))
             }
             Res::Heap { index, sampler: true, nonuniform } => {
+                let index = self.val(index)?;
                 self.heap_caps(nonuniform, cap::SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING, cap::SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
                 let var = self.resource(set::SAMPLERS, 0, 0, |c| {
                     let arr = c.b.ty(Type::RuntimeArray(st, None));
@@ -1845,18 +1997,15 @@ impl<'a> Conv<'a> {
         let mut vals = Vec::new();
         let mut dref = None;
         let tail = &a[9..];
-        let clamp_unused = |c: &Self, x: V| c.is_undef(x);
+        // The level clamp (Direct3D's `clamp` argument): MinLod, after the other operands.
+        let mut clamp = None;
         let opcode = match code {
             60 => {
-                if !clamp_unused(self, tail[0]) {
-                    return Err("a sample with a level clamp".into());
-                }
+                clamp = Some(tail[0]);
                 op::IMAGE_SAMPLE_IMPLICIT_LOD
             }
             61 => {
-                if !clamp_unused(self, tail[1]) {
-                    return Err("a sample with a level clamp".into());
-                }
+                clamp = Some(tail[1]);
                 mask |= 1;
                 vals.push(self.val(tail[0])?);
                 op::IMAGE_SAMPLE_IMPLICIT_LOD
@@ -1872,9 +2021,7 @@ impl<'a> Conv<'a> {
                     kind::TEXTURE_3D | kind::TEXTURE_CUBE | kind::TEXTURE_CUBE_ARRAY => 3,
                     _ => 2,
                 };
-                if !clamp_unused(self, tail[6]) {
-                    return Err("a sample with a level clamp".into());
-                }
+                clamp = Some(tail[6]);
                 mask |= 4;
                 let dx = self.coords(&tail[0..3], m, f32t)?;
                 let dy = self.coords(&tail[3..6], m, f32t)?;
@@ -1882,9 +2029,7 @@ impl<'a> Conv<'a> {
                 op::IMAGE_SAMPLE_EXPLICIT_LOD
             }
             64 => {
-                if !clamp_unused(self, tail[1]) {
-                    return Err("a sample with a level clamp".into());
-                }
+                clamp = Some(tail[1]);
                 dref = Some(self.val(tail[0])?);
                 op::IMAGE_SAMPLE_DREF_IMPLICIT_LOD
             }
@@ -1900,6 +2045,13 @@ impl<'a> Conv<'a> {
             mask |= 8;
             vals.push(o);
             self.b.capability(cap::IMAGE_GATHER_EXTENDED);
+        }
+        if let Some(c) = clamp
+            && !self.is_undef(c)
+        {
+            mask |= 0x80;
+            vals.push(self.val(c)?);
+            self.b.capability(cap::MIN_LOD);
         }
         let mut ops = vec![si, coords];
         ops.extend(dref);
@@ -2308,6 +2460,69 @@ impl<'a> Conv<'a> {
         Ok(Io { var, scalar, signed, cols, array: true, read: Read::Plain })
     }
 
+    /// Channel `col` of vertex `k` (of the three) of a geometry program's input: an arbitrary
+    /// element an array at its location, the position the `gl_in[]` block's.
+    fn load_geometry_input(&mut self, id: usize, col: u32, k: u32) -> R<u32> {
+        let e = self.s.inputs.get(id).cloned().ok_or("an input element the signature does not have")?;
+        let f32t = self.b.f32();
+        let three = self.u32c(3);
+        let io = match self.inputs.get(&id) {
+            Some(io) => *io,
+            None => {
+                let io = match e.kind {
+                    0 => {
+                        let row = e.row.ok_or("an arbitrary input without a register")?;
+                        let (scalar, signed) = self.element_scalar(&e)?;
+                        let cols = u32::from(e.cols.max(1));
+                        let ty = if cols == 1 { scalar } else { self.b.vector(scalar, cols) };
+                        let arr = self.b.ty(Type::Array(ty, three, None));
+                        let ptr = self.b.pointer(class::INPUT, arr);
+                        let var = self.b.variable(ptr, class::INPUT, None);
+                        self.b.decorate(var, deco::LOCATION, &[row]);
+                        if e.col != 0 {
+                            self.b.decorate(var, deco::COMPONENT, &[u32::from(e.col)]);
+                        }
+                        self.b.name(var, &format!("in.{}{}", e.name, e.index));
+                        self.interface.push(var);
+                        Io { var, scalar, signed, cols, array: true, read: Read::Plain }
+                    }
+                    3 => {
+                        let v4 = self.b.vector(f32t, 4);
+                        let block = self.b.structure(&[v4]);
+                        self.b.decorate(block, deco::BLOCK, &[]);
+                        self.b.member_decorate(block, 0, deco::BUILT_IN, &[builtin::POSITION]);
+                        let arr = self.b.ty(Type::Array(block, three, None));
+                        let ptr = self.b.pointer(class::INPUT, arr);
+                        let var = self.b.variable(ptr, class::INPUT, None);
+                        self.b.name(var, "gl_in");
+                        self.interface.push(var);
+                        Io { var, scalar: f32t, signed: false, cols: 4, array: true, read: Read::FragCoord }
+                    }
+                    k => return Err(format!("a geometry input of system value {k} ({})", e.name)),
+                };
+                self.inputs.insert(id, io);
+                io
+            }
+        };
+        if col >= io.cols || k > 2 {
+            return Err("a geometry input read past its element".into());
+        }
+        let p = self.b.pointer(class::INPUT, io.scalar);
+        let kk = self.u32c(k);
+        let c = self.u32c(col);
+        let ptr = if io.read == Read::FragCoord {
+            let member = self.u32c(0);
+            self.emit(op::ACCESS_CHAIN, p, &[io.var, kk, member, c])
+        } else if io.cols == 1 {
+            self.emit(op::ACCESS_CHAIN, p, &[io.var, kk])
+        } else {
+            self.emit(op::ACCESS_CHAIN, p, &[io.var, kk, c])
+        };
+        let x = self.emit(op::LOAD, io.scalar, &[ptr]);
+        let u32t = self.b.u32();
+        Ok(if io.signed { self.emit(op::BITCAST, u32t, &[x]) } else { x })
+    }
+
     /// Channel `col` of vertex `k` of a per-vertex pixel input.
     fn load_vertex_input(&mut self, id: usize, col: u32, k: u32) -> R<u32> {
         if !self.per_vertex.contains(&id) {
@@ -2369,20 +2584,46 @@ impl<'a> Conv<'a> {
                         self.interface.push(var);
                         Io { var, scalar, signed, cols, array: true, read: Read::Plain }
                     }
-                    (false, 3) => {
-                        // The position in a per-vertex block, as GLSL's gl_MeshVerticesEXT[]
-                        // (the form drivers expect; llvmpipe draws nothing from a bare array).
-                        let v4 = self.b.vector(f32t, 4);
-                        let block = self.b.structure(&[v4]);
-                        self.b.decorate(block, deco::BLOCK, &[]);
-                        self.b.member_decorate(block, 0, deco::BUILT_IN, &[builtin::POSITION]);
-                        let arr = self.b.ty(Type::Array(block, n, None));
-                        let ptr = self.b.pointer(class::OUTPUT, arr);
-                        let var = self.b.variable(ptr, class::OUTPUT, None);
-                        self.b.name(var, "gl_MeshVerticesEXT");
-                        self.interface.push(var);
-                        self.mesh_position = Some(var);
-                        Io { var, scalar: f32t, signed: false, cols: 4, array: true, read: Read::Plain }
+                    (false, 3 | 6 | 7) => {
+                        // The position (and the clip and cull distances) in a per-vertex
+                        // block, as GLSL's gl_MeshVerticesEXT[] (the form drivers expect;
+                        // llvmpipe draws nothing from a bare array).
+                        let var = match self.mesh_position {
+                            Some(var) => var,
+                            None => {
+                                let v4 = self.b.vector(f32t, 4);
+                                let mut members = vec![v4];
+                                let mut built = vec![builtin::POSITION];
+                                for (kind, b, c) in [(6, builtin::CLIP_DISTANCE, cap::CLIP_DISTANCE), (7, builtin::CULL_DISTANCE, cap::CULL_DISTANCE)] {
+                                    let total = distance_slot(&self.s.outputs, kind, u32::MAX).1;
+                                    if total > 0 {
+                                        self.b.capability(c);
+                                        let len = self.u32c(total);
+                                        members.push(self.b.ty(Type::Array(f32t, len, None)));
+                                        built.push(b);
+                                    }
+                                }
+                                let block = self.b.structure(&members);
+                                self.b.decorate(block, deco::BLOCK, &[]);
+                                for (k, &b) in built.iter().enumerate() {
+                                    self.b.member_decorate(block, k as u32, deco::BUILT_IN, &[b]);
+                                }
+                                let arr = self.b.ty(Type::Array(block, n, None));
+                                let ptr = self.b.pointer(class::OUTPUT, arr);
+                                let var = self.b.variable(ptr, class::OUTPUT, None);
+                                self.b.name(var, "gl_MeshVerticesEXT");
+                                self.interface.push(var);
+                                self.mesh_position = Some(var);
+                                var
+                            }
+                        };
+                        if e.kind != 3 {
+                            let member = 1 + u32::from(e.kind == 7 && distance_slot(&self.s.outputs, 6, u32::MAX).1 > 0);
+                            let (base, _) = distance_slot(&self.s.outputs, e.kind, e.index);
+                            self.distance_at.insert(key, (member, base));
+                        }
+                        let cols = if e.kind == 3 { 4 } else { u32::from(e.cols.max(1)) };
+                        Io { var, scalar: f32t, signed: false, cols, array: true, read: Read::Plain }
                     }
                     (p, k) => return Err(format!("a mesh {} output of system value {k} ({})", if p { "primitive" } else { "vertex" }, e.name)),
                 };
@@ -2398,7 +2639,8 @@ impl<'a> Conv<'a> {
         let value = if is_f == float && !io.signed { x } else { self.emit(op::BITCAST, io.scalar, &[x]) };
         let ptr_t = self.b.pointer(class::OUTPUT, io.scalar);
         let p = if self.mesh_position == Some(io.var) {
-            let (member, k) = (self.u32c(0), self.u32c(col));
+            let (member, base) = self.distance_at.get(&key).copied().unwrap_or((0, 0));
+            let (member, k) = (self.u32c(member), self.u32c(base + col));
             self.emit(op::ACCESS_CHAIN, ptr_t, &[io.var, at, member, k])
         } else if io.cols == 1 {
             self.emit(op::ACCESS_CHAIN, ptr_t, &[io.var, at])
@@ -2417,7 +2659,9 @@ impl<'a> Conv<'a> {
             None => {
                 let f32t = self.b.f32();
                 let u32t = self.b.u32();
-                let io = match (self.stage, e.kind) {
+                // A geometry program's outputs are a vertex program's.
+                let stage = if self.stage == Stage::Geometry { Stage::Vertex } else { self.stage };
+                let io = match (stage, e.kind) {
                     (Stage::Vertex, 0) => {
                         let row = e.row.ok_or("an arbitrary output without a register")?;
                         self.located(class::OUTPUT, &e, row)?
@@ -2427,6 +2671,18 @@ impl<'a> Conv<'a> {
                         let v4 = self.b.vector(f32t, 4);
                         let var = self.builtin_out(builtin::POSITION, v4);
                         Io { var, scalar: f32t, signed: false, cols: 4, array: false, read: Read::Plain }
+                    }
+                    (Stage::Vertex, 6 | 7) => {
+                        // One float array per kind: the elements in semantic-index order, each
+                        // its channels (as Direct3D numbers the distances).
+                        let (b, c) = if e.kind == 6 { (builtin::CLIP_DISTANCE, cap::CLIP_DISTANCE) } else { (builtin::CULL_DISTANCE, cap::CULL_DISTANCE) };
+                        self.b.capability(c);
+                        let (base, total) = distance_slot(&self.s.outputs, e.kind, e.index);
+                        let len = self.u32c(total);
+                        let arr = self.b.ty(Type::Array(f32t, len, None));
+                        let var = self.builtin_out(b, arr);
+                        self.distance_at.insert(id, (0, base));
+                        Io { var, scalar: f32t, signed: false, cols: u32::from(e.cols.max(1)), array: true, read: Read::Plain }
                     }
                     (Stage::Vertex, 4 | 5) => {
                         let (b, c) = if e.kind == 4 { (builtin::LAYER, cap::SHADER_LAYER) } else { (builtin::VIEWPORT_INDEX, cap::SHADER_VIEWPORT_INDEX) };
@@ -2472,7 +2728,8 @@ impl<'a> Conv<'a> {
         let value = if is_f == float && !io.signed { x } else { self.emit(op::BITCAST, io.scalar, &[x]) };
         let ptr_t = self.b.pointer(class::OUTPUT, io.scalar);
         if io.array {
-            let z = self.u32c(0);
+            let at = self.distance_at.get(&id).map_or(0, |&(_, base)| base + col);
+            let z = self.u32c(at);
             let p = self.emit(op::ACCESS_CHAIN, ptr_t, &[io.var, z]);
             self.void(op::STORE, &[p, value]);
         } else if io.cols == 1 {
