@@ -213,3 +213,41 @@ submission; indirect arguments marked HUGE; the call-trace dumps; the per-second
 2. The same with ray tracing: depends on hardware tracing working, which nothing has shown.
 3. 60 fps, native 4K and raised quality: follow from headroom; on a 3080 not all at once.
 4. Ultrawide: research, not a promise.
+
+## Addendum: PC features (approved by the owner, 2026-11-29; agreed between the orchestrator and the side session "Open-world game PC architecture")
+The owner chose the game's own engine (this plan unchanged) over a rebuilt exe, and told the orchestrator (2026-11-29):
+"Prioritize what open world game PC architecture is sending you ... make sure it's applied accurately. And use that
+as a go forward." The agreed text, as that session sent it:
+
+**NOW, files only, from the side session:**
+- (E) a census of processor-specific instructions in the exe, by extension with counts, guarded and unguarded sites
+  apart;
+- (C) a census of which of the game's own settings this build honours, as rows for PORT-CATALOG.md sections 3 to 6.
+  Until the catalog is on disk the rows go in `scratch\port\lanes\pc-r1-handback.md` and lane S takes them from there.
+- Its exe readings stay "inferred" until the orchestrator checks them. Its scripts run at idle priority, never while
+  `scratch\port\CARD-RUN` exists. No worktree or branch yet.
+
+**AFTER P1, code hand-backs under RULES.md (the gate included):**
+- the input layer in sys (the keys file and input.rs record/play kept working);
+- then streaming (read what lane W already meters before adding any timer);
+- presets through the game's settings object only, and only as the orchestrator assigns it;
+- the fence wait replaced whole for Intel processors.
+
+**AFTER P2:** frame rate above 30 (the game's rate setting, the tearing flag at swap-chain creation, the
+frames-in-flight bound kept).
+
+**Two asks carried with it, and their state:**
+1. Before the input layer is written: what the game passes at every GameInput call site (reading kinds, the out
+   shape, the result codes it tests), one contract row per slot; it also settles whether the game asks for keyboard
+   readings. ACCEPTED: the side session reads it from files and hands it back as inferred (pc-r1-handback.md); lane I1
+   checks the rows when the input layer is scheduled.
+2. One run with a write watch on the heap-size words (who writes them, and when relative to device setup); until then
+   presets cannot be promised to size the view table or the arena. ACCEPTED, then AMENDED the same hour: lane S
+   corrected its opinion (marked verified by it): the heap-size words are part of the same settings object (a copy of
+   0x1e8 bytes at start puts them at settings +0x154 to +0x18c), so there is one route, not two, and no write-watch run
+   is needed. What must be read first is what fills that object between its defaults and the copy; a call-hook at
+   that copy logging those offsets shows the values. Lane S owes the orchestrator the exact line; the orchestrator
+   verifies the site and makes the run.
+
+On `VICTORY_INPUT=pc`: no run until the side session has read how sys switches on it (the keys file lives in the old
+input object).

@@ -13,3 +13,10 @@ gfx_gate_written 0x267829d 5 ced7ae669f42c656 call-hook  # X-442: the flush job'
 gfx_chunk_retire_a 0x1f61d8 5 bb339634756bbb2c call-hook gfx_chunk_retired  # X-715, X-251: FUN_1401f6130's call of FUN_141f75eb0
 gfx_chunk_retire_b 0x2a4478 5 3f648c075f455aa0 call-hook gfx_chunk_retired  # X-715, X-251: FUN_1402a42d0's call of FUN_1424749d0
 gfx_chunk_retire_c 0x607680 5 bc74b1ce0804b408 call-hook gfx_chunk_retired  # X-715, X-251: FUN_140607530's call of FUN_1424749d0
+# The output at most N lines (owner's decision D1, 2026-11-29: 1440p for now, the render kept at 2560x1440). Lane I1
+# r3l; the three sites verified by the orchestrator against the exe (bytes and hashes computed from the file):
+# 0x1e0fb69: mov al,[rdi+0x1E8]; mov [rsi+0x13C],al (12 bytes); 0x2478130: the output size's 16-byte writer
+# (mov [14A9438CC],ecx; mov [14A9438D0],edx; ret); 0x28f1e78: mov dword ptr [rcx+0x90],0x3F2AAAAB (the 2/3 scale).
+gfx_output_option 0x1e0fb69 12 ba1dc1752f8da660 inline-call gfx_output_option rdi rsi  # X-727
+gfx_output_size 0x2478130 16 1e7e7ab8964ea650 jmp  # X-727: the output size's one writer after start
+gfx_output_scale 0x28f1e78 10 3333fac98df70893 inline-call gfx_output_scale rcx  # X-728

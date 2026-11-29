@@ -1,3 +1,5 @@
 # gfx.sites.txt: game addresses gfx reads at run time (game-derived; outside the tree).
 # One per line: <name> <address> # <ledger id>: <what>
 fence_table 0x1468929d0 # X-256 (lane W r3e): per queue byte, an entry whose +0x10 is that queue's game fence (the pop's completion test reads it)
+output_size 0x14a9438cc # X-727: the output size, width then height (gfx_output_size writes it; gfx_output_scale reads the height)
+view_ring_chunk 0x14a943910 # X-715 (lane I2 F32): u32 the view ring's chunk bytes, then u32 its chunk count (copied from the settings block +0x158: 0x20000, 0xD8)

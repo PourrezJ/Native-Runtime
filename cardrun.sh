@@ -30,7 +30,10 @@ for a in "$@"; do case "$a" in GAME_ARGS=*) GAME_ARGS="${a#GAME_ARGS=}";; esac; 
 echo "orchestrator $run $(date +%H:%M:%S)" > "$F"
 cd "$N" || exit 1
 echo "main $(git log --oneline -1 main | cut -c1-70)"
-cargo build --profile diag -p app --offline 2>&1 | tail -1
+# (runs 37 and 38: orch did not compile, the build's failure was one unread line, and the run used the exe of an
+# older build.) A run is made only from a build that finished.
+B=$(cargo build --profile diag -p app --offline 2>&1 | tail -4); echo "$B" | tail -1
+echo "$B" | grep -q "Finished" || { echo "THE BUILD FAILED: no run is made"; echo "$B"; rm -f "$F" "$P/TRAIN-PAUSE"; exit 1; }
 cp -f target/diag/victory-native.exe target/diag/victory-native-run.exe
 rm -f "$L/$run.presentmon.csv"
 # No process filter: without elevation PresentMon cannot target a process by name; the summary filters rows.
