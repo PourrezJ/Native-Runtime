@@ -22,12 +22,13 @@
 //! Direct3D state or barrier layout is turned into a Vulkan layout by a rule with no memory
 //! (`layout_of_state`, `layout_of`):
 //! - RENDER_TARGET is COLOR_ATTACHMENT_OPTIMAL, DEPTH_WRITE (DEPTH_STENCIL_WRITE) is
-//!   DEPTH_STENCIL_ATTACHMENT_OPTIMAL, DEPTH_READ (DEPTH_STENCIL_READ) is
-//!   DEPTH_STENCIL_READ_ONLY_OPTIMAL, UNDEFINED is UNDEFINED;
+//!   DEPTH_STENCIL_ATTACHMENT_OPTIMAL, UNDEFINED is UNDEFINED;
 //! - every other one (common, present, the copy and resolve ones, the shader-resource ones,
-//!   generic read, unordered access) is GENERAL, the one Vulkan layout that allows all the
-//!   uses Direct3D allows a texture in several of those at once (a copy from a texture in
-//!   COMMON or GENERIC_READ or COPY_SOURCE must name one layout for all three).
+//!   generic read, unordered access, and DEPTH_READ / DEPTH_STENCIL_READ) is GENERAL, the one
+//!   Vulkan layout that allows all the uses Direct3D allows a texture in several of those at
+//!   once (a copy from a texture in COMMON or GENERIC_READ or COPY_SOURCE must name one layout
+//!   for all three; a depth texture in DEPTH_READ is read by programs and as a read-only
+//!   depth target at once, and a program's view of a picture names GENERAL, `crate::views`).
 //! So a copy names GENERAL, a clear of a render target finds it in COLOR_ATTACHMENT_OPTIMAL
 //! and a clear of depth in DEPTH_STENCIL_ATTACHMENT_OPTIMAL, since Direct3D asks those states
 //! of the caller. A new texture is taken from Vulkan's UNDEFINED to its first layout by a
@@ -38,13 +39,19 @@
 //!
 //! A list's state calls (descriptor heaps, root signatures and arguments, the pipeline,
 //! viewports, scissors, input assembly, targets, blend factor, stencil reference, depth bounds,
-//! shading rate, markers) are kept in the list as given (`State`): nothing reads them yet, since what would
-//! (draws and dispatches) needs pipelines. Queries are recorded over Vulkan query pools
-//! (`crate::queries`).
+//! shading rate, markers) are kept in the list as given (`State`), and given to Vulkan at the
+//! next draw or dispatch that needs them (`draw.rs`: the pipeline, the heaps' sets, the root's
+//! constants and views pushed, the dynamic state, the vertex and index buffers, and the
+//! rendering scope of the targets). A rendering scope (dynamic rendering) is begun at a draw
+//! and ended by the first command that cannot be inside one (any other command of the list,
+//! a change of targets, Close). Queries are recorded over Vulkan query pools
+//! (`crate::queries`). The root's constants are written by the list into memory of its
+//! allocator's (`Upload`), which the allocator's Reset takes back, as Direct3D lets a list's
+//! memory be reused once the allocator is reset.
 //!
-//! NOT YET WRITTEN, each said where it would be: bundles; draws, dispatches, pipelines (their
-//! list calls do nothing and say so once); a clear of rectangles of a view rather than the
-//! whole of it; a copy whose buffer rows are not whole texels.
+//! NOT YET WRITTEN, each said where it would be: bundles; a clear of rectangles of a
+//! depth-stencil view; a copy whose buffer rows are not whole texels; shading rates; command
+//! signatures that change root arguments or buffers in ExecuteIndirect.
 
 use crate::core::{Error, Result};
 use crate::formats::Numbers;
@@ -55,6 +62,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use vk::ash::vk as raw;
+
+mod draw;
+pub(crate) use draw::Draw;
 
 /// DXGI's word for a device the card has dropped.
 const DXGI_ERROR_DEVICE_REMOVED: crate::core::HRESULT = crate::core::HRESULT(0x887A_0005u32 as i32);
@@ -83,8 +93,6 @@ pub(crate) fn layout_of_state(state: D3D12_RESOURCE_STATES) -> raw::ImageLayout 
         raw::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
     } else if state.0 & D3D12_RESOURCE_STATE_DEPTH_WRITE.0 != 0 {
         raw::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-    } else if state.0 & D3D12_RESOURCE_STATE_DEPTH_READ.0 != 0 {
-        raw::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
     } else {
         raw::ImageLayout::GENERAL
     }
@@ -96,7 +104,6 @@ pub(crate) fn layout_of(layout: D3D12_BARRIER_LAYOUT) -> raw::ImageLayout {
         D3D12_BARRIER_LAYOUT_UNDEFINED => raw::ImageLayout::UNDEFINED,
         D3D12_BARRIER_LAYOUT_RENDER_TARGET => raw::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE => raw::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ => raw::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
         _ => raw::ImageLayout::GENERAL,
     }
 }
@@ -517,17 +524,92 @@ struct Pool {
     recording: u32,
 }
 
-/// A command allocator: a Vulkan command pool and its command buffers.
+/// A command allocator: a Vulkan command pool and its command buffers, and the memory its
+/// lists write the root's constants into (`Upload`).
 pub(crate) struct Allocator {
     card: Arc<vk::Card>,
     pool: Mutex<Pool>,
+    upload: Mutex<Upload>,
 }
+
+/// Memory the processor writes and the card reads, given out in order and all taken back at
+/// the allocator's Reset: blocks of `CHUNK` bytes (or one as large as a bigger ask), each a
+/// buffer mapped for its life.
+#[derive(Default)]
+struct Upload {
+    chunks: Vec<Chunk>,
+    /// The block in use and the bytes of it given out.
+    current: usize,
+    used: u64,
+}
+
+struct Chunk {
+    buffer: raw::Buffer,
+    memory: raw::DeviceMemory,
+    ty: u32,
+    size: u64,
+    at: *mut u8,
+}
+unsafe impl Send for Chunk {}
+
+const CHUNK: u64 = 1 << 20;
+/// The line each piece of upload memory starts on (Vulkan's offsets of uniform buffers are on
+/// at most 256 bytes' line).
+const UPLOAD_LINE: u64 = 256;
 
 impl Allocator {
     pub(crate) fn new() -> Result<Allocator> {
         let card = engine()?.card.clone();
         let pool = unsafe { card.device.create_command_pool(&raw::CommandPoolCreateInfo::default().queue_family_index(card.family), None) }.map_err(|e| crate::card::failed(format!("vk: a command pool: {e:?}")))?;
-        Ok(Allocator { card, pool: Mutex::new(Pool { pool, free: Vec::new(), used: Vec::new(), recording: 0 }) })
+        Ok(Allocator { card, pool: Mutex::new(Pool { pool, free: Vec::new(), used: Vec::new(), recording: 0 }), upload: Mutex::new(Upload::default()) })
+    }
+
+    /// `bytes` written into the allocator's upload memory: the buffer and offset where they are.
+    pub(crate) fn upload(&self, bytes: &[u8]) -> Result<(raw::Buffer, u64)> {
+        let mut u = locked(&self.upload);
+        let need = (bytes.len() as u64).max(1);
+        loop {
+            if let Some((size, buffer, base)) = u.chunks.get(u.current).map(|c| (c.size, c.buffer, c.at)) {
+                let at = u.used.next_multiple_of(UPLOAD_LINE);
+                if at + need <= size {
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(at as usize), bytes.len()) };
+                    u.used = at + need;
+                    return Ok((buffer, at));
+                }
+                if u.current + 1 < u.chunks.len() && u.chunks[u.current + 1].size >= need {
+                    u.current += 1;
+                    u.used = 0;
+                    continue;
+                }
+            }
+            // A new block, after the last.
+            let size = need.max(CHUNK).next_multiple_of(UPLOAD_LINE);
+            let card = &self.card;
+            let ty = card.memory_type_for(vk::Place::System).ok_or_else(|| Error::new(E_FAIL, "the card has no memory the processor writes"))?;
+            let (buffer, needs) = card.buffer(size, false).map_err(crate::card::failed)?;
+            let memory = match card.allocate_type(ty, needs.size) {
+                Ok(m) => m,
+                Err(e) => {
+                    unsafe { card.device.destroy_buffer(buffer, None) };
+                    return Err(crate::card::failed(e));
+                }
+            };
+            let at = unsafe { card.device.bind_buffer_memory(buffer, memory, 0) }.map_err(|e| format!("vk: an upload block's place: {e:?}")).and_then(|()| card.map(memory));
+            let at = match at {
+                Ok(a) => a as *mut u8,
+                Err(e) => {
+                    unsafe {
+                        card.device.destroy_buffer(buffer, None);
+                        card.free(memory, ty, needs.size);
+                    }
+                    return Err(crate::card::failed(e));
+                }
+            };
+            let end = u.chunks.len();
+            u.chunks.push(Chunk { buffer, memory, ty, size: needs.size, at });
+            u.current = end;
+            u.used = 0;
+        }
     }
 
     /// Reset: every command buffer of the pool is empty and free again. E_FAIL while a list
@@ -540,6 +622,8 @@ impl Allocator {
         unsafe { self.card.device.reset_command_pool(p.pool, raw::CommandPoolResetFlags::empty()) }.map_err(|e| crate::card::failed(format!("vk: a command pool's reset: {e:?}")))?;
         let used = std::mem::take(&mut p.used);
         p.free.extend(used);
+        let mut u = locked(&self.upload);
+        (u.current, u.used) = (0, 0);
         Ok(())
     }
 
@@ -565,6 +649,13 @@ impl Drop for Allocator {
     fn drop(&mut self) {
         let p = self.pool.get_mut().unwrap_or_else(|e| e.into_inner());
         unsafe { self.card.device.destroy_command_pool(p.pool, None) };
+        for c in self.upload.get_mut().unwrap_or_else(|e| e.into_inner()).chunks.drain(..) {
+            unsafe {
+                self.card.unmap(c.memory);
+                self.card.device.destroy_buffer(c.buffer, None);
+                self.card.free(c.memory, c.ty, c.size);
+            }
+        }
     }
 }
 
@@ -575,6 +666,8 @@ struct Recording {
     open: bool,
     /// What the list's state calls set since its creation or last reset.
     bound: State,
+    /// What of it has been given to Vulkan, and the rendering scope begun (`draw.rs`).
+    applied: draw::Applied,
 }
 
 /// A command list: what it records goes into a command buffer of its allocator.
@@ -698,7 +791,7 @@ impl List {
     pub(crate) fn new(allocator: ID3D12CommandAllocator, initial: Option<ID3D12PipelineState>) -> Result<List> {
         let card = engine()?.card.clone();
         let cb = pool_of(&allocator)?.begin()?;
-        Ok(List { card, state: Mutex::new(Recording { allocator: Some(allocator), cb, open: true, bound: State { pipeline: initial, ..Default::default() } }) })
+        Ok(List { card, state: Mutex::new(Recording { allocator: Some(allocator), cb, open: true, bound: State { pipeline: initial, ..Default::default() }, applied: Default::default() }) })
     }
 
     /// What the list's state calls have set (a copy). Read by this crate's tests until draws
@@ -838,6 +931,7 @@ impl List {
         if !r.open {
             return Err(Error::new(E_FAIL, "ID3D12GraphicsCommandList::Close: the list is closed already"));
         }
+        draw::end_rendering(&self.card, &mut r);
         r.open = false;
         if let Some(a) = r.allocator.take() {
             if let Ok(p) = pool_of(&a) {
@@ -860,13 +954,16 @@ impl List {
         r.open = true;
         // A list starts its recording anew with nothing set, as Direct3D's does, but the pipeline given.
         r.bound = State { pipeline: initial, ..Default::default() };
+        r.applied = Default::default();
         Ok(())
     }
 
-    /// The open list's command buffer given to `record`; a closed list records nothing.
+    /// The open list's command buffer given to `record`, outside any rendering scope (one
+    /// begun is ended first); a closed list records nothing.
     pub(crate) fn record(&self, record: impl FnOnce(&vk::Card, raw::CommandBuffer)) {
-        let r = locked(&self.state);
+        let mut r = locked(&self.state);
         if r.open {
+            draw::end_rendering(&self.card, &mut r);
             record(&self.card, r.cb);
         }
     }
@@ -1028,6 +1125,30 @@ impl List {
             }
             _ => eprintln!("facade: CopyResource between resources that are not two buffers or two textures on the card: nothing is copied"),
         }
+    }
+
+    /// ResolveSubresource: a multisampled subresource resolved into one of one sample
+    /// (vkCmdResolveImage), both in the layout Direct3D's resolve states give them (GENERAL).
+    /// The format given must be the two's (a resolve in another format, which Direct3D allows
+    /// for typeless textures, is not written and is said).
+    pub(crate) fn resolve(&self, dst: &ID3D12Resource, dst_sub: u32, src: &ID3D12Resource, src_sub: u32, format: crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
+        let (Some(d), Some(s)) = (dst.texture(), src.texture()) else {
+            return eprintln!("facade: ResolveSubresource between resources that are not two textures: nothing is resolved");
+        };
+        let layers = |t: &crate::card::Texture, index: u32| {
+            let (level, layer, plane) = crate::formats::subresource(t.desc(), index)?;
+            Some((raw::ImageSubresourceLayers { aspect_mask: t.plane(plane)?, mip_level: level, base_array_layer: layer, layer_count: 1 }, t.extent(level)))
+        };
+        let (Some((dl, _)), Some((sl, extent))) = (layers(d, dst_sub), layers(s, src_sub)) else {
+            return eprintln!("facade: ResolveSubresource names a subresource a texture has not: nothing is resolved");
+        };
+        if let Some(i) = crate::formats::info(format) {
+            if i.vk != d.format() || i.vk != s.format() {
+                return owed!("ID3D12GraphicsCommandList::ResolveSubresource in a format other than the two textures'");
+            }
+        }
+        let region = raw::ImageResolve { src_subresource: sl, src_offset: raw::Offset3D::default(), dst_subresource: dl, dst_offset: raw::Offset3D::default(), extent };
+        self.record(|card, cb| unsafe { card.device.cmd_resolve_image(cb, s.image(), raw::ImageLayout::GENERAL, d.image(), raw::ImageLayout::GENERAL, &[region]) });
     }
 
     /// ClearRenderTargetView: the view's level and layers set to a colour. Direct3D asks the

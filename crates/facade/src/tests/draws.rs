@@ -1,0 +1,663 @@
+//! Pipelines, draws and dispatches through the bindings' own names, on the process's card:
+//! hand-written SPIR-V programs in the translator's binding contract (`crate::spirv`), drawn
+//! and dispatched through Direct3D's calls, their results read back to the byte.
+
+use super::graphics::{heap_of, slot, texture, texture_of, transition, Rig};
+use super::*;
+use crate::spirv::words::Asm;
+use crate::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use std::mem::ManuallyDrop;
+
+// SPIR-V's numbers used below.
+const CAPABILITY: u32 = 17;
+const MEMORY_MODEL: u32 = 14;
+const ENTRY_POINT: u32 = 15;
+const EXECUTION_MODE: u32 = 16;
+const NAME: u32 = 5;
+const DECORATE: u32 = 71;
+const MEMBER_DECORATE: u32 = 72;
+const TYPE_VOID: u32 = 19;
+const TYPE_INT: u32 = 21;
+const TYPE_FLOAT: u32 = 22;
+const TYPE_VECTOR: u32 = 23;
+const TYPE_IMAGE: u32 = 25;
+const TYPE_SAMPLER: u32 = 26;
+const TYPE_SAMPLED_IMAGE: u32 = 27;
+const TYPE_ARRAY: u32 = 28;
+const TYPE_RUNTIME_ARRAY: u32 = 29;
+const TYPE_STRUCT: u32 = 30;
+const TYPE_POINTER: u32 = 32;
+const TYPE_FUNCTION: u32 = 33;
+const CONSTANT: u32 = 43;
+const CONSTANT_COMPOSITE: u32 = 44;
+const FUNCTION: u32 = 54;
+const FUNCTION_END: u32 = 56;
+const VARIABLE: u32 = 59;
+const LOAD: u32 = 61;
+const STORE: u32 = 62;
+const ACCESS_CHAIN: u32 = 65;
+const COMPOSITE_CONSTRUCT: u32 = 80;
+const COMPOSITE_EXTRACT: u32 = 81;
+const SAMPLED_IMAGE: u32 = 86;
+const IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88;
+const CONVERT_F_TO_U: u32 = 109;
+const BITCAST: u32 = 124;
+const IADD: u32 = 128;
+const FMUL: u32 = 133;
+const LABEL: u32 = 248;
+const RETURN: u32 = 253;
+// Decorations, storage classes.
+const BLOCK: u32 = 2;
+const ARRAY_STRIDE: u32 = 6;
+const BUILTIN: u32 = 11;
+const NON_WRITABLE: u32 = 24;
+const LOCATION: u32 = 30;
+const BINDING: u32 = 33;
+const SET: u32 = 34;
+const OFFSET: u32 = 35;
+const INPUT: u32 = 1;
+const UNIFORM: u32 = 2;
+const OUTPUT: u32 = 3;
+const UNIFORM_CONSTANT: u32 = 0;
+const STORAGE_BUFFER: u32 = 12;
+
+/// The vertex program: `in.POSITION0` (location 0) as the position, `in.COLOR0` (location 1)
+/// written to `out.COLOR0` at location 5.
+fn vertex_program() -> Vec<u8> {
+    let mut a = Asm::new();
+    let (main, pos, col, out_col, gl_pos) = (a.id(), a.id(), a.id(), a.id(), a.id());
+    let (void, fn_t, float, v3, v4, p_in3, p_in4, p_out4, one) = (a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id());
+    a.op(CAPABILITY, &[1]);
+    a.op(MEMORY_MODEL, &[0, 1]);
+    a.op_str(ENTRY_POINT, &[0, main], "main", &[pos, col, out_col, gl_pos]);
+    a.op_str(NAME, &[pos], "in.POSITION0", &[]);
+    a.op_str(NAME, &[col], "in.COLOR0", &[]);
+    a.op_str(NAME, &[out_col], "out.COLOR0", &[]);
+    a.op(DECORATE, &[pos, LOCATION, 0]);
+    a.op(DECORATE, &[col, LOCATION, 1]);
+    a.op(DECORATE, &[out_col, LOCATION, 5]);
+    a.op(DECORATE, &[gl_pos, BUILTIN, 0]);
+    a.op(TYPE_VOID, &[void]);
+    a.op(TYPE_FUNCTION, &[fn_t, void]);
+    a.op(TYPE_FLOAT, &[float, 32]);
+    a.op(TYPE_VECTOR, &[v3, float, 3]);
+    a.op(TYPE_VECTOR, &[v4, float, 4]);
+    a.op(TYPE_POINTER, &[p_in3, INPUT, v3]);
+    a.op(TYPE_POINTER, &[p_in4, INPUT, v4]);
+    a.op(TYPE_POINTER, &[p_out4, OUTPUT, v4]);
+    a.op(CONSTANT, &[float, one, 1.0f32.to_bits()]);
+    a.op(VARIABLE, &[p_in3, pos, INPUT]);
+    a.op(VARIABLE, &[p_in4, col, INPUT]);
+    a.op(VARIABLE, &[p_out4, out_col, OUTPUT]);
+    a.op(VARIABLE, &[p_out4, gl_pos, OUTPUT]);
+    a.op(FUNCTION, &[void, main, 0, fn_t]);
+    let l = a.id();
+    a.op(LABEL, &[l]);
+    let (p, x, y, z, v, c) = (a.id(), a.id(), a.id(), a.id(), a.id(), a.id());
+    a.op(LOAD, &[v3, p, pos]);
+    a.op(COMPOSITE_EXTRACT, &[float, x, p, 0]);
+    a.op(COMPOSITE_EXTRACT, &[float, y, p, 1]);
+    a.op(COMPOSITE_EXTRACT, &[float, z, p, 2]);
+    a.op(COMPOSITE_CONSTRUCT, &[v4, v, x, y, z, one]);
+    a.op(STORE, &[gl_pos, v]);
+    a.op(LOAD, &[v4, c, col]);
+    a.op(STORE, &[out_col, c]);
+    a.op(RETURN, &[]);
+    a.op(FUNCTION_END, &[]);
+    a.bytes()
+}
+
+/// The pixel program: `in.COLOR0` at location 2 (the vertex program writes it at 5: the
+/// pipeline must link them by semantic), its alpha replaced by user data dword 0 (set 0
+/// binding 0, read as a float).
+fn pixel_program() -> Vec<u8> {
+    let mut a = Asm::new();
+    let (main, in_col, out, ubo) = (a.id(), a.id(), a.id(), a.id());
+    let (void, fn_t, float, uint, v4f, v4u, c0, c1, arr, ubo_t, p_ubo, p_u4, p_in, p_out) = (a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id());
+    a.op(CAPABILITY, &[1]);
+    a.op(MEMORY_MODEL, &[0, 1]);
+    a.op_str(ENTRY_POINT, &[4, main], "main", &[in_col, out, ubo]);
+    a.op(EXECUTION_MODE, &[main, 7]);
+    a.op_str(NAME, &[in_col], "in.COLOR0", &[]);
+    a.op_str(NAME, &[out], "out.SV_Target0", &[]);
+    a.op(DECORATE, &[in_col, LOCATION, 2]);
+    a.op(DECORATE, &[out, LOCATION, 0]);
+    a.op(DECORATE, &[arr, ARRAY_STRIDE, 16]);
+    a.op(DECORATE, &[ubo_t, BLOCK]);
+    a.op(MEMBER_DECORATE, &[ubo_t, 0, OFFSET, 0]);
+    a.op(DECORATE, &[ubo, SET, 0]);
+    a.op(DECORATE, &[ubo, BINDING, 0]);
+    a.op(TYPE_VOID, &[void]);
+    a.op(TYPE_FUNCTION, &[fn_t, void]);
+    a.op(TYPE_FLOAT, &[float, 32]);
+    a.op(TYPE_INT, &[uint, 32, 0]);
+    a.op(TYPE_VECTOR, &[v4f, float, 4]);
+    a.op(TYPE_VECTOR, &[v4u, uint, 4]);
+    a.op(CONSTANT, &[uint, c0, 0]);
+    a.op(CONSTANT, &[uint, c1, 1]);
+    a.op(TYPE_ARRAY, &[arr, v4u, c1]);
+    a.op(TYPE_STRUCT, &[ubo_t, arr]);
+    a.op(TYPE_POINTER, &[p_ubo, UNIFORM, ubo_t]);
+    a.op(TYPE_POINTER, &[p_u4, UNIFORM, v4u]);
+    a.op(TYPE_POINTER, &[p_in, INPUT, v4f]);
+    a.op(TYPE_POINTER, &[p_out, OUTPUT, v4f]);
+    a.op(VARIABLE, &[p_in, in_col, INPUT]);
+    a.op(VARIABLE, &[p_out, out, OUTPUT]);
+    a.op(VARIABLE, &[p_ubo, ubo, UNIFORM]);
+    a.op(FUNCTION, &[void, main, 0, fn_t]);
+    let l = a.id();
+    a.op(LABEL, &[l]);
+    let (c, r, row, x, xf, cr, cg, cb, o) = (a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id());
+    a.op(LOAD, &[v4f, c, in_col]);
+    a.op(ACCESS_CHAIN, &[p_u4, r, ubo, c0, c0]);
+    a.op(LOAD, &[v4u, row, r]);
+    a.op(COMPOSITE_EXTRACT, &[uint, x, row, 0]);
+    a.op(BITCAST, &[float, xf, x]);
+    a.op(COMPOSITE_EXTRACT, &[float, cr, c, 0]);
+    a.op(COMPOSITE_EXTRACT, &[float, cg, c, 1]);
+    a.op(COMPOSITE_EXTRACT, &[float, cb, c, 2]);
+    a.op(COMPOSITE_CONSTRUCT, &[v4f, o, cr, cg, cb, xf]);
+    a.op(STORE, &[out, o]);
+    a.op(RETURN, &[]);
+    a.op(FUNCTION_END, &[]);
+    a.bytes()
+}
+
+/// The compute program, one thread: from the root SRV (set 1 binding 3) three numbers: a
+/// view heap slot `k`, another `t`, a sampler heap slot `s`. It writes to the root UAV (set 1
+/// binding 4): word 0, the first word of the raw buffer at heap slot `k` (set 2 binding 96)
+/// plus user data dword 0 (set 0 binding 0); word 1, the red channel (0 to 255) of the
+/// texture at heap slot `t` (set 2 binding 2: a float 2D picture) sampled with the sampler at
+/// slot `s` (set 3) at its middle.
+fn compute_program() -> Vec<u8> {
+    let mut a = Asm::new();
+    let (main, srv, uav, heap, ubo, tex, smp) = (a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id());
+    let (void, fn_t, uint, float, v2f, v4f, v4u, c0, c1, c2) = (a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id());
+    let (rt_u, sb, sb_ro, p_sb, p_sb_ro, rt_sb, p_rt_sb, arr, ubo_t, p_ubo, p_u4, p_su) = (a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id());
+    let (img, rt_img, p_rt_img, p_img, smp_t, rt_smp, p_rt_smp, p_smp, si_t, half, uv, f0, f255) = (a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id());
+    for cap in [1, 5302, 29, 30] {
+        a.op(CAPABILITY, &[cap]);
+    }
+    a.op(MEMORY_MODEL, &[0, 1]);
+    a.op_str(ENTRY_POINT, &[5, main], "main", &[srv, uav, heap, ubo, tex, smp]);
+    a.op(EXECUTION_MODE, &[main, 17, 1, 1, 1]);
+    a.op(DECORATE, &[rt_u, ARRAY_STRIDE, 4]);
+    a.op(DECORATE, &[sb, BLOCK]);
+    a.op(MEMBER_DECORATE, &[sb, 0, OFFSET, 0]);
+    a.op(DECORATE, &[sb_ro, BLOCK]);
+    a.op(MEMBER_DECORATE, &[sb_ro, 0, OFFSET, 0]);
+    a.op(MEMBER_DECORATE, &[sb_ro, 0, NON_WRITABLE]);
+    a.op(DECORATE, &[arr, ARRAY_STRIDE, 16]);
+    a.op(DECORATE, &[ubo_t, BLOCK]);
+    a.op(MEMBER_DECORATE, &[ubo_t, 0, OFFSET, 0]);
+    for (v, s, b) in [(srv, 1, 3), (uav, 1, 4), (heap, 2, 96), (ubo, 0, 0), (tex, 2, 2), (smp, 3, 0)] {
+        a.op(DECORATE, &[v, SET, s]);
+        a.op(DECORATE, &[v, BINDING, b]);
+    }
+    a.op(TYPE_VOID, &[void]);
+    a.op(TYPE_FUNCTION, &[fn_t, void]);
+    a.op(TYPE_INT, &[uint, 32, 0]);
+    a.op(TYPE_FLOAT, &[float, 32]);
+    a.op(TYPE_VECTOR, &[v2f, float, 2]);
+    a.op(TYPE_VECTOR, &[v4f, float, 4]);
+    a.op(TYPE_VECTOR, &[v4u, uint, 4]);
+    a.op(CONSTANT, &[uint, c0, 0]);
+    a.op(CONSTANT, &[uint, c1, 1]);
+    a.op(CONSTANT, &[uint, c2, 2]);
+    a.op(CONSTANT, &[float, half, 0.5f32.to_bits()]);
+    a.op(CONSTANT, &[float, f0, 0]);
+    a.op(CONSTANT, &[float, f255, 255.0f32.to_bits()]);
+    a.op(CONSTANT_COMPOSITE, &[v2f, uv, half, half]);
+    a.op(TYPE_RUNTIME_ARRAY, &[rt_u, uint]);
+    a.op(TYPE_STRUCT, &[sb, rt_u]);
+    a.op(TYPE_STRUCT, &[sb_ro, rt_u]);
+    a.op(TYPE_POINTER, &[p_sb, STORAGE_BUFFER, sb]);
+    a.op(TYPE_POINTER, &[p_sb_ro, STORAGE_BUFFER, sb_ro]);
+    a.op(TYPE_RUNTIME_ARRAY, &[rt_sb, sb_ro]);
+    a.op(TYPE_POINTER, &[p_rt_sb, STORAGE_BUFFER, rt_sb]);
+    a.op(TYPE_ARRAY, &[arr, v4u, c1]);
+    a.op(TYPE_STRUCT, &[ubo_t, arr]);
+    a.op(TYPE_POINTER, &[p_ubo, UNIFORM, ubo_t]);
+    a.op(TYPE_POINTER, &[p_u4, UNIFORM, v4u]);
+    a.op(TYPE_POINTER, &[p_su, STORAGE_BUFFER, uint]);
+    a.op(TYPE_IMAGE, &[img, float, 1, 0, 0, 0, 1, 0]);
+    a.op(TYPE_RUNTIME_ARRAY, &[rt_img, img]);
+    a.op(TYPE_POINTER, &[p_rt_img, UNIFORM_CONSTANT, rt_img]);
+    a.op(TYPE_POINTER, &[p_img, UNIFORM_CONSTANT, img]);
+    a.op(TYPE_SAMPLER, &[smp_t]);
+    a.op(TYPE_RUNTIME_ARRAY, &[rt_smp, smp_t]);
+    a.op(TYPE_POINTER, &[p_rt_smp, UNIFORM_CONSTANT, rt_smp]);
+    a.op(TYPE_POINTER, &[p_smp, UNIFORM_CONSTANT, smp_t]);
+    a.op(TYPE_SAMPLED_IMAGE, &[si_t, img]);
+    a.op(VARIABLE, &[p_sb_ro, srv, STORAGE_BUFFER]);
+    a.op(VARIABLE, &[p_sb, uav, STORAGE_BUFFER]);
+    a.op(VARIABLE, &[p_rt_sb, heap, STORAGE_BUFFER]);
+    a.op(VARIABLE, &[p_ubo, ubo, UNIFORM]);
+    a.op(VARIABLE, &[p_rt_img, tex, UNIFORM_CONSTANT]);
+    a.op(VARIABLE, &[p_rt_smp, smp, UNIFORM_CONSTANT]);
+    a.op(FUNCTION, &[void, main, 0, fn_t]);
+    let l = a.id();
+    a.op(LABEL, &[l]);
+    // Word `i` of the root SRV.
+    let word = |a: &mut Asm, i: u32| {
+        let (p, v) = (a.id(), a.id());
+        a.op(ACCESS_CHAIN, &[p_su, p, srv, c0, i]);
+        a.op(LOAD, &[uint, v, p]);
+        v
+    };
+    let k = word(&mut a, c0);
+    let t = word(&mut a, c1);
+    let s = word(&mut a, c2);
+    let (hp, hv, up, row, u0, sum, out0) = (a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id());
+    a.op(ACCESS_CHAIN, &[p_su, hp, heap, k, c0, c0]);
+    a.op(LOAD, &[uint, hv, hp]);
+    a.op(ACCESS_CHAIN, &[p_u4, up, ubo, c0, c0]);
+    a.op(LOAD, &[v4u, row, up]);
+    a.op(COMPOSITE_EXTRACT, &[uint, u0, row, 0]);
+    a.op(IADD, &[uint, sum, hv, u0]);
+    a.op(ACCESS_CHAIN, &[p_su, out0, uav, c0, c0]);
+    a.op(STORE, &[out0, sum]);
+    let (ip, iv, sp, sv, sampled, colour, red, red255, redu, out1) = (a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id());
+    a.op(ACCESS_CHAIN, &[p_img, ip, tex, t]);
+    a.op(LOAD, &[img, iv, ip]);
+    a.op(ACCESS_CHAIN, &[p_smp, sp, smp, s]);
+    a.op(LOAD, &[smp_t, sv, sp]);
+    a.op(SAMPLED_IMAGE, &[si_t, sampled, iv, sv]);
+    a.op(IMAGE_SAMPLE_EXPLICIT_LOD, &[v4f, colour, sampled, uv, 2, f0]);
+    a.op(COMPOSITE_EXTRACT, &[float, red, colour, 0]);
+    a.op(FMUL, &[float, red255, red, f255]);
+    a.op(CONVERT_F_TO_U, &[uint, redu, red255]);
+    a.op(ACCESS_CHAIN, &[p_su, out1, uav, c0, c1]);
+    a.op(STORE, &[out1, redu]);
+    a.op(RETURN, &[]);
+    a.op(FUNCTION_END, &[]);
+    a.bytes()
+}
+
+/// A root signature from its parameters and flags.
+unsafe fn root(dev: &ID3D12Device, params: &[D3D12_ROOT_PARAMETER1], statics: &[D3D12_STATIC_SAMPLER_DESC]) -> ID3D12RootSignature {
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: statics.len() as u32,
+                pStaticSamplers: statics.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAGS(D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.0 | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED.0 | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED.0),
+            },
+        },
+    };
+    let mut blob = None;
+    unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, None) }.unwrap();
+    let blob = blob.unwrap();
+    unsafe { dev.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())) }.unwrap()
+}
+
+fn constants(register: u32, count: u32) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: register, RegisterSpace: 0, Num32BitValues: count } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL }
+}
+
+fn root_view(ty: D3D12_ROOT_PARAMETER_TYPE, register: u32) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 { ParameterType: ty, Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: register, RegisterSpace: 1, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL }
+}
+
+/// A buffer in an upload heap holding `words`.
+unsafe fn uploaded(dev: &ID3D12Device, words: &[u32]) -> ID3D12Resource {
+    unsafe {
+        let b = committed(dev, D3D12_HEAP_TYPE_UPLOAD, (words.len() * 4).max(256) as u64);
+        let mut p = std::ptr::null_mut();
+        b.Map(0, None, Some(&mut p)).unwrap();
+        std::ptr::copy_nonoverlapping(words.as_ptr(), p as *mut u32, words.len());
+        b
+    }
+}
+
+/// A shader-visible descriptor heap of `slots` and its first handle.
+unsafe fn visible(dev: &ID3D12Device, ty: D3D12_DESCRIPTOR_HEAP_TYPE, slots: u32) -> (ID3D12DescriptorHeap, D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let heap: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: ty, NumDescriptors: slots, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) }.unwrap();
+    let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    (heap, start)
+}
+
+/// A pipeline-state stream as Direct3D's helpers lay one out: each subobject's type, then its
+/// value on its own line, each subobject on the pointer's line.
+struct Stream(Vec<u8>);
+impl Stream {
+    fn put<T: Copy>(&mut self, ty: u32, value: &T) {
+        let align = std::mem::align_of::<T>().max(4);
+        let start = self.0.len().next_multiple_of(8);
+        self.0.resize(start, 0);
+        self.0.extend_from_slice(&ty.to_le_bytes());
+        let at = (start + 4).next_multiple_of(align);
+        self.0.resize(at, 0);
+        self.0.extend_from_slice(unsafe { std::slice::from_raw_parts(value as *const T as *const u8, size_of::<T>()) });
+    }
+}
+
+const RGBA8: i32 = 28;
+
+/// A triangle over the top-left half of an 8 by 8 target, drawn through a pipeline made from a
+/// stream: its colour comes from the vertex buffer through the vertex program to the pixel
+/// program (whose input is at another location: linked by semantic), its alpha from a root
+/// constant. Read back: the pixels inside are the colour, those outside the clear; the
+/// triangle is where Direct3D puts it (y up in clip space), and wound as Direct3D winds it
+/// (it is not culled).
+#[test]
+fn a_triangle_is_drawn_through_a_stream_pipeline_and_read_back() {
+    unsafe { triangle(false) }
+}
+
+/// The same triangle drawn by ExecuteIndirect: a signature of one draw, its arguments and
+/// their count read by the card from buffers (vkCmdDrawIndirectCount).
+#[test]
+fn an_indirect_draw_reads_its_arguments_and_count_from_buffers() {
+    unsafe { triangle(true) }
+}
+
+/// A command signature of one argument of type `ty` and stride `stride`.
+unsafe fn signature(dev: &ID3D12Device, ty: i32, stride: u32) -> ID3D12CommandSignature {
+    let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE(ty), ..Default::default() };
+    let mut s: Option<ID3D12CommandSignature> = None;
+    unsafe { dev.CreateCommandSignature(&D3D12_COMMAND_SIGNATURE_DESC { ByteStride: stride, NumArgumentDescs: 1, pArgumentDescs: &arg, NodeMask: 0 }, None, &mut s) }.unwrap();
+    s.unwrap()
+}
+
+unsafe fn triangle(indirect: bool) {
+    unsafe {
+        let dev = device();
+        let mut rig = Rig::new(&dev);
+        let root = root(&dev, &[constants(0, 4)], &[]);
+        let (vs, ps) = (vertex_program(), pixel_program());
+        let names = [c"POSITION".as_ptr() as *const u8, c"COLOR".as_ptr() as *const u8];
+        let elements = [
+            D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(names[0]), SemanticIndex: 0, Format: DXGI_FORMAT(6), InputSlot: 0, AlignedByteOffset: 0, InputSlotClass: D3D12_INPUT_CLASSIFICATION(0), InstanceDataStepRate: 0 },
+            D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(names[1]), SemanticIndex: 0, Format: DXGI_FORMAT(2), InputSlot: 0, AlignedByteOffset: u32::MAX, InputSlotClass: D3D12_INPUT_CLASSIFICATION(0), InstanceDataStepRate: 0 },
+        ];
+        let mut s = Stream(Vec::new());
+        s.put(0, &root.as_raw());
+        s.put(1, &D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr() as _, BytecodeLength: vs.len() });
+        s.put(2, &D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr() as _, BytecodeLength: ps.len() });
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0xf;
+        s.put(8, &blend);
+        s.put(9, &u32::MAX);
+        s.put(10, &D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE(3), CullMode: D3D12_CULL_MODE(3), DepthClipEnable: true.into(), ..Default::default() });
+        s.put(11, &D3D12_DEPTH_STENCIL_DESC::default());
+        s.put(12, &D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: 2 });
+        s.put(14, &3i32);
+        let mut formats = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+        formats.RTFormats[0] = DXGI_FORMAT(RGBA8);
+        s.put(15, &formats);
+        s.put(17, &DXGI_SAMPLE_DESC { Count: 1, Quality: 0 });
+        let dev2: ID3D12Device2 = dev.cast().unwrap();
+        let pipeline: ID3D12PipelineState = dev2.CreatePipelineState(&D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: s.0.len(), pPipelineStateSubobjectStream: s.0.as_mut_ptr() as _ }).unwrap();
+
+        let target = texture(&dev, &texture_of(8, 8, 1, 1, RGBA8, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let (_rtvs, rtv) = heap_of(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+        dev.CreateRenderTargetView(&target, None, rtv);
+        // Clip space (Direct3D's: y up): top-left, top-right, bottom-left; colour (1, 0.5, 0, _).
+        let vertex = |x: f32, y: f32| [x, y, 0.5, 1.0, 0.5, 0.0, 1.0].map(f32::to_bits);
+        let vertices: Vec<u32> = [vertex(-1.0, 1.0), vertex(1.0, 1.0), vertex(-1.0, -1.0)].concat();
+        let vb = uploaded(&dev, &vertices);
+        rig.list.ClearRenderTargetView(rtv, &[0.0, 0.0, 1.0, 1.0], None);
+        let list = &rig.list;
+        let v = list.vtable();
+        (v.SetGraphicsRootSignature)(list.as_raw(), root.as_raw());
+        list.SetPipelineState(&pipeline);
+        (v.SetGraphicsRoot32BitConstant)(list.as_raw(), 0, 0.5f32.to_bits(), 0);
+        (v.IASetPrimitiveTopology)(list.as_raw(), crate::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        (v.IASetVertexBuffers)(list.as_raw(), 0, 1, &D3D12_VERTEX_BUFFER_VIEW { BufferLocation: vb.GetGPUVirtualAddress(), SizeInBytes: 84, StrideInBytes: 28 });
+        list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 8.0, Height: 8.0, MinDepth: 0.0, MaxDepth: 1.0 }]);
+        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 8, bottom: 8 }]);
+        (v.OMSetRenderTargets)(list.as_raw(), 1, &rtv, false.into(), std::ptr::null());
+        if indirect {
+            // Two draws' arguments, the second of no vertices; the count buffer says 2 (at its byte 4).
+            let (args, count) = (uploaded(&dev, &[3, 1, 0, 0, 0, 1, 0, 0]), uploaded(&dev, &[0, 2]));
+            let sig = signature(&dev, 0, 16);
+            (v.ExecuteIndirect)(list.as_raw(), sig.as_raw(), 4, args.as_raw(), 0, count.as_raw(), 4);
+            let (pixels, _) = rig.read(&target, 0, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            assert_eq!((&pixels[..4], &pixels[(6 * 8 + 6) * 4..][..4]), (&[255, 128, 0, 128][..], &[0, 0, 255, 255][..]), "on {}", dev.card().name());
+            return;
+        }
+        (v.DrawInstanced)(list.as_raw(), 3, 1, 0, 0);
+        let (pixels, _) = rig.read(&target, 0, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let at = |x: usize, y: usize| &pixels[(y * 8 + x) * 4..][..4];
+        assert_eq!(at(0, 0), [255, 128, 0, 128], "inside, at the top left, on {}: {pixels:?}", dev.card().name());
+        assert_eq!(at(5, 1), [255, 128, 0, 128], "inside, near the top right");
+        assert_eq!(at(1, 5), [255, 128, 0, 128], "inside, near the bottom left");
+        assert_eq!(at(6, 6), [0, 0, 255, 255], "outside: the clear");
+        assert_eq!(at(7, 7), [0, 0, 255, 255], "outside: the clear");
+    }
+}
+
+/// A compute dispatch reads the view heap directly (a raw buffer view and a texture's view, by
+/// index), the sampler heap, a root SRV and a root constant, and writes a root UAV; the views
+/// are written into the shader-visible heap both directly and by a copy from a heap that is
+/// not shader-visible. Read back to the word.
+#[test]
+fn a_dispatch_reads_the_heaps_directly_the_root_views_and_constants() {
+    unsafe { dispatch(false) }
+}
+
+/// The same dispatch by ExecuteIndirect: its group counts read by the card from a buffer.
+#[test]
+fn an_indirect_dispatch_reads_its_group_counts_from_a_buffer() {
+    unsafe { dispatch(true) }
+}
+
+unsafe fn dispatch(indirect: bool) {
+    unsafe {
+        let dev = device();
+        let mut rig = Rig::new(&dev);
+        let root = root(&dev, &[constants(0, 4), root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 3), root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 4)], &[]);
+        let cs = compute_program();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() };
+        let pipeline: ID3D12PipelineState = dev.CreateComputePipelineState(&desc).unwrap();
+        drop(ManuallyDrop::into_inner(desc.pRootSignature));
+
+        // Heap slot 5: a raw view of a buffer whose word 4 is 1000 (the view starts there, on
+        // the 16-byte line Direct3D asks of a raw view);
+        // slot 7: a 1x1 texture of red 51; sampler slot 2: point sampling.
+        let data = uploaded(&dev, &[9, 9, 9, 9, 1000, 9]);
+        let (views, start) = visible(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16);
+        let raw_view = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT(39), ViewDimension: D3D12_SRV_DIMENSION(1), Shader4ComponentMapping: 0x1688, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 4, NumElements: 2, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAGS(1) } } };
+        // Written in a heap the programs cannot see, then copied into the visible one.
+        let (_cpu, cpu) = heap_of(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4);
+        dev.CreateShaderResourceView(&data, Some(&raw_view), slot(cpu, 1));
+        dev.CopyDescriptorsSimple(1, slot(start, 5), slot(cpu, 1), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        let picture = texture(&dev, &texture_of(1, 1, 1, 1, RGBA8, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST);
+        let texel = uploaded(&dev, &[0xff00_0033; 64]);
+        let fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(RGBA8), Width: 1, Height: 1, Depth: 1, RowPitch: 256 } };
+        rig.list.CopyTextureRegion(&super::graphics::indexed(&picture, 0), 0, 0, 0, &super::graphics::placed(&texel, fp), None);
+        rig.list.ResourceBarrier(&[transition(&picture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+        dev.CreateShaderResourceView(&picture, None, slot(start, 7));
+        let (samplers, sstart) = visible(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 4);
+        dev.CreateSampler(&D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(0), AddressU: D3D12_TEXTURE_ADDRESS_MODE(3), AddressV: D3D12_TEXTURE_ADDRESS_MODE(3), AddressW: D3D12_TEXTURE_ADDRESS_MODE(3), MaxLOD: 1000.0, ..Default::default() }, slot(sstart, 2));
+
+        let indices = uploaded(&dev, &[5, 7, 2, 0]);
+        let mut out: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buffer_of(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut out).unwrap();
+        let out = out.unwrap();
+        let list = &rig.list;
+        let v = list.vtable();
+        (v.SetDescriptorHeaps)(list.as_raw(), 2, [views.as_raw(), samplers.as_raw()].as_ptr());
+        (v.SetComputeRootSignature)(list.as_raw(), root.as_raw());
+        list.SetPipelineState(&pipeline);
+        (v.SetComputeRoot32BitConstants)(list.as_raw(), 0, 1, [234u32].as_ptr() as _, 0);
+        (v.SetComputeRootShaderResourceView)(list.as_raw(), 1, indices.GetGPUVirtualAddress());
+        (v.SetComputeRootUnorderedAccessView)(list.as_raw(), 2, out.GetGPUVirtualAddress());
+        // The arguments live until the list has run, as Direct3D asks.
+        let (args, sig) = (uploaded(&dev, &[7, 7, 7, 1, 1, 1]), signature(&dev, 2, 12));
+        if indirect {
+            list.ExecuteIndirect(&sig, 1, &args, 12, None::<&ID3D12Resource>, 0);
+        } else {
+            (v.Dispatch)(list.as_raw(), 1, 1, 1);
+        }
+        let back = committed(&dev, D3D12_HEAP_TYPE_READBACK, 256);
+        list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.CopyBufferRegion(&back, 0, &out, 0, 8);
+        rig.run();
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).unwrap();
+        let words = std::slice::from_raw_parts(p as *const u32, 2);
+        assert_eq!(words, [1234, 0x33], "on {}: the heap's raw view plus the constant, then the texture's red", dev.card().name());
+    }
+}
+
+/// What a pipeline refuses: DXIL programs (E_NOTIMPL, by name), a program whose resources the
+/// root signature does not give (E_NOTIMPL, with the place), no root signature (E_INVALIDARG).
+#[test]
+fn a_pipeline_of_dxil_or_of_programs_its_root_does_not_bind_is_refused() {
+    unsafe {
+        let dev = device();
+        let fake = *b"DXBC0123456789abcdef............";
+        let root_none = D3D12_COMPUTE_PIPELINE_STATE_DESC { CS: D3D12_SHADER_BYTECODE { pShaderBytecode: fake.as_ptr() as _, BytecodeLength: fake.len() }, ..Default::default() };
+        assert_eq!(dev.CreateComputePipelineState::<ID3D12PipelineState>(&root_none).unwrap_err().code(), E_INVALIDARG);
+        let r = root(&dev, &[constants(0, 4)], &[]);
+        let dxil = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: ManuallyDrop::new(Some(r.clone())), ..root_none };
+        let e = dev.CreateComputePipelineState::<ID3D12PipelineState>(&dxil).unwrap_err();
+        assert!(e.code() == E_NOTIMPL && e.message().contains("DXIL"), "{e}");
+        drop(ManuallyDrop::into_inner(dxil.pRootSignature));
+        // The compute program reads root views b/t/u 3 and 4: a root of constants only gives none.
+        let cs = compute_program();
+        let short = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: ManuallyDrop::new(Some(r.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() };
+        let e = dev.CreateComputePipelineState::<ID3D12PipelineState>(&short).unwrap_err();
+        assert!(e.code() == E_NOTIMPL && e.message().contains("(set 1, binding 3)"), "{e}");
+        drop(ManuallyDrop::into_inner(short.pRootSignature));
+    }
+}
+
+/// The mesh program: one group writes one triangle over the top-left half (Direct3D's clip
+/// space), its vertices' `out.COLOR0` (location 3) green, opaque.
+fn mesh_program() -> Vec<u8> {
+    let mut a = Asm::new();
+    let (main, pos, indices, col) = (a.id(), a.id(), a.id(), a.id());
+    let (void, fn_t, float, uint, v4f, v3u, c0, c1, c2, c3, arr3, arr1, p_pos, p_idx, p_v4, p_v3u, f0, f1, fm1) = (a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id());
+    a.op(CAPABILITY, &[1]);
+    a.op(CAPABILITY, &[5283]);
+    a.op_str(10, &[], "SPV_EXT_mesh_shader", &[]);
+    a.op(MEMORY_MODEL, &[0, 1]);
+    a.op_str(ENTRY_POINT, &[5365, main], "main", &[pos, indices, col]);
+    a.op(EXECUTION_MODE, &[main, 17, 1, 1, 1]);
+    a.op(EXECUTION_MODE, &[main, 26, 3]);
+    a.op(EXECUTION_MODE, &[main, 5270, 1]);
+    a.op(EXECUTION_MODE, &[main, 5298]);
+    a.op_str(NAME, &[col], "out.COLOR0", &[]);
+    a.op(DECORATE, &[pos, BUILTIN, 0]);
+    a.op(DECORATE, &[indices, BUILTIN, 5296]);
+    a.op(DECORATE, &[col, LOCATION, 3]);
+    a.op(TYPE_VOID, &[void]);
+    a.op(TYPE_FUNCTION, &[fn_t, void]);
+    a.op(TYPE_FLOAT, &[float, 32]);
+    a.op(TYPE_INT, &[uint, 32, 0]);
+    a.op(TYPE_VECTOR, &[v4f, float, 4]);
+    a.op(TYPE_VECTOR, &[v3u, uint, 3]);
+    a.op(CONSTANT, &[uint, c0, 0]);
+    a.op(CONSTANT, &[uint, c1, 1]);
+    a.op(CONSTANT, &[uint, c2, 2]);
+    a.op(CONSTANT, &[uint, c3, 3]);
+    a.op(CONSTANT, &[float, f0, 0]);
+    a.op(CONSTANT, &[float, f1, 1.0f32.to_bits()]);
+    a.op(CONSTANT, &[float, fm1, (-1.0f32).to_bits()]);
+    a.op(TYPE_ARRAY, &[arr3, v4f, c3]);
+    a.op(TYPE_ARRAY, &[arr1, v3u, c1]);
+    a.op(TYPE_POINTER, &[p_pos, OUTPUT, arr3]);
+    a.op(TYPE_POINTER, &[p_idx, OUTPUT, arr1]);
+    a.op(TYPE_POINTER, &[p_v4, OUTPUT, v4f]);
+    a.op(TYPE_POINTER, &[p_v3u, OUTPUT, v3u]);
+    a.op(VARIABLE, &[p_pos, pos, OUTPUT]);
+    a.op(VARIABLE, &[p_idx, indices, OUTPUT]);
+    a.op(VARIABLE, &[p_pos, col, OUTPUT]);
+    a.op(FUNCTION, &[void, main, 0, fn_t]);
+    let l = a.id();
+    a.op(LABEL, &[l]);
+    a.op(5295, &[c3, c1]);
+    let green = a.id();
+    a.op(COMPOSITE_CONSTRUCT, &[v4f, green, f0, f1, f0, f1]);
+    for (i, (ci, x, y)) in [(c0, fm1, f1), (c1, f1, f1), (c2, fm1, fm1)].into_iter().enumerate() {
+        let (v, pp, cp) = (a.id(), a.id(), a.id());
+        let _ = i;
+        a.op(COMPOSITE_CONSTRUCT, &[v4f, v, x, y, f0, f1]);
+        a.op(ACCESS_CHAIN, &[p_v4, pp, pos, ci]);
+        a.op(STORE, &[pp, v]);
+        a.op(ACCESS_CHAIN, &[p_v4, cp, col, ci]);
+        a.op(STORE, &[cp, green]);
+    }
+    let (tri, ip) = (a.id(), a.id());
+    a.op(COMPOSITE_CONSTRUCT, &[v3u, tri, c0, c1, c2]);
+    a.op(ACCESS_CHAIN, &[p_v3u, ip, indices, c0]);
+    a.op(STORE, &[ip, tri]);
+    a.op(RETURN, &[]);
+    a.op(FUNCTION_END, &[]);
+    a.bytes()
+}
+
+/// A mesh pipeline (a mesh program and the pixel program, its input linked to the mesh
+/// program's output by semantic) drawn by DispatchMesh: the triangle is where Direct3D puts it.
+#[test]
+fn a_mesh_pipeline_draws_a_triangle_by_dispatch_mesh() {
+    unsafe {
+        let dev = device();
+        if !dev.card().enabled().mesh {
+            panic!("{} has no mesh programs (VK_EXT_mesh_shader): this test needs a card that has them", dev.card().name());
+        }
+        let mut rig = Rig::new(&dev);
+        let root = root(&dev, &[constants(0, 4)], &[]);
+        let (ms, ps) = (mesh_program(), pixel_program());
+        let mut s = Stream(Vec::new());
+        s.put(0, &root.as_raw());
+        s.put(25, &D3D12_SHADER_BYTECODE { pShaderBytecode: ms.as_ptr() as _, BytecodeLength: ms.len() });
+        s.put(2, &D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr() as _, BytecodeLength: ps.len() });
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0xf;
+        s.put(8, &blend);
+        s.put(9, &u32::MAX);
+        s.put(10, &D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE(3), CullMode: D3D12_CULL_MODE(1), DepthClipEnable: true.into(), ..Default::default() });
+        let mut formats = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+        formats.RTFormats[0] = DXGI_FORMAT(RGBA8);
+        s.put(15, &formats);
+        let dev2: ID3D12Device2 = dev.cast().unwrap();
+        let pipeline: ID3D12PipelineState = dev2.CreatePipelineState(&D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: s.0.len(), pPipelineStateSubobjectStream: s.0.as_mut_ptr() as _ }).unwrap();
+        let target = texture(&dev, &texture_of(8, 8, 1, 1, RGBA8, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let (_rtvs, rtv) = heap_of(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+        dev.CreateRenderTargetView(&target, None, rtv);
+        rig.list.ClearRenderTargetView(rtv, &[0.0, 0.0, 1.0, 1.0], None);
+        let list = &rig.list;
+        let v = list.vtable();
+        (v.SetGraphicsRootSignature)(list.as_raw(), root.as_raw());
+        list.SetPipelineState(&pipeline);
+        (v.SetGraphicsRoot32BitConstant)(list.as_raw(), 0, 1.0f32.to_bits(), 0);
+        list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 8.0, Height: 8.0, MinDepth: 0.0, MaxDepth: 1.0 }]);
+        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 8, bottom: 8 }]);
+        (v.OMSetRenderTargets)(list.as_raw(), 1, &rtv, false.into(), std::ptr::null());
+        let l6: ID3D12GraphicsCommandList6 = list.cast().unwrap();
+        (l6.vtable().DispatchMesh)(l6.as_raw(), 1, 1, 1);
+        let (pixels, _) = rig.read(&target, 0, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let at = |x: usize, y: usize| &pixels[(y * 8 + x) * 4..][..4];
+        assert_eq!((at(0, 0), at(5, 1), at(6, 6)), (&[0, 255, 0, 255][..], &[0, 255, 0, 255][..], &[0, 0, 255, 255][..]), "on {}: {pixels:?}", dev.card().name());
+    }
+}
+
+/// A storage view of R32G32_UINT (Direct3D's form of a 64-bit integer view) on a picture that
+/// programs may write is R64_UINT, the form the contract's 64-bit texture atomics read (set 2,
+/// binding 128 + shape), where the card has 64-bit image atomics; its sampled view stays
+/// R32G32_UINT; and the view is written into a shader-visible heap without a fault.
+#[test]
+fn a_64_bit_integer_storage_view_is_r64_where_the_card_has_64_bit_image_atomics() {
+    use vk::ash::vk as raw;
+    unsafe {
+        let dev = device();
+        let picture = texture(&dev, &texture_of(4, 4, 1, 1, 17, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let t = picture.texture().unwrap();
+        let ask = |usage| crate::views::ViewAsk { format: DXGI_FORMAT(17), ty: raw::ImageViewType::TYPE_2D, level: 0, levels: 1, layer: 0, layers: 1, plane: 0, mapping: 0x1688, usage };
+        let (_, storage) = crate::views::image_view(t, ask(raw::ImageUsageFlags::STORAGE)).unwrap();
+        let (_, sampled) = crate::views::image_view(t, ask(raw::ImageUsageFlags::SAMPLED)).unwrap();
+        let has = dev.card().enabled().image_int64_atomics && dev.card().format_properties(raw::Format::R64_UINT).optimal_tiling_features.contains(raw::FormatFeatureFlags::STORAGE_IMAGE_ATOMIC);
+        assert_eq!((storage, sampled), (if has { raw::Format::R64_UINT } else { raw::Format::R32G32_UINT }, raw::Format::R32G32_UINT), "on {}", dev.card().name());
+        let (_views, start) = visible(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4);
+        let before = crate::views::TALLY.not_made.load(std::sync::atomic::Ordering::Relaxed);
+        dev.CreateUnorderedAccessView(&picture, None::<&ID3D12Resource>, None, slot(start, 1));
+        assert_eq!(crate::views::TALLY.not_made.load(std::sync::atomic::Ordering::Relaxed), before);
+    }
+}

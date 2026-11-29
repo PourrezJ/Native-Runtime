@@ -256,7 +256,11 @@ impl Buffer {
             unsafe { card.device.destroy_buffer(buffer, None) };
             return Err(e);
         }
-        Ok(Buffer { memory: memory.clone(), offset, buffer, gpu: card.address(buffer) })
+        let gpu = card.address(buffer);
+        if gpu != 0 {
+            addresses().write().unwrap_or_else(|e| e.into_inner()).entry(gpu).or_default().push((gpu + width, buffer, Arc::downgrade(memory), offset));
+        }
+        Ok(Buffer { memory: memory.clone(), offset, buffer, gpu })
     }
 
     /// A buffer of `width` bytes in memory of its own of kind `place`, zeroed: a committed resource's.
@@ -286,9 +290,64 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // The buffer goes before its memory can (the field after it holds the memory).
+        if self.gpu != 0 {
+            let mut a = addresses().write().unwrap_or_else(|e| e.into_inner());
+            if let Some(list) = a.get_mut(&self.gpu) {
+                list.retain(|b| b.1 != self.buffer);
+                if list.is_empty() {
+                    a.remove(&self.gpu);
+                }
+            }
+        }
+        // Its views go with it (`crate::views`), then the buffer, before its memory can (the
+        // field after it holds the memory).
+        crate::views::forget_buffer(&self.memory.card, self.buffer);
         unsafe { self.memory.card.device.destroy_buffer(self.buffer, None) };
     }
+}
+
+/// Every live buffer with a card address, by its first address: (one past its last byte, the
+/// buffer). Buffers placed over the same bytes share an address, so a start may hold several.
+/// Each with its memory and its offset there (for `bytes_at`).
+type Placed = (u64, raw::Buffer, std::sync::Weak<HeapMemory>, u64);
+fn addresses() -> &'static std::sync::RwLock<std::collections::BTreeMap<u64, Vec<Placed>>> {
+    static A: OnceLock<std::sync::RwLock<std::collections::BTreeMap<u64, Vec<Placed>>>> = OnceLock::new();
+    A.get_or_init(Default::default)
+}
+
+/// Diagnostics (`ONYX_FACADE_TRACE`): up to `n` bytes at a card address as the processor sees
+/// them, where the buffer's memory has a processor mapping already (none is made for this).
+pub(crate) fn bytes_at(address: u64, n: usize) -> Option<Vec<u8>> {
+    let a = addresses().read().unwrap_or_else(|e| e.into_inner());
+    let (&start, list) = a.range(..=address).next_back()?;
+    let (end, _, memory, offset) = list.iter().find(|b| b.0 > address)?;
+    let memory = memory.upgrade()?;
+    let base = match memory.origin {
+        Origin::Address(at) | Origin::Section(at) => at,
+        Origin::Made { .. } => match *memory.mapped.lock().unwrap_or_else(|e| e.into_inner()) {
+            Mapped::Held(at) | Mapped::Driver(at) => at,
+            Mapped::No => return None,
+        },
+    };
+    let at = base + *offset as usize + (address - start) as usize;
+    let n = n.min((end - address) as usize);
+    Some(unsafe { std::slice::from_raw_parts(at as *const u8, n) }.to_vec())
+}
+
+/// The buffer a card address is in, as Vulkan names a place in one: (the buffer, the offset
+/// of the address in it, the bytes from there to the buffer's end). What Direct3D gives as an
+/// address alone (a root view, a constant-buffer view, a vertex or index buffer, an indirect
+/// argument) is given to Vulkan so. None for an address no live buffer holds. Where buffers
+/// overlap (placed over the same memory), the one that starts last before the address and
+/// still holds it.
+pub(crate) fn buffer_at(address: u64) -> Option<(raw::Buffer, u64, u64)> {
+    let a = addresses().read().unwrap_or_else(|e| e.into_inner());
+    for (&start, list) in a.range(..=address).rev().take(64) {
+        if let Some((end, b, _, _)) = list.iter().filter(|b| b.0 > address).max_by_key(|b| b.0) {
+            return Some((*b, address - start, end - address));
+        }
+    }
+    None
 }
 
 /// What the card needs to hold a buffer of `width` bytes: (bytes, line), each at least
@@ -318,6 +377,10 @@ pub(crate) struct Texture {
     /// The number of the submission that takes it from Vulkan's undefined layout to its first
     /// one (`work::Engine`); 0 until that is recorded, u64::MAX when there is none to make.
     started: std::sync::atomic::AtomicU64,
+    /// Its views may be of another format than its own (Vulkan's mutable format).
+    mutable: bool,
+    /// It may be viewed as R64_UINT (a 64-bit integer picture programs write: `picture`).
+    r64: bool,
 }
 
 impl Texture {
@@ -325,7 +388,7 @@ impl Texture {
     /// E_INVALIDARG, with the reason, for a description that is no texture Direct3D makes, a
     /// format not in the table, or a picture the card does not make (its format with these
     /// uses, its size, its sample count).
-    fn picture(card: &vk::Card, desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, castable: &[crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT]) -> Result<(raw::Image, raw::Format)> {
+    fn picture(card: &vk::Card, desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, castable: &[crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT]) -> Result<(raw::Image, raw::Format, bool, bool)> {
         use crate::Win32::Graphics::Direct3D12::*;
         use raw::ImageUsageFlags as U;
         let no = |why: String| Error::new(E_INVALIDARG, why);
@@ -380,6 +443,18 @@ impl Texture {
                 views.push(v.vk);
             }
         }
+        // A 64-bit two-channel integer picture that programs may write: viewable as R64_UINT
+        // too, the form 64-bit texture atomics read it in (`crate::views`), where the card has
+        // those atomics on such a picture.
+        let r64 = info.family == 15 && d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && card.enabled().image_int64_atomics && card.format_properties(raw::Format::R64_UINT).optimal_tiling_features.contains(raw::FormatFeatureFlags::STORAGE_IMAGE_ATOMIC);
+        if r64 {
+            // A list of view formats allows those only: a typeless picture's family is named.
+            for f in [raw::Format::R32G32_SFLOAT, raw::Format::R32G32_UINT, raw::Format::R32G32_SINT, raw::Format::R64_UINT] {
+                if !views.contains(&f) && (info.typeless || f == raw::Format::R64_UINT) {
+                    views.push(f);
+                }
+            }
+        }
         let mutable = !depth && (info.typeless || views.len() > 1);
         let mut flags = raw::ImageCreateFlags::empty();
         if mutable {
@@ -403,11 +478,11 @@ impl Texture {
         }
         let mut list = raw::ImageFormatListCreateInfo::default().view_formats(&views);
         let mut create = raw::ImageCreateInfo::default().flags(flags).image_type(ty).format(format).extent(extent).mip_levels(d.MipLevels as u32).array_layers(layers).samples(samples).tiling(raw::ImageTiling::OPTIMAL).usage(usage).sharing_mode(raw::SharingMode::EXCLUSIVE).initial_layout(raw::ImageLayout::UNDEFINED);
-        if mutable && !info.typeless && card.facts().api_version >= raw::API_VERSION_1_2 {
+        if mutable && (!info.typeless || r64) && card.facts().api_version >= raw::API_VERSION_1_2 {
             create = create.push_next(&mut list);
         }
         let image = unsafe { card.device.create_image(&create, None) }.map_err(|e| failed(format!("vk: a picture: {e:?}")))?;
-        Ok((image, format))
+        Ok((image, format, mutable, r64))
     }
 
     /// What the card needs to hold the described texture: (bytes, line), from
@@ -419,7 +494,7 @@ impl Texture {
     /// caller answers as Direct3D does (it asks again with the default line).
     pub(crate) fn needs(card: &vk::Card, desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, castable: &[crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT]) -> Result<(u64, u64)> {
         use crate::Win32::Graphics::Direct3D12::*;
-        let (image, _) = Self::picture(card, desc, castable)?;
+        let (image, ..) = Self::picture(card, desc, castable)?;
         let needs = unsafe { card.device.get_image_memory_requirements(image) };
         unsafe { card.device.destroy_image(image, None) };
         let many = desc.SampleDesc.Count > 1;
@@ -440,7 +515,7 @@ impl Texture {
     /// card does not put this picture in.
     pub(crate) fn placed(memory: &Arc<HeapMemory>, offset: u64, desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, castable: &[crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT]) -> Result<Texture> {
         let card = memory.card();
-        let (image, format) = Self::picture(card, desc, castable)?;
+        let (image, format, mutable, r64) = Self::picture(card, desc, castable)?;
         let needs = unsafe { card.device.get_image_memory_requirements(image) };
         let fits = if offset % needs.alignment != 0 {
             Err(format!("a texture at offset {offset:#x} is off the {:#x} line the card needs", needs.alignment))
@@ -456,14 +531,14 @@ impl Texture {
             unsafe { card.device.destroy_image(image, None) };
             return Err(e);
         }
-        Ok(Texture { memory: memory.clone(), image, format, aspects: crate::formats::aspects(format), desc: crate::formats::resolved(desc), started: std::sync::atomic::AtomicU64::new(0) })
+        Ok(Texture { memory: memory.clone(), image, format, aspects: crate::formats::aspects(format), desc: crate::formats::resolved(desc), started: std::sync::atomic::AtomicU64::new(0), mutable, r64 })
     }
 
     /// The described texture in memory of its own of kind `place`: a committed resource's.
     /// The memory is not zeroed: a texture's first bytes are not defined in Vulkan whatever
     /// its memory held, and Direct3D asks a target to be cleared before it is read.
     pub(crate) fn committed(card: &Arc<vk::Card>, place: vk::Place, desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, castable: &[crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT]) -> Result<Texture> {
-        let (probe, _) = Self::picture(card, desc, castable)?;
+        let (probe, ..) = Self::picture(card, desc, castable)?;
         let needs = unsafe { card.device.get_image_memory_requirements(probe) };
         unsafe { card.device.destroy_image(probe, None) };
         Self::placed(&HeapMemory::made(card, place, needs.size, false)?, 0, desc, castable)
@@ -505,6 +580,14 @@ impl Texture {
     pub(crate) fn started(&self) -> &std::sync::atomic::AtomicU64 {
         &self.started
     }
+    /// Whether its views may be of another format than its own.
+    pub(crate) fn mutable(&self) -> bool {
+        self.mutable
+    }
+    /// Whether it may be viewed as R64_UINT.
+    pub(crate) fn r64(&self) -> bool {
+        self.r64
+    }
 }
 
 impl Drop for Texture {
@@ -512,6 +595,7 @@ impl Drop for Texture {
         // Its first layout's submission, if one is on its way, is done before the picture
         // goes; and one not yet recorded is taken off the list.
         crate::work::forget(self.image, self.started.load(std::sync::atomic::Ordering::Acquire));
+        crate::views::forget_image(&self.memory.card, self.image);
         unsafe { self.memory.card.device.destroy_image(self.image, None) };
     }
 }

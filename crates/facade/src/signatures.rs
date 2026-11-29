@@ -1,8 +1,9 @@
 //! Command signatures: what one command of an ExecuteIndirect reads from its argument buffer.
 //! A signature is a description and nothing on the card: Vulkan's indirect draws and
 //! dispatches take their layout at the call, so the signature is kept as given, checked as
-//! Direct3D checks it, for ExecuteIndirect to read once draws and dispatches are written over
-//! Vulkan (ExecuteIndirect itself is NOT YET WRITTEN: it needs pipelines).
+//! Direct3D checks it, and ExecuteIndirect reads it (`crate::work`'s draw.rs: one draw,
+//! indexed draw, dispatch or mesh dispatch is written; a signature that also changes root
+//! arguments or buffers is not, and is said).
 
 use crate::core::{Error, Result};
 use crate::Win32::Foundation::E_INVALIDARG;
@@ -10,7 +11,7 @@ use crate::Win32::Graphics::Direct3D12::*;
 
 /// A command signature: the bytes from one command to the next, its arguments in order, and
 /// the root signature its root arguments are for (None when it changes no root argument and
-/// none was given). Read by this crate's tests until ExecuteIndirect is written.
+/// none was given).
 #[derive(Clone)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Signature {

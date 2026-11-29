@@ -6,11 +6,12 @@
 //!
 //! A heap of a million slots is its records' memory and nothing else: the memory is asked
 //! zeroed from the system, which gives pages only as they are written, and a zeroed record
-//! is an empty slot. No Vulkan object is made for a slot here. What reads a slot makes what
-//! it needs from the record: a clear needs the picture and the view's range only; how a
-//! heap's slots become Vulkan descriptor sets for a draw (pictures' views, samplers, the
-//! sets) is NOT YET WRITTEN, and the records keep all that it will need: the resource, the
-//! counter resource of an unordered-access view, and the description in full.
+//! is an empty slot. What reads a slot makes what it needs from the record: a clear needs the
+//! picture and the view's range only; a draw reads a shader-visible heap through its Vulkan
+//! descriptor set (`crate::views`: one set a shader-visible heap, made with it), into which
+//! each record written or copied into the heap is written as the Vulkan descriptor it makes.
+//! The records keep all that needs: the resource, the counter resource of an
+//! unordered-access view, and the description in full.
 //!
 //! A record names its resource by a number that no other resource of the process ever has
 //! (`Registered`), not by its address: Direct3D lets a view outlive its resource (it must
@@ -40,7 +41,7 @@ pub(crate) const SAMPLER: u8 = 6;
 /// unordered-access view's; 0: none), then the description's bytes (up to 40). A sampler:
 /// its description's 52 bytes from the start of `data`. All zero: an empty slot.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Slot {
     pub kind: u8,
     /// A description was given (else the view is the resource's default one).
@@ -66,7 +67,6 @@ impl Slot {
         u64::from_le_bytes(self.data[..8].try_into().unwrap())
     }
     /// The number of an unordered-access view's counter resource (0: none).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn counter(&self) -> u64 {
         u64::from_le_bytes(self.data[8..16].try_into().unwrap())
     }
@@ -75,7 +75,6 @@ impl Slot {
         (self.described != 0).then(|| unsafe { std::ptr::read_unaligned(self.data[16..].as_ptr() as *const T) })
     }
     /// A sampler's description.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn sampler(&self) -> D3D12_SAMPLER_DESC {
         unsafe { std::ptr::read_unaligned(self.data.as_ptr() as *const D3D12_SAMPLER_DESC) }
     }
@@ -86,21 +85,29 @@ impl Slot {
 pub(crate) struct Slots {
     base: *mut Slot,
     count: usize,
+    /// A shader-visible heap's Vulkan set (`crate::views::HeapSet`).
+    set: Option<std::sync::Arc<crate::views::HeapSet>>,
 }
 // The records are plain memory; who writes a slot while another reads it is the caller's to
 // order, as Direct3D asks of its callers.
 unsafe impl Send for Slots {}
 unsafe impl Sync for Slots {}
 
-/// Every live heap's records, by their first address: (one past the last, the heap's type).
-fn heaps() -> &'static RwLock<BTreeMap<usize, (usize, i32)>> {
-    static H: OnceLock<RwLock<BTreeMap<usize, (usize, i32)>>> = OnceLock::new();
+/// A live heap as the list of heaps keeps it: one past its last record, its type, and its
+/// Vulkan set when it is shader-visible.
+type Entry = (usize, i32, Option<std::sync::Arc<crate::views::HeapSet>>);
+
+/// Every live heap's records, by their first address.
+fn heaps() -> &'static RwLock<BTreeMap<usize, Entry>> {
+    static H: OnceLock<RwLock<BTreeMap<usize, Entry>>> = OnceLock::new();
     H.get_or_init(Default::default)
 }
 
 impl Slots {
-    /// Records for `count` slots of a heap of type `ty`; None when the system has no memory for them.
-    pub(crate) fn new(ty: D3D12_DESCRIPTOR_HEAP_TYPE, count: usize) -> Option<Slots> {
+    /// Records for `count` slots of a heap of type `ty`, and its Vulkan set when it is
+    /// shader-visible (`visible`; a set the card cannot make is said, and the heap is made
+    /// without: no program can then read it). None when the system has no memory for the records.
+    pub(crate) fn new(ty: D3D12_DESCRIPTOR_HEAP_TYPE, count: usize, visible: bool) -> Option<Slots> {
         // Zeroed memory on the allocator's plain line: that is the C library's calloc, which
         // for a table this large takes fresh pages from the system and leaves them untouched
         // (a wider line would make the allocator write the zeros itself, over every page).
@@ -109,8 +116,23 @@ impl Slots {
         if base.is_null() {
             return None;
         }
-        heaps().write().unwrap_or_else(|e| e.into_inner()).insert(base as usize, (base as usize + count * STEP, ty.0));
-        Some(Slots { base, count })
+        let set = if visible {
+            match crate::views::HeapSet::new(ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, count as u32) {
+                Ok(s) => Some(std::sync::Arc::new(s)),
+                Err(e) => {
+                    crate::views::once("a shader-visible heap without its Vulkan set", || e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        heaps().write().unwrap_or_else(|e| e.into_inner()).insert(base as usize, (base as usize + count * STEP, ty.0, set.clone()));
+        Some(Slots { base, count, set })
+    }
+    /// The shader-visible heap's Vulkan set (None: not shader-visible, or none made).
+    pub(crate) fn set(&self) -> Option<&crate::views::HeapSet> {
+        self.set.as_deref()
     }
     /// The first slot's handle.
     pub(crate) fn start(&self) -> usize {
@@ -129,8 +151,16 @@ impl Drop for Slots {
 /// None for any other address.
 fn slot_at(handle: usize) -> Option<(*mut Slot, i32)> {
     let h = heaps().read().unwrap_or_else(|e| e.into_inner());
-    let (&base, &(end, ty)) = h.range(..=handle).next_back()?;
+    let (&base, &(end, ty, _)) = h.range(..=handle).next_back()?;
     (handle < end && (handle - base) % STEP == 0).then_some((handle as *mut Slot, ty))
+}
+
+/// The Vulkan set of the heap a handle is a slot of, and the slot's index (None: no heap's
+/// slot, or a heap with no set).
+fn set_at(handle: usize) -> Option<(std::sync::Arc<crate::views::HeapSet>, u32)> {
+    let h = heaps().read().unwrap_or_else(|e| e.into_inner());
+    let (&base, (end, _, set)) = h.range(..=handle).next_back()?;
+    (handle < *end).then(|| set.clone().map(|s| (s, ((handle - base) / STEP) as u32))).flatten()
 }
 
 /// The record at `handle`, when the handle is a slot's.
@@ -142,7 +172,12 @@ pub(crate) fn read(handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Slot> {
 /// that is no slot's, or a heap of another type, is said (once a kind) and nothing is written.
 fn write(handle: D3D12_CPU_DESCRIPTOR_HANDLE, ty: D3D12_DESCRIPTOR_HEAP_TYPE, slot: Slot, what: &str) {
     match slot_at(handle.ptr) {
-        Some((p, t)) if t == ty.0 => unsafe { p.write(slot) },
+        Some((p, t)) if t == ty.0 => {
+            unsafe { p.write(slot) };
+            if let Some((set, index)) = set_at(handle.ptr) {
+                set.write(index, &slot);
+            }
+        }
         Some((_, t)) => eprintln!("facade: {what} at a handle of a descriptor heap of type {t}, which holds no such thing: nothing is written"),
         None => eprintln!("facade: {what} at {:#x}, which is no slot of a descriptor heap: nothing is written", handle.ptr),
     }
@@ -177,12 +212,18 @@ pub(crate) fn copy(count: u32, to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_
     }
     // A whole range: its first slot is a slot of a heap of the type, and the heap has `count` from there.
     let bytes = count as usize * STEP;
-    let whole = |h: usize| slot_at(h).is_some_and(|(_, t)| t == ty.0) && heaps().read().unwrap_or_else(|e| e.into_inner()).range(..=h).next_back().is_some_and(|(_, (end, _))| h + bytes <= *end);
+    let whole = |h: usize| slot_at(h).is_some_and(|(_, t)| t == ty.0) && heaps().read().unwrap_or_else(|e| e.into_inner()).range(..=h).next_back().is_some_and(|(_, (end, _, _))| h + bytes <= *end);
     if !whole(to.ptr) || !whole(from.ptr) {
         return eprintln!("facade: CopyDescriptorsSimple of {count} slots from {:#x} to {:#x}: not both ranges of slots in descriptor heaps of type {}: nothing is copied", from.ptr, to.ptr, ty.0);
     }
     // Direct3D says the ranges must not overlap; a copy that is right when they do costs nothing.
     unsafe { std::ptr::copy(from.ptr as *const Slot, to.ptr as *mut Slot, count as usize) };
+    // Into a shader-visible heap: each slot's Vulkan descriptor too, made from its new record.
+    if let Some((set, first)) = set_at(to.ptr) {
+        for i in 0..count {
+            set.write(first + i, unsafe { &*(to.ptr as *const Slot).add(i as usize) });
+        }
+    }
 }
 
 // ---- Resources by number. ----

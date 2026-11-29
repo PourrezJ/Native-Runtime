@@ -13,16 +13,20 @@
 //!   feature questions the runtime asks (`features.rs`); the card's memory: heaps, buffers and
 //!   textures, their sizes, mappings and card addresses, processor memory given to the card
 //!   (`card.rs`, with the table of formats in `formats.rs`); descriptor heaps and the views
-//!   written into them (`descriptors.rs`); fences, command queues, allocators and lists as
-//!   far as barriers, copies and clears, with the state a list's calls set kept in it
-//!   (`work.rs`); timestamp and occlusion queries over Vulkan query pools, and the card's
-//!   clock read with the processor's (`queries.rs`); root signatures written down, read back
-//!   and kept as Direct3D's own bytes say (`roots.rs`); command signatures checked and kept
+//!   written into them (`descriptors.rs`), a shader-visible heap being a Vulkan descriptor
+//!   set written as its slots are (`views.rs`); pipelines of SPIR-V programs over a root
+//!   signature's Vulkan layout (`pipelines.rs`, with `spirv.rs` fitting the programs to the
+//!   layout and to each other); fences, command queues, allocators and lists: barriers,
+//!   copies, clears, the state a list's calls set, and draws, dispatches, mesh dispatches and
+//!   indirect execution with that state given to Vulkan (`work.rs`, `work/draw.rs`);
+//!   timestamp and occlusion queries over Vulkan query pools, and the card's clock read with
+//!   the processor's (`queries.rs`); root signatures written down, read back and kept as
+//!   Direct3D's own bytes say (`roots.rs`); command signatures checked and kept
 //!   (`signatures.rs`); a swap chain on a window (`swap.rs`). Bookkeeping is written too
-//!   (casts, counts, descriptions, names, private data, blobs). A pipeline is refused with
-//!   its reason (its programs are DXIL, and none is turned into SPIR-V yet). Every other call
-//!   that needs the card (draws, dispatches, indirect execution, reserved resources, ray
-//!   tracing) is "not yet written over Vulkan": E_NOTIMPL by name, or, where Direct3D gives no
+//!   (casts, counts, descriptions, names, private data, blobs). A pipeline of DXIL programs is
+//!   refused with its reason (Vulkan runs SPIR-V; none is made from DXIL here). Every other
+//!   call that needs the card (reserved resources, ray tracing, pipeline libraries, bundles)
+//!   is "not yet written over Vulkan": E_NOTIMPL by name, or, where Direct3D gives no
 //!   result, nothing done and said once on the error stream, by method and by table slot alike.
 //! - Sound output (WASAPI), sound decoding (Media Foundation) and speech (WinRT): not yet
 //!   written for Linux. Each answers what Windows itself answers where the device or the
@@ -109,11 +113,14 @@ mod descriptors;
 mod features;
 mod formats;
 mod object;
+mod pipelines;
 pub mod os_windows;
 mod queries;
 mod roots;
 mod signatures;
+mod spirv;
 mod swap;
+mod views;
 mod work;
 
 pub mod Foundation;

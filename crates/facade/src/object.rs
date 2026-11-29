@@ -38,11 +38,11 @@ pub(crate) enum Kind {
     /// A descriptor heap, as described at its creation, and its slots' records.
     DescriptorHeap { device: ID3D12Device, desc: D3D12_DESCRIPTOR_HEAP_DESC, slots: crate::descriptors::Slots },
     Fence { device: ID3D12Device, fence: crate::work::Fence },
-    /// A root signature: what its serialized bytes say (`crate::roots`), and those bytes.
-    RootSignature { device: ID3D12Device, signature: crate::roots::Signature, bytes: Box<[u8]> },
-    /// A pipeline state: nothing makes one yet (no program can run over Vulkan), so it holds
-    /// only its device.
-    PipelineState { device: ID3D12Device },
+    /// A root signature: what its serialized bytes say (`crate::roots`), those bytes, and its
+    /// Vulkan pipeline layout, made for its first pipeline (or why none can be made).
+    RootSignature { device: ID3D12Device, signature: crate::roots::Signature, bytes: Box<[u8]>, layout: std::sync::OnceLock<Result<Arc<crate::pipelines::RootLayout>, String>> },
+    /// A pipeline state: the Vulkan pipeline and what draws need to know of it.
+    PipelineState { device: ID3D12Device, made: crate::pipelines::Pipeline },
     /// A command queue, as described at its creation, and the thread that runs its calls
     /// (None: a record made by this crate's tests).
     CommandQueue { device: ID3D12Device, desc: D3D12_COMMAND_QUEUE_DESC, queue: Option<crate::work::Queue> },
@@ -126,7 +126,7 @@ impl Object {
     /// The device a child object was made by; None for a device itself and for DXGI's objects.
     pub(crate) fn device(&self) -> Option<&ID3D12Device> {
         match &self.kind {
-            Kind::Heap { device, .. } | Kind::Resource { device, .. } | Kind::DescriptorHeap { device, .. } | Kind::Fence { device, .. } | Kind::RootSignature { device, .. } | Kind::PipelineState { device } => Some(device),
+            Kind::Heap { device, .. } | Kind::Resource { device, .. } | Kind::DescriptorHeap { device, .. } | Kind::Fence { device, .. } | Kind::RootSignature { device, .. } | Kind::PipelineState { device, .. } => Some(device),
             Kind::CommandQueue { device, .. } | Kind::CommandAllocator { device, .. } | Kind::CommandList { device, .. } | Kind::CommandSignature { device, .. } | Kind::QueryHeap { device, .. } | Kind::PipelineLibrary { device } => Some(device),
             Kind::Device { .. } | Kind::Factory | Kind::Adapter { .. } | Kind::Output | Kind::SwapChain { .. } | Kind::AudioEndpoints | Kind::Blob { .. } | Kind::RootSignatureReader { .. } | Kind::VersionedRootSignatureReader { .. } => None,
         }

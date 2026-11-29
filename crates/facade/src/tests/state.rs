@@ -389,18 +389,17 @@ fn a_list_keeps_what_its_state_calls_set_and_starts_anew_at_its_reset() {
 }
 
 #[test]
-fn a_pipeline_is_refused_because_no_program_runs_over_vulkan_yet() {
+fn a_pipeline_without_a_root_signature_or_a_stream_is_refused_with_its_reason() {
     unsafe {
         let dev = device();
         let mut p = D3D12_GRAPHICS_PIPELINE_STATE_DESC { SampleMask: u32::MAX, NumRenderTargets: 1, ..Default::default() };
         p.RTVFormats[0] = crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28);
         let e = dev.CreateGraphicsPipelineState::<ID3D12PipelineState>(&p).unwrap_err();
-        assert_eq!(e.code(), E_NOTIMPL);
-        assert!(e.message().contains("DXIL has no SPIR-V form yet"), "{e}");
+        assert!(e.code() == E_INVALIDARG && e.message().contains("no root signature"), "{e}");
         let e = dev.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC::default()).unwrap_err();
-        assert!(e.code() == E_NOTIMPL && e.message().starts_with("ID3D12Device::CreateComputePipelineState"), "{e}");
+        assert!(e.code() == E_INVALIDARG && e.message().starts_with("ID3D12Device::CreateComputePipelineState"), "{e}");
         let stream = D3D12_PIPELINE_STATE_STREAM_DESC::default();
         let e = dev.cast::<ID3D12Device2>().unwrap().CreatePipelineState::<ID3D12PipelineState>(&stream).unwrap_err();
-        assert!(e.code() == E_NOTIMPL && e.message().contains("no pipeline can be made"), "{e}");
+        assert!(e.code() == E_INVALIDARG && e.message().contains("no stream"), "{e}");
     }
 }

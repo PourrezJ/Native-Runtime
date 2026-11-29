@@ -8,12 +8,14 @@
 //! answers (`crate::features`); heaps, buffers and textures, placed and committed, their sizes
 //! and their footprints in a buffer (`crate::card`, `crate::formats`); descriptor heaps and the
 //! views and samplers written into them (`crate::descriptors`); fences, command queues,
-//! allocators and lists as far as barriers, copies and clears, and the state a list's calls
-//! set (`crate::work`); queries and the queue's clock (`crate::queries`); root signatures and
-//! their serialized form, its writer and readers (`crate::roots`); command signatures
-//! (`crate::signatures`). Pipelines are refused with the reason (`no_pipeline`). Everything
-//! else that needs the card (draws, dispatches, indirect execution, reserved resources, ray
-//! tracing) is NOT YET WRITTEN OVER VULKAN and says E_NOTIMPL or, where Direct3D's signature
+//! allocators and lists: barriers, copies, clears, the state a list's calls set, draws,
+//! dispatches, mesh dispatches and indirect execution (`crate::work`); queries and the queue's
+//! clock (`crate::queries`); root signatures and their serialized form, its writer and readers
+//! (`crate::roots`), and their Vulkan layouts; pipelines of SPIR-V programs
+//! (`crate::pipelines`; DXIL is refused with the reason); the shader-visible heaps as Vulkan
+//! descriptor sets (`crate::views`); command signatures (`crate::signatures`). Everything
+//! else that needs the card (reserved resources, ray tracing, pipeline libraries, bundles) is
+//! NOT YET WRITTEN OVER VULKAN and says E_NOTIMPL or, where Direct3D's signature
 //! has no result, does nothing or answers a value that claims nothing (0), and says so once
 //! on the error stream the first time it is called (`work::owed`).
 //!
@@ -630,8 +632,7 @@ impl ID3D12RootSignature {
     }
 }
 interface!(
-    /// A pipeline state. Nothing makes one: no program can run over Vulkan yet
-    /// (`ID3D12Device::CreateGraphicsPipelineState` says why).
+    /// A pipeline state: a Vulkan pipeline from SPIR-V programs (`crate::pipelines`).
     ID3D12PipelineState, 0x765a30f3_f624_4c6f_a828_ace948622445, kinds: [PipelineState], bases: [ID3D12Object, ID3D12DeviceChild, ID3D12Pageable], parent: ID3D12Pageable, vtable: ID3D12Pageable_Vtbl
 );
 interface!(ID3D12Heap, 0x6b3b2502_6e51_45b3_90ee_9884265e8df3, kinds: [Heap], bases: [ID3D12Object, ID3D12DeviceChild, ID3D12Pageable], parent: ID3D12Pageable, vtable: ID3D12Pageable_Vtbl);
@@ -1023,15 +1024,17 @@ impl ID3D12Device {
             return Err(Error::new(E_INVALIDARG, format!("CreateRootSignature: node mask {nodemask:#x} names a node this one card has not")));
         }
         let signature = crate::roots::Signature::from_container(pblobwithrootsignature).map_err(|e| Error::new(E_INVALIDARG, format!("CreateRootSignature: {e}")))?;
-        ID3D12RootSignature(Object::new(Kind::RootSignature { device: self.clone(), signature, bytes: pblobwithrootsignature.into() })).cast()
+        ID3D12RootSignature(Object::new(Kind::RootSignature { device: self.clone(), signature, bytes: pblobwithrootsignature.into(), layout: Default::default() })).cast()
     }
 
-    /// No pipeline can be made over Vulkan yet: a pipeline's programs are DXIL, and this port
-    /// turns none into SPIR-V, the only form Vulkan runs. The answer is E_NOTIMPL with that
-    /// reason, and nothing is made or given back (no pipeline object stands for one that cannot
-    /// draw).
-    pub unsafe fn CreateGraphicsPipelineState<T: Interface>(&self, _pdesc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> Result<T> {
-        Err(no_pipeline("ID3D12Device::CreateGraphicsPipelineState"))
+    /// A graphics pipeline over Vulkan (`crate::pipelines`): its programs must be SPIR-V
+    /// (DXIL is refused, E_NOTIMPL with the reason: Vulkan runs SPIR-V only, and none is made
+    /// from DXIL here); they are fitted to the root signature's Vulkan layout and to each
+    /// other, and the pipeline is made with dynamic rendering. E_INVALIDARG for a description
+    /// Vulkan cannot be given, with the reason; E_NOTIMPL by name for what is not yet written.
+    pub unsafe fn CreateGraphicsPipelineState<T: Interface>(&self, pdesc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> Result<T> {
+        let Some(d) = (unsafe { pdesc.as_ref() }) else { return Err(Error::new(E_INVALIDARG, "CreateGraphicsPipelineState: no description")) };
+        crate::pipelines::counted(crate::pipelines::graphics(self, &crate::pipelines::Graphics::described(d))).map_err(|e| Error::new(e.code(), format!("ID3D12Device::CreateGraphicsPipelineState: {}", e.message())))?.cast()
     }
 
     /// A fence with the value given (`crate::work::Fence`: a number of this crate's own,
@@ -1119,12 +1122,6 @@ fn place_of(p: &D3D12_HEAP_PROPERTIES) -> Result<vk::Place> {
         (D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE | D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L1) => vk::Place::CardWritable,
         _ => return Err(Error::new(E_INVALIDARG, format!("heap type {} with page property {} in pool {} is no heap Direct3D makes", p.Type.0, p.CPUPageProperty.0, p.MemoryPoolPreference.0))),
     })
-}
-
-/// The answer of every call that would make a pipeline (graphics, compute, from a stream, from
-/// a library): E_NOTIMPL, saying that a program's DXIL has no SPIR-V form yet.
-pub(crate) fn no_pipeline(call: &str) -> Error {
-    Error::new(crate::Win32::Foundation::E_NOTIMPL, format!("{call}: the program's DXIL has no SPIR-V form yet (this port converts no program for Vulkan), so no pipeline can be made"))
 }
 
 /// Whether a description is a texture's (one, two or three dimensions).
@@ -3251,14 +3248,29 @@ impl ID3D12GraphicsCommandList {
         }
     }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn ExecuteIndirect<P0, P2, P4>(&self, _pcommandsignature: P0, _maxcommandcount: u32, _pargumentbuffer: P2, _argumentbufferoffset: u64, _pcountbuffer: P4, _countbufferoffset: u64)
+    /// Draws or dispatches whose arguments the card reads from a buffer (`crate::work`'s
+    /// draw.rs: a signature of one draw, indexed draw, dispatch or mesh dispatch is Vulkan's
+    /// indirect call of that kind; any other is left out, and said).
+    pub unsafe fn ExecuteIndirect<P0, P2, P4>(&self, pcommandsignature: P0, maxcommandcount: u32, pargumentbuffer: P2, argumentbufferoffset: u64, pcountbuffer: P4, countbufferoffset: u64)
     where
         P0: crate::core::Param<ID3D12CommandSignature>,
         P2: crate::core::Param<ID3D12Resource>,
         P4: crate::core::Param<ID3D12Resource>,
     {
-        crate::work::owed!("ID3D12GraphicsCommandList::ExecuteIndirect");
+        if let (Some(l), Some(sig), Some(args)) = (self.list(), pcommandsignature.param(), pargumentbuffer.param()) {
+            let count = pcountbuffer.param();
+            l.execute_indirect(sig.signature(), maxcommandcount, &args, argumentbufferoffset, count.as_ref().map(|c| (c, countbufferoffset)));
+        }
+    }
+
+    /// The render targets and the depth-stencil view: each record read now, as Direct3D reads
+    /// them at the call (`crate::work::List::set_targets`), from the handles given or, with
+    /// `single`, from the range starting at the first.
+    pub unsafe fn OMSetRenderTargets(&self, numrendertargetdescriptors: u32, prendertargetdescriptors: Option<*const D3D12_CPU_DESCRIPTOR_HANDLE>, rtssinglehandletodescriptorrange: impl Into<crate::core::BOOL>, pdepthstencildescriptor: Option<*const D3D12_CPU_DESCRIPTOR_HANDLE>) {
+        if let Some(l) = self.list() {
+            let depth = pdepthstencildescriptor.and_then(|d| unsafe { d.as_ref() }).copied();
+            l.set_targets(numrendertargetdescriptors, prendertargetdescriptors.unwrap_or(std::ptr::null()), rtssinglehandletodescriptorrange.into().as_bool(), depth);
+        }
     }
 
     /// The index buffer (none: unbound), kept in the list (`crate::work::State`).
@@ -3286,19 +3298,25 @@ impl ID3D12GraphicsCommandList {
         }
     }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn DrawInstanced(&self, _vertexcountperinstance: u32, _instancecount: u32, _startvertexlocation: u32, _startinstancelocation: u32) {
-        crate::work::owed!("ID3D12GraphicsCommandList::DrawInstanced");
+    /// A draw (`crate::work`'s draw.rs: the list's state given to Vulkan, then vkCmdDraw).
+    pub unsafe fn DrawInstanced(&self, vertexcountperinstance: u32, instancecount: u32, startvertexlocation: u32, startinstancelocation: u32) {
+        if let Some(l) = self.list() {
+            l.draw(crate::work::Draw::Plain { vertices: vertexcountperinstance, instances: instancecount, first_vertex: startvertexlocation, first_instance: startinstancelocation });
+        }
     }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn DrawIndexedInstanced(&self, _indexcountperinstance: u32, _instancecount: u32, _startindexlocation: u32, _basevertexlocation: i32, _startinstancelocation: u32) {
-        crate::work::owed!("ID3D12GraphicsCommandList::DrawIndexedInstanced");
+    /// An indexed draw (vkCmdDrawIndexed, as DrawInstanced).
+    pub unsafe fn DrawIndexedInstanced(&self, indexcountperinstance: u32, instancecount: u32, startindexlocation: u32, basevertexlocation: i32, startinstancelocation: u32) {
+        if let Some(l) = self.list() {
+            l.draw(crate::work::Draw::Indexed { indices: indexcountperinstance, instances: instancecount, first_index: startindexlocation, base_vertex: basevertexlocation, first_instance: startinstancelocation });
+        }
     }
 
-    /// Not yet written over Vulkan: nothing is done.
-    pub unsafe fn Dispatch(&self, _threadgroupcountx: u32, _threadgroupcounty: u32, _threadgroupcountz: u32) {
-        crate::work::owed!("ID3D12GraphicsCommandList::Dispatch");
+    /// A dispatch (the compute state given to Vulkan, then vkCmdDispatch).
+    pub unsafe fn Dispatch(&self, threadgroupcountx: u32, threadgroupcounty: u32, threadgroupcountz: u32) {
+        if let Some(l) = self.list() {
+            l.dispatch([threadgroupcountx, threadgroupcounty, threadgroupcountz], None);
+        }
     }
 
     /// The whole of a depth-stencil view's depth, stencil or both set to a value
@@ -3420,9 +3438,24 @@ impl ID3D12GraphicsCommandList_Vtbl {
             f
         },
         ClearState: unspelled!("ID3D12GraphicsCommandList::ClearState"),
-        DrawInstanced: not_written!("ID3D12GraphicsCommandList::DrawInstanced", (*mut std::ffi::c_void, u32, u32, u32, u32)),
-        DrawIndexedInstanced: not_written!("ID3D12GraphicsCommandList::DrawIndexedInstanced", (*mut std::ffi::c_void, u32, u32, u32, i32, u32)),
-        Dispatch: not_written!("ID3D12GraphicsCommandList::Dispatch", (*mut std::ffi::c_void, u32, u32, u32)),
+        DrawInstanced: {
+            unsafe extern "system" fn f(this: *mut c_void, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+                unsafe { list_at(&this).DrawInstanced(vertices, instances, first_vertex, first_instance) }
+            }
+            f
+        },
+        DrawIndexedInstanced: {
+            unsafe extern "system" fn f(this: *mut c_void, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+                unsafe { list_at(&this).DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance) }
+            }
+            f
+        },
+        Dispatch: {
+            unsafe extern "system" fn f(this: *mut c_void, x: u32, y: u32, z: u32) {
+                unsafe { list_at(&this).Dispatch(x, y, z) }
+            }
+            f
+        },
         CopyBufferRegion: {
             unsafe extern "system" fn f(this: *mut c_void, dst: *mut c_void, dst_offset: u64, src: *mut c_void, src_offset: u64, bytes: u64) {
                 unsafe { list_at(&this).CopyBufferRegion(arg::<ID3D12Resource>(&dst), dst_offset, arg::<ID3D12Resource>(&src), src_offset, bytes) }
@@ -3442,7 +3475,15 @@ impl ID3D12GraphicsCommandList_Vtbl {
             f
         },
         CopyTiles: unspelled!("ID3D12GraphicsCommandList::CopyTiles"),
-        ResolveSubresource: not_written!("ID3D12GraphicsCommandList::ResolveSubresource", (*mut std::ffi::c_void, *mut std::ffi::c_void, u32, *mut std::ffi::c_void, u32, super::Dxgi::Common::DXGI_FORMAT)),
+        ResolveSubresource: {
+            /// A multisampled subresource resolved into another (`crate::work::List::resolve`).
+            unsafe extern "system" fn f(this: *mut c_void, dst: *mut c_void, dst_sub: u32, src: *mut c_void, src_sub: u32, format: super::Dxgi::Common::DXGI_FORMAT) {
+                if let (Some(l), Some(d), Some(s)) = (unsafe { list_at(&this) }.list(), unsafe { arg::<ID3D12Resource>(&dst) }, unsafe { arg::<ID3D12Resource>(&src) }) {
+                    l.resolve(d, dst_sub, s, src_sub, format);
+                }
+            }
+            f
+        },
         IASetPrimitiveTopology: {
             unsafe extern "system" fn f(this: *mut c_void, topology: super::Direct3D::D3D_PRIMITIVE_TOPOLOGY) {
                 if let Some(l) = unsafe { list_at(&this) }.list() { l.set_topology(topology) }
@@ -3649,7 +3690,12 @@ impl ID3D12GraphicsCommandList_Vtbl {
             }
             f
         },
-        ExecuteIndirect: not_written!("ID3D12GraphicsCommandList::ExecuteIndirect", (*mut std::ffi::c_void, *mut std::ffi::c_void, u32, *mut std::ffi::c_void, u64, *mut std::ffi::c_void, u64)),
+        ExecuteIndirect: {
+            unsafe extern "system" fn f(this: *mut c_void, signature: *mut c_void, max: u32, arguments: *mut c_void, offset: u64, count: *mut c_void, count_offset: u64) {
+                unsafe { list_at(&this).ExecuteIndirect(arg::<ID3D12CommandSignature>(&signature), max, arg::<ID3D12Resource>(&arguments), offset, arg::<ID3D12Resource>(&count), count_offset) }
+            }
+            f
+        },
     };
 }
 
@@ -3801,7 +3847,15 @@ impl ID3D12GraphicsCommandList6_Vtbl {
     /// written over Vulkan (`object::not_written`; `object::unspelled` where the signature is not spelled).
     pub(crate) const OURS: Self = Self {
         base__: ID3D12GraphicsCommandList5_Vtbl::OURS,
-        DispatchMesh: not_written!("ID3D12GraphicsCommandList6::DispatchMesh", (*mut std::ffi::c_void, u32, u32, u32)),
+        DispatchMesh: {
+            /// A mesh pipeline's dispatch (vkCmdDrawMeshTasksEXT, as DrawInstanced).
+            unsafe extern "system" fn f(this: *mut c_void, x: u32, y: u32, z: u32) {
+                if let Some(l) = unsafe { list_at(&this) }.list() {
+                    l.draw(crate::work::Draw::Mesh { x, y, z });
+                }
+            }
+            f
+        },
     };
 }
 
@@ -3862,7 +3916,7 @@ impl ID3D12Device {
                 return Err(Error::new(E_INVALIDARG, format!("CreateDescriptorHeap: a shader-visible heap of type {} with {} slots is more than the {most} this card's programs could be given", desc.Type.0, desc.NumDescriptors)));
             }
         }
-        let slots = crate::descriptors::Slots::new(desc.Type, desc.NumDescriptors as usize).ok_or_else(|| Error::new(E_OUTOFMEMORY, format!("CreateDescriptorHeap: no memory for {} slots", desc.NumDescriptors)))?;
+        let slots = crate::descriptors::Slots::new(desc.Type, desc.NumDescriptors as usize, visible).ok_or_else(|| Error::new(E_OUTOFMEMORY, format!("CreateDescriptorHeap: no memory for {} slots", desc.NumDescriptors)))?;
         ID3D12DescriptorHeap(Object::new(Kind::DescriptorHeap { device: self.clone(), desc: *desc, slots })).cast()
     }
 
@@ -3873,13 +3927,13 @@ impl ID3D12Device {
         crate::descriptors::copy(numdescriptors, destdescriptorrangestart, srcdescriptorrangestart, descriptorheapstype);
     }
 
-    /// No pipeline can be made over Vulkan yet: E_NOTIMPL with the reason
-    /// (`CreateGraphicsPipelineState` says it), and nothing is made or given back.
-    pub unsafe fn CreateComputePipelineState<T>(&self, _pdesc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC) -> crate::core::Result<T>
+    /// A compute pipeline over Vulkan: its program as `CreateGraphicsPipelineState` takes one.
+    pub unsafe fn CreateComputePipelineState<T>(&self, pdesc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC) -> crate::core::Result<T>
     where
         T: crate::core::Interface,
     {
-        Err(no_pipeline("ID3D12Device::CreateComputePipelineState"))
+        let Some(d) = (unsafe { pdesc.as_ref() }) else { return Err(Error::new(E_INVALIDARG, "CreateComputePipelineState: no description")) };
+        crate::pipelines::counted(crate::pipelines::compute(self, (*d.pRootSignature).clone(), &d.CS)).map_err(|e| Error::new(e.code(), format!("ID3D12Device::CreateComputePipelineState: {}", e.message())))?.cast()
     }
 
     /// A command allocator for direct, compute or copy lists: a Vulkan command pool
@@ -4248,13 +4302,15 @@ impl ID3D12Device1_Vtbl {
 }
 
 impl ID3D12Device2 {
-    /// No pipeline can be made over Vulkan yet: E_NOTIMPL with the reason
-    /// (`ID3D12Device::CreateGraphicsPipelineState` says it), and nothing is made or given back.
-    pub unsafe fn CreatePipelineState<T>(&self, _pdesc: *const D3D12_PIPELINE_STATE_STREAM_DESC) -> crate::core::Result<T>
+    /// A pipeline from a stream of subobjects (`crate::pipelines::Graphics::stream` reads it):
+    /// graphics, mesh or compute, as `ID3D12Device::CreateGraphicsPipelineState` makes them.
+    pub unsafe fn CreatePipelineState<T>(&self, pdesc: *const D3D12_PIPELINE_STATE_STREAM_DESC) -> crate::core::Result<T>
     where
         T: crate::core::Interface,
     {
-        Err(no_pipeline("ID3D12Device2::CreatePipelineState"))
+        let Some(d) = (unsafe { pdesc.as_ref() }) else { return Err(Error::new(E_INVALIDARG, "CreatePipelineState: no description")) };
+        let dev: ID3D12Device = self.cast()?;
+        crate::pipelines::counted(unsafe { crate::pipelines::from_stream(&dev, d) }).map_err(|e| Error::new(e.code(), format!("ID3D12Device2::CreatePipelineState: {}", e.message())))?.cast()
     }
 }
 #[repr(C)]
@@ -4500,7 +4556,6 @@ impl ID3D12Device10_Vtbl {
 interface!(ID3D12CommandSignature, 0xc36a797c_ec80_4f0a_8985_a7b2475082d1, kinds: [CommandSignature], bases: [ID3D12Object, ID3D12DeviceChild, ID3D12Pageable], parent: ID3D12Pageable, vtable: ID3D12Pageable_Vtbl);
 impl ID3D12CommandSignature {
     /// The signature as described at its creation.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn signature(&self) -> &crate::signatures::Signature {
         match &self.0.kind {
             Kind::CommandSignature { signature, .. } => signature,

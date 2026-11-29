@@ -10,17 +10,16 @@
 //! Direct3D's answer for a feature it does not know.
 //!
 //! These answers say what the card can do, not what this port has written: a call that would
-//! use a capability (a mesh program, a ray query) still answers "not yet written" itself.
+//! use a capability not written (a ray query, tessellation) still answers "not yet written"
+//! itself.
 //!
-//! THREE ANSWERS ARE PROMISES, not facts of today: nothing behind them runs yet, because no
-//! program runs until pipelines are written. Each is the most the card's Vulkan features
-//! allow the later work to honour, and that work must keep it or lower it:
-//! - the shader model (`shader_model`): programs of that model will be translated to SPIR-V
-//!   and run on this card;
+//! Three answers are what pipelines and draws (`crate::pipelines`, `crate::views`) keep:
+//! - the shader model (`shader_model`): programs of that model, translated to SPIR-V, run on
+//!   this card (the translator's SPIR-V; DXIL itself is refused);
 //! - the root signature version (`ROOT_SIGNATURE_VERSION`): root signatures of that version
-//!   will be read and bound;
+//!   are read and bound;
 //! - the sizes of the shader-visible descriptor heaps (`visible_heap_sizes`, OPTIONS19):
-//!   every slot of a heap that large will be reachable by a program.
+//!   every slot of a heap that large is reachable by a program (each heap is one Vulkan set).
 
 use crate::core::{Error, Result, BOOL};
 use crate::Win32::Foundation::E_INVALIDARG;
@@ -92,6 +91,16 @@ fn shader_model(card: &vk::Card) -> i32 {
 /// samplers.
 const ROOT_SIGNATURE_VERSION: i32 = 2;
 
+/// The descriptors one stage may reach beside the two heaps: the root's own (constants and
+/// views, at most 64 a root signature) and static samplers (at most 2032), rounded up.
+const VIEWS_MARGIN: u32 = 4096;
+
+/// The views a heap may have (`visible_heap_sizes`), for a sampler heap of `samplers`.
+pub(crate) fn views_most(f: &vk::Facts, samplers: u32) -> u32 {
+    let mutable = f.max_stage_update_after_bind.saturating_sub(samplers + VIEWS_MARGIN) / 6;
+    f.max_set_sampled_images.min(f.max_set_storage_images).min(f.max_set_uniform_buffers).min(f.max_set_storage_buffers).min(f.max_update_after_bind_descriptors / 4).min(mutable)
+}
+
 /// Direct3D's own limit for a shader-visible sampler heap.
 const MAX_SHADER_VISIBLE_SAMPLERS: u32 = 2048;
 
@@ -105,13 +114,19 @@ const MAX_SHADER_VISIBLE_SAMPLERS: u32 = 2048;
 /// may hold together, so the four arrays fit. For samplers: the card's per-set limit, and
 /// Direct3D's own 2048 at most. Both 0 on a card without descriptor indexing: there no
 /// program could be given a heap at all.
+///
+/// Since draws are written, a view heap is one array of Vulkan's mutable descriptors (each of
+/// any of six kinds: `crate::views`), which counts against a stage's limit of all descriptors
+/// updated after binding once for each kind: the views are also at most a sixth of what one
+/// stage may reach (maxPerStageUpdateAfterBindResources), less the sampler heap's and a
+/// margin for the root's own (`VIEWS_MARGIN`).
 pub(crate) fn visible_heap_sizes(card: &vk::Card) -> (u32, u32) {
     let f = card.facts();
     if !f.descriptor_indexing {
         return (0, 0);
     }
-    let views = f.max_set_sampled_images.min(f.max_set_storage_images).min(f.max_set_uniform_buffers).min(f.max_set_storage_buffers).min(f.max_update_after_bind_descriptors / 4);
-    (views, f.max_set_samplers.min(MAX_SHADER_VISIBLE_SAMPLERS))
+    let samplers = f.max_set_samplers.min(MAX_SHADER_VISIBLE_SAMPLERS);
+    (views_most(f, samplers), samplers)
 }
 
 /// The feature level a device on this card is made at, or what the card lacks for the least

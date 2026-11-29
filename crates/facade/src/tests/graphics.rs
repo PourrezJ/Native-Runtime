@@ -47,7 +47,7 @@ impl Rig {
     /// One subresource of `texture`, which is in state `state`, copied to a read-back buffer
     /// laid out as GetCopyableFootprints says: its bytes row by row without the padding
     /// between rows, and the footprint.
-    unsafe fn read(&mut self, texture: &ID3D12Resource, subresource: u32, state: D3D12_RESOURCE_STATES) -> (Vec<u8>, D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
+    pub(super) unsafe fn read(&mut self, texture: &ID3D12Resource, subresource: u32, state: D3D12_RESOURCE_STATES) -> (Vec<u8>, D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
         unsafe {
             let (mut fp, mut rows, mut row_bytes, mut total) = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(), 0u32, 0u64, 0u64);
             self.dev.GetCopyableFootprints(&texture.GetDesc(), subresource, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), Some(&mut total));
@@ -79,11 +79,11 @@ impl Drop for Rig {
 
 /// A resource in a structure that holds one without a reference of its own, as the callers
 /// of these calls write it.
-unsafe fn held(resource: &ID3D12Resource) -> ManuallyDrop<Option<ID3D12Resource>> {
+pub(super) unsafe fn held(resource: &ID3D12Resource) -> ManuallyDrop<Option<ID3D12Resource>> {
     unsafe { std::mem::transmute_copy(resource) }
 }
 
-unsafe fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+pub(super) unsafe fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -92,10 +92,10 @@ unsafe fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, a
 }
 
 /// A copy location: a texture's subresource, and a buffer laid out by a footprint.
-unsafe fn indexed(texture: &ID3D12Resource, subresource: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+pub(super) unsafe fn indexed(texture: &ID3D12Resource, subresource: u32) -> D3D12_TEXTURE_COPY_LOCATION {
     D3D12_TEXTURE_COPY_LOCATION { pResource: unsafe { held(texture) }, Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource } }
 }
-unsafe fn placed(buffer: &ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> D3D12_TEXTURE_COPY_LOCATION {
+pub(super) unsafe fn placed(buffer: &ID3D12Resource, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> D3D12_TEXTURE_COPY_LOCATION {
     D3D12_TEXTURE_COPY_LOCATION { pResource: unsafe { held(buffer) }, Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint } }
 }
 
@@ -118,7 +118,7 @@ pub(super) unsafe fn heap_of(dev: &ID3D12Device, ty: D3D12_DESCRIPTOR_HEAP_TYPE,
     (heap, start)
 }
 
-fn slot(start: D3D12_CPU_DESCRIPTOR_HANDLE, index: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+pub(super) fn slot(start: D3D12_CPU_DESCRIPTOR_HANDLE, index: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
     D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + index * 64 }
 }
 

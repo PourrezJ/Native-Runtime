@@ -10,6 +10,10 @@
 //!   real constant-buffer views and the title's buffer views), so one run serves one form. A
 //!   pipeline with a stage the engine lacks is skipped and counted.
 //! - **Lookup:** the container's digest; lane A's override folder first, then the engine cache.
+//!   A program is `<key>.dxil` on Windows and `<key>.spv` (SPIR-V, for the facade's Vulkan) on
+//!   Linux (`shader::overrides::PROGRAM`), beside the same `.bind`; the forms (`.qm`, `.tc`,
+//!   mesh pairs, rect geometry programs) likewise. A program with no file of that kind is a
+//!   missing program, as a container the cache lacks is.
 //! - **Root signature, per pipeline,** from its stages' `.bind`: user data as 32-bit root
 //!   constants at b0 in space 0 (one parameter per stage, that stage's visibility), the slot
 //!   table at t255 in space 1, the title's root views at b/t/u<i> in space 1 (i the title's root
@@ -352,17 +356,18 @@ pub(crate) fn program(container: &[u8]) -> Result<Program, String> {
     };
     let dir = dir().join("dxil");
     let cached_bind = || cache_read(&dir.join(format!("{key}.bind")));
+    let ext = shader::overrides::PROGRAM;
     let (dxil, bind): (Option<Arc<[u8]>>, Option<Vec<u8>>) = match shader::overrides::find(&key, &profile) {
         Some(o) => {
             OVERRIDES_USED.hit();
             (Some(o.dxil), o.bind.map(|b| b.to_vec()).or_else(cached_bind))
         }
-        None => (cache_read(&dir.join(format!("{key}.dxil"))).map(Into::into), cached_bind()),
+        None => (cache_read(&dir.join(format!("{key}.{ext}"))).map(Into::into), cached_bind()),
     };
     // Not in the offline cache: translated here, on a pipeline worker, and written into it.
     let (dxil, bind) = match (dxil, bind) {
         (None, _) | (_, None) if crate::later::on_worker() && !pair_forms_only(&key) && translate_here(container, &key) => {
-            (cache_read(&dir.join(format!("{key}.dxil"))).map(Into::into), cached_bind())
+            (cache_read(&dir.join(format!("{key}.{ext}"))).map(Into::into), cached_bind())
         }
         x => x,
     };
@@ -398,6 +403,13 @@ static TRANSLATE_REFUSED: host::Counter = host::Counter::new("gfx: programs the 
 /// run finds it there. `ONYX_TRANSLATE_MISSES=0`: not translated.
 fn translate_here(container: &[u8], key: &str) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    // Off Windows the conversion engine's run-time form writes DXIL only (its SPIR-V comes from
+    // the offline build, `xlate build --spirv`): a miss stays a miss there, logged once.
+    if !cfg!(windows) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| host::log!("gfx: programs the engine cache lacks are not translated at run time on this system (the SPIR-V form comes from the offline build)"));
+        return false;
+    }
     if !*ON.get_or_init(|| std::env::var("ONYX_TRANSLATE_MISSES").as_deref() != Ok("0")) {
         return false;
     }
@@ -448,7 +460,7 @@ fn files(base: std::path::PathBuf, key: &str) -> Option<Result<Program, String>>
         return p.clone();
     }
     let with = |ext: &str| cache_read(std::path::Path::new(&format!("{}.{ext}", base.display())));
-    let p = with("dxil").zip(with("bind")).map(|(dxil, b)| {
+    let p = with(shader::overrides::PROGRAM).zip(with("bind")).map(|(dxil, b)| {
         parse(&String::from_utf8_lossy(&b)).map(|bind| Program { dxil: dxil.into(), bind: Arc::new(Bind { key: key.to_string(), ..bind }), key: key.to_string() }).map_err(|e| {
             host::log!("gfx: engine program {}: {e}", base.display());
             BIND_REFUSED.hit();
@@ -889,7 +901,7 @@ impl Bounded {
     /// `key`'s program with `form` (".tc": bounded; "": the plain one, for comparison).
     pub(crate) fn files(key: &str, form: &str) -> Option<Arc<Bounded>> {
         let d = dir().join("dxil");
-        let dxil = cache_read(&d.join(format!("{key}{form}.dxil")))?;
+        let dxil = cache_read(&d.join(format!("{key}{form}.{}", shader::overrides::PROGRAM)))?;
         let bind = parse(&String::from_utf8_lossy(&cache_read(&d.join(format!("{key}{form}.bind")))?)).ok()?;
         Some(Arc::new(Bounded { dxil: dxil.into(), bind, made: OnceLock::new() }))
     }
@@ -993,7 +1005,7 @@ pub(crate) fn rect_gs(vs: &[u8]) -> Option<Arc<[u8]>> {
     static M: OnceLock<HashMap<String, String>> = OnceLock::new();
     let m = M.get_or_init(|| std::fs::read_to_string(dir().join("rectgs.tsv")).unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(v, g)| (v.to_string(), g.to_string())).collect());
     let g = m.get(&shader::overrides::digest(vs)?)?;
-    cache_read(&dir().join("rectgs").join(format!("{g}.dxil"))).map(Into::into)
+    cache_read(&dir().join("rectgs").join(format!("{g}.{}", shader::overrides::PROGRAM))).map(Into::into)
 }
 
 #[cfg(test)]

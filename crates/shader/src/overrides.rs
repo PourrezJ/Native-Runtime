@@ -12,14 +12,24 @@
 //!
 //! `shader-tool show <key>` writes a program's readable form, the starting point for an
 //! `.hlsl` here.
+//!
+//! On Linux a program is SPIR-V (the Vulkan form the translator writes beside the `.bind`):
+//! there the override is `<key>.spv` (`PROGRAM`), and an `.hlsl` is not compiled (the PC
+//! compiler is a Windows library; its absence is logged, and the converted program is used).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// The extension of a converted program's file: DXIL on Windows (Direct3D 12 runs it), SPIR-V
+/// elsewhere (Vulkan runs it, through the facade). The engine cache and the override folder
+/// both name programs `<key>.<PROGRAM>`, beside `<key>.bind`.
+pub const PROGRAM: &str = if cfg!(windows) { "dxil" } else { "spv" };
+
 /// A replacement program.
 #[derive(Clone, Debug)]
 pub struct Override {
+    /// The program's bytes: DXIL on Windows, SPIR-V elsewhere (`PROGRAM`).
     pub dxil: Arc<[u8]>,
     /// The binding record beside it (`<key>.bind`), passed through unread; None: keep the
     /// converted program's own.
@@ -68,7 +78,7 @@ pub fn find_in(dir: &Path, key: &str, profile: &str) -> Option<Override> {
         return None;
     }
     let bind = std::fs::read(dir.join(format!("{key}.bind"))).ok().map(Arc::from);
-    let dxil = dir.join(format!("{key}.dxil"));
+    let dxil = dir.join(format!("{key}.{PROGRAM}"));
     if let Ok(b) = std::fs::read(&dxil) {
         return Some(Override { dxil: Arc::from(b), bind, from: dxil });
     }
@@ -95,11 +105,12 @@ mod tests {
         d
     }
 
-    /// A .dxil is taken as it is, with its .bind; a key not there, or not a key, is no override.
+    /// A program (.dxil on Windows, .spv elsewhere: `PROGRAM`) is taken as it is, with its
+    /// .bind; a key not there, or not a key, is no override.
     #[test]
     fn a_dxil_with_its_bind_replaces_the_program() {
         let d = dir("dxil");
-        std::fs::write(d.join("00ab12cd34ef567800ab12cd34ef5678.dxil"), b"DXBC-not-really").unwrap();
+        std::fs::write(d.join(format!("00ab12cd34ef567800ab12cd34ef5678.{PROGRAM}")), b"DXBC-not-really").unwrap();
         std::fs::write(d.join("00ab12cd34ef567800ab12cd34ef5678.bind"), b"bind").unwrap();
         let o = find_in(&d, "00ab12cd34ef567800ab12cd34ef5678", "ps_6_6").unwrap();
         assert_eq!(&*o.dxil, b"DXBC-not-really");
@@ -115,6 +126,12 @@ mod tests {
         let d = dir("hlsl");
         std::fs::write(d.join("00000000000000000000000000000001.hlsl"), "float4 main() : SV_Target { return float4(1, 0, 1, 1); }\n").unwrap();
         std::fs::write(d.join("00000000000000000000000000000002.hlsl"), "float4 main() : SV_Target { return nope; }\n").unwrap();
+        // Off Windows the PC compiler (a Windows library) is not there: no .hlsl compiles, and
+        // the converted program stays, as the module's text says.
+        if cfg!(not(windows)) {
+            assert!(find_in(&d, "00000000000000000000000000000001", "ps_6_6").is_none());
+            return;
+        }
         let o = find_in(&d, "00000000000000000000000000000001", "ps_6_6").unwrap();
         assert_eq!(&o.dxil[..4], b"DXBC", "a DXIL container");
         assert!(o.bind.is_none() && o.from.extension().unwrap() == "hlsl");
@@ -127,6 +144,6 @@ mod tests {
         std::env::set_var("ONYX_SHADER_OVERRIDES", "0");
         assert!(folder().is_none());
         std::env::remove_var("ONYX_SHADER_OVERRIDES");
-        assert!(folder().is_some_and(|f| f.ends_with(r"mods\shaders")));
+        assert!(folder().is_some_and(|f| f.ends_with(Path::new("mods").join("shaders"))));
     }
 }

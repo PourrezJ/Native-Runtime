@@ -1,0 +1,752 @@
+//! The descriptor heaps as Vulkan sees them: what a program reads through a heap.
+//!
+//! The model (the binding contract is the translator's, `crate::spirv` lists it):
+//! - **A shader-visible view heap is one Vulkan descriptor set** (`HeapSet`) of one binding:
+//!   an array of Vulkan's mutable descriptors (VK_EXT_mutable_descriptor_type), as long as the
+//!   heap, each element of any of the six kinds a Direct3D view becomes (sampled picture,
+//!   storage picture, uniform or storage texel buffer, uniform or storage buffer). Slot `k`
+//!   of the heap is element `k`. The set is made with the heap and lives as long; its binding
+//!   is updated after binding, partly bound, of a variable count (descriptor indexing), so
+//!   binding a heap to a list (SetDescriptorHeaps) is binding its set, and a view written
+//!   into the heap at any time reaches every list that runs after.
+//! - **A shader-visible sampler heap** is likewise a set of one binding of samplers.
+//! - **A descriptor is written into the set when its slot is written**: CreateShaderResourceView,
+//!   CreateUnorderedAccessView, CreateConstantBufferView and CreateSampler at a slot of a
+//!   shader-visible heap, and CopyDescriptorsSimple into one (`crate::descriptors` calls
+//!   `HeapSet::write` with the slot's new record). A heap that is not shader-visible has no
+//!   set: its records are copied out of it, and the copy makes the Vulkan descriptor from the
+//!   record (`descriptor`), as the program will read it.
+//! - **The Vulkan objects a descriptor needs** (a picture's view, a typed buffer's view, a
+//!   sampler) are made from the record when first needed and kept, one per distinct
+//!   description: a picture's and a buffer's views belong to their resource and go when it
+//!   goes (`forget_image`, `forget_buffer`), as Direct3D lets a view outlive its resource as
+//!   long as it is not used; samplers are kept for the run (there are few distinct ones).
+//! - Every view of a picture is in the GENERAL layout (`crate::work`'s rule: a texture is in
+//!   GENERAL in every state but the render-target and depth-write ones).
+//!
+//! The root's own descriptors (constants, root views) and static samplers are not here: the
+//! pipeline's layout has them (`crate::pipelines`), the constants and root views pushed with
+//! each draw (`crate::work`).
+
+use crate::descriptors::Slot;
+use crate::Win32::Graphics::Direct3D12::*;
+use crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, OnceLock};
+use vk::ash::vk as raw;
+
+/// A fault of a kind said on the error stream the first time it is met (with what it was), and
+/// counted after.
+pub(crate) fn once(kind: &str, what: impl FnOnce() -> String) {
+    static SAID: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+    let mut s = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let n = s.get_or_insert_with(HashMap::new).entry(kind.to_string()).or_insert(0);
+    *n += 1;
+    if *n == 1 {
+        eprintln!("facade: {kind}: {} (said once)", what());
+    }
+}
+
+/// What the card was given and refused, said on the error stream every five seconds while it
+/// changes (started by the first pipeline): pipelines made and refused, draws and dispatches
+/// recorded and left out, descriptors written into heaps' sets and not made.
+pub(crate) struct Tally {
+    pub pipelines: std::sync::atomic::AtomicU64,
+    pub refused: std::sync::atomic::AtomicU64,
+    pub recorded: std::sync::atomic::AtomicU64,
+    pub left_out: std::sync::atomic::AtomicU64,
+    pub descriptors: std::sync::atomic::AtomicU64,
+    pub not_made: std::sync::atomic::AtomicU64,
+}
+pub(crate) static TALLY: Tally = Tally { pipelines: AtomicU64::new(0), refused: AtomicU64::new(0), recorded: AtomicU64::new(0), left_out: AtomicU64::new(0), descriptors: AtomicU64::new(0), not_made: AtomicU64::new(0) };
+
+impl Tally {
+    pub(crate) fn add(&self, what: &std::sync::atomic::AtomicU64) {
+        what.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new().name("facade: the tally".into()).spawn(|| {
+                let mut last = [0u64; 6];
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    let t = &TALLY;
+                    let now = [&t.pipelines, &t.refused, &t.recorded, &t.left_out, &t.descriptors, &t.not_made].map(|a| a.load(std::sync::atomic::Ordering::Relaxed));
+                    if now != last {
+                        eprintln!("facade: pipelines made {}, refused {}; draws and dispatches recorded {}, left out {}; heap descriptors written {}, not made {}", now[0], now[1], now[2], now[3], now[4], now[5]);
+                        last = now;
+                    }
+                }
+            });
+        });
+    }
+}
+
+/// The kinds a view heap's slot may hold: the mutable binding's list.
+const VIEW_KINDS: [raw::DescriptorType; 6] = [
+    raw::DescriptorType::SAMPLED_IMAGE,
+    raw::DescriptorType::STORAGE_IMAGE,
+    raw::DescriptorType::UNIFORM_TEXEL_BUFFER,
+    raw::DescriptorType::STORAGE_TEXEL_BUFFER,
+    raw::DescriptorType::UNIFORM_BUFFER,
+    raw::DescriptorType::STORAGE_BUFFER,
+];
+
+/// What every pipeline's layout shares: the layouts of a view heap's set and a sampler heap's
+/// set, as long as the largest heaps the card allows (`crate::features::visible_heap_sizes`),
+/// and a set of each of one slot for a list that has no heap of that type bound.
+pub(crate) struct Shared {
+    pub card: Arc<vk::Card>,
+    pub views: raw::DescriptorSetLayout,
+    pub samplers: raw::DescriptorSetLayout,
+    pub most_views: u32,
+    pub most_samplers: u32,
+    pub no_views: HeapSet,
+    pub no_samplers: HeapSet,
+}
+
+/// The shared layouts, made at the first ask; why there are none on a card that lacks what
+/// they need (descriptor indexing, mutable descriptors, push descriptors), the same at every ask.
+pub(crate) fn shared() -> Result<&'static Shared, String> {
+    static S: OnceLock<Result<Shared, String>> = OnceLock::new();
+    S.get_or_init(|| {
+        let card = crate::card::shared()?;
+        let e = card.enabled();
+        let mut lacks = Vec::new();
+        if !card.facts().descriptor_indexing {
+            lacks.push("descriptor indexing");
+        }
+        if !e.mutable {
+            lacks.push("mutable descriptors (VK_EXT_mutable_descriptor_type)");
+        }
+        if e.push_descriptors == 0 {
+            lacks.push("push descriptors (VK_KHR_push_descriptor)");
+        }
+        if !lacks.is_empty() {
+            return Err(format!("{} has no {}: no program can be given a descriptor heap", card.name(), lacks.join(", no ")));
+        }
+        let (most_views, most_samplers) = crate::features::visible_heap_sizes(&card);
+        let views = set_layout(&card, false, most_views)?;
+        let samplers = set_layout(&card, true, most_samplers)?;
+        let no_views = HeapSet::made(&card, views, false, 1)?;
+        let no_samplers = HeapSet::made(&card, samplers, true, 1)?;
+        Ok(Shared { card, views, samplers, most_views, most_samplers, no_views, no_samplers })
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
+/// A heap's set layout: one binding of `most` descriptors (mutable views, or samplers),
+/// updated after binding, partly bound, of a variable count.
+fn set_layout(card: &vk::Card, samplers: bool, most: u32) -> Result<raw::DescriptorSetLayout, String> {
+    use raw::DescriptorBindingFlags as F;
+    let flags = [F::UPDATE_AFTER_BIND | F::UPDATE_UNUSED_WHILE_PENDING | F::PARTIALLY_BOUND | F::VARIABLE_DESCRIPTOR_COUNT];
+    let ty = if samplers { raw::DescriptorType::SAMPLER } else { raw::DescriptorType::MUTABLE_EXT };
+    let bindings = [raw::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(ty).descriptor_count(most).stage_flags(raw::ShaderStageFlags::ALL)];
+    let lists = [raw::MutableDescriptorTypeListEXT::default().descriptor_types(&VIEW_KINDS)];
+    let mut mutable = raw::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&lists);
+    let mut binding_flags = raw::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
+    let mut info = raw::DescriptorSetLayoutCreateInfo::default().flags(raw::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL).bindings(&bindings).push_next(&mut binding_flags);
+    if !samplers {
+        info = info.push_next(&mut mutable);
+    }
+    unsafe { card.device.create_descriptor_set_layout(&info, None) }.map_err(|e| format!("vk: a descriptor heap's set layout ({most} {}): {e:?}", if samplers { "samplers" } else { "views" }))
+}
+
+/// A shader-visible heap's Vulkan set: its pool, the set, and a lock (Vulkan asks a set's
+/// writes to be made one at a time).
+pub(crate) struct HeapSet {
+    card: Arc<vk::Card>,
+    pool: raw::DescriptorPool,
+    pub set: raw::DescriptorSet,
+    count: u32,
+    samplers: bool,
+    writing: Mutex<()>,
+}
+// The handles are Vulkan's; who writes is ordered by `writing`.
+unsafe impl Send for HeapSet {}
+unsafe impl Sync for HeapSet {}
+
+impl HeapSet {
+    /// The set of a shader-visible heap of `count` slots (samplers or views).
+    pub(crate) fn new(samplers: bool, count: u32) -> Result<HeapSet, String> {
+        let s = shared()?;
+        let most = if samplers { s.most_samplers } else { s.most_views };
+        if count > most {
+            return Err(format!("a heap of {count} slots is more than the {most} its set may hold"));
+        }
+        Self::made(&s.card, if samplers { s.samplers } else { s.views }, samplers, count)
+    }
+
+    fn made(card: &Arc<vk::Card>, layout: raw::DescriptorSetLayout, samplers: bool, count: u32) -> Result<HeapSet, String> {
+        let ty = if samplers { raw::DescriptorType::SAMPLER } else { raw::DescriptorType::MUTABLE_EXT };
+        let sizes = [raw::DescriptorPoolSize { ty, descriptor_count: count }];
+        let lists = [raw::MutableDescriptorTypeListEXT::default().descriptor_types(&VIEW_KINDS)];
+        let mut mutable = raw::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&lists);
+        let mut info = raw::DescriptorPoolCreateInfo::default().flags(raw::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND).max_sets(1).pool_sizes(&sizes);
+        if !samplers {
+            info = info.push_next(&mut mutable);
+        }
+        let d = &card.device;
+        let pool = unsafe { d.create_descriptor_pool(&info, None) }.map_err(|e| format!("vk: a descriptor heap's pool of {count}: {e:?}"))?;
+        let counts = [count];
+        let mut variable = raw::DescriptorSetVariableDescriptorCountAllocateInfo::default().descriptor_counts(&counts);
+        let layouts = [layout];
+        let set = match unsafe { d.allocate_descriptor_sets(&raw::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts).push_next(&mut variable)) } {
+            Ok(s) => s[0],
+            Err(e) => {
+                unsafe { d.destroy_descriptor_pool(pool, None) };
+                return Err(format!("vk: a descriptor heap's set of {count}: {e:?}"));
+            }
+        };
+        Ok(HeapSet { card: card.clone(), pool, set, count, samplers, writing: Mutex::new(()) })
+    }
+
+    /// Slot `index` given `slot`'s record, as the program will read it (`descriptor`). A
+    /// record that makes no descriptor (an empty slot, a kind of view not written, a view
+    /// whose resource is gone) leaves the slot's descriptor as it was, and is said.
+    pub(crate) fn write(&self, index: u32, slot: &Slot) {
+        if index >= self.count {
+            return;
+        }
+        let d = match descriptor(slot) {
+            Ok(Some(d)) => d,
+            Ok(None) => return,
+            Err(e) => {
+                TALLY.add(&TALLY.not_made);
+                let kind = e.split(&[':', '('][..]).next().unwrap_or("").trim().to_string();
+                return once(&format!("a descriptor not made ({kind})"), || e);
+            }
+        };
+        TALLY.add(&TALLY.descriptors);
+        if self.samplers != matches!(d, Descriptor::Sampler(_)) {
+            return once("a descriptor of the wrong kind of heap", || format!("{d:?} into a {} heap", if self.samplers { "sampler" } else { "view" }));
+        }
+        let (images, buffers, texels);
+        let mut w = raw::WriteDescriptorSet::default().dst_set(self.set).dst_binding(0).dst_array_element(index);
+        match d {
+            Descriptor::Image(ty, view) => {
+                images = [raw::DescriptorImageInfo { sampler: raw::Sampler::null(), image_view: view, image_layout: raw::ImageLayout::GENERAL }];
+                w = w.descriptor_type(ty).image_info(&images);
+            }
+            Descriptor::Sampler(s) => {
+                images = [raw::DescriptorImageInfo { sampler: s, image_view: raw::ImageView::null(), image_layout: raw::ImageLayout::UNDEFINED }];
+                w = w.descriptor_type(raw::DescriptorType::SAMPLER).image_info(&images);
+            }
+            Descriptor::Buffer(ty, buffer, offset, range) => {
+                buffers = [raw::DescriptorBufferInfo { buffer, offset, range }];
+                w = w.descriptor_type(ty).buffer_info(&buffers);
+            }
+            Descriptor::Texel(ty, view) => {
+                texels = [view];
+                w = w.descriptor_type(ty).texel_buffer_view(&texels);
+            }
+            Descriptor::Null(ty) => {
+                if !self.card.enabled().null_descriptor {
+                    return;
+                }
+                match ty {
+                    raw::DescriptorType::SAMPLED_IMAGE | raw::DescriptorType::STORAGE_IMAGE => {
+                        images = [raw::DescriptorImageInfo { sampler: raw::Sampler::null(), image_view: raw::ImageView::null(), image_layout: raw::ImageLayout::GENERAL }];
+                        w = w.descriptor_type(ty).image_info(&images);
+                    }
+                    raw::DescriptorType::UNIFORM_TEXEL_BUFFER | raw::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                        texels = [raw::BufferView::null()];
+                        w = w.descriptor_type(ty).texel_buffer_view(&texels);
+                    }
+                    _ => {
+                        buffers = [raw::DescriptorBufferInfo { buffer: raw::Buffer::null(), offset: 0, range: raw::WHOLE_SIZE }];
+                        w = w.descriptor_type(ty).buffer_info(&buffers);
+                    }
+                }
+            }
+        }
+        // `descriptor_count` is set by the array given (1).
+        let _held = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { self.card.device.update_descriptor_sets(&[w], &[]) };
+    }
+}
+
+impl Drop for HeapSet {
+    fn drop(&mut self) {
+        unsafe { self.card.device.destroy_descriptor_pool(self.pool, None) };
+    }
+}
+
+/// One Vulkan descriptor, as a slot's record makes it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Descriptor {
+    Image(raw::DescriptorType, raw::ImageView),
+    /// A uniform or storage buffer: (kind, buffer, offset, range).
+    Buffer(raw::DescriptorType, raw::Buffer, u64, u64),
+    Texel(raw::DescriptorType, raw::BufferView),
+    Sampler(raw::Sampler),
+    /// A null view of this kind (Direct3D's null descriptor: reads give zeros).
+    Null(raw::DescriptorType),
+}
+
+/// The Vulkan descriptor a slot's record makes: Ok(None) for an empty slot (nothing to write);
+/// an error naming what could not be made.
+pub(crate) fn descriptor(slot: &Slot) -> Result<Option<Descriptor>, String> {
+    use crate::descriptors::{CBV, SAMPLER, SRV, UAV};
+    match slot.kind {
+        SRV => shader_resource(slot).map(Some),
+        UAV => unordered_access(slot).map(Some),
+        CBV => constant_buffer(slot.desc::<D3D12_CONSTANT_BUFFER_VIEW_DESC>()).map(Some),
+        SAMPLER => sampler(&sampler_of(&slot.sampler())).map(|s| Some(Descriptor::Sampler(s))),
+        0 => Ok(None),
+        k => Err(format!("a record of kind {k} in a view heap")),
+    }
+}
+
+/// The live resource a view's record names (None: a null view).
+fn resource_of(slot: &Slot) -> Result<Option<ID3D12Resource>, String> {
+    match slot.resource() {
+        0 => Ok(None),
+        n => crate::descriptors::resource(n).map(Some).ok_or_else(|| "a view of a resource that is gone".to_string()),
+    }
+}
+
+/// A buffer view's range in bytes: (first byte, bytes), or why it is none Vulkan takes.
+fn buffer_range(buffer: &ID3D12Resource, first: u64, count: u32, bytes: u64, storage: bool) -> Result<(raw::Buffer, u64, u64), String> {
+    let b = buffer.buffer().ok_or("a buffer view of a resource with no buffer on the card")?;
+    let size = unsafe { buffer.GetDesc() }.Width;
+    let offset = first * bytes;
+    let card = crate::card::shared()?;
+    let line = if storage { card.limits.min_storage_buffer_offset_alignment } else { card.limits.min_texel_buffer_offset_alignment }.max(1);
+    if offset % line != 0 {
+        return Err(format!("a buffer view at byte {offset}, off the card's {line}-byte line"));
+    }
+    if offset >= size {
+        return Err(format!("a buffer view at byte {offset} of a buffer of {size}"));
+    }
+    Ok((b.raw(), offset, (count as u64 * bytes).min(size - offset)))
+}
+
+fn shader_resource(slot: &Slot) -> Result<Descriptor, String> {
+    let desc = slot.desc::<D3D12_SHADER_RESOURCE_VIEW_DESC>();
+    let Some(res) = resource_of(slot)? else {
+        // A null view: of the kind its description names.
+        let ty = match desc.map(|d| (d.ViewDimension.0, unsafe { d.Anonymous.Buffer })) {
+            Some((1, b)) if b.Flags.0 & 1 != 0 || b.StructureByteStride != 0 => raw::DescriptorType::STORAGE_BUFFER,
+            Some((1, _)) => raw::DescriptorType::UNIFORM_TEXEL_BUFFER,
+            _ => raw::DescriptorType::SAMPLED_IMAGE,
+        };
+        return Ok(Descriptor::Null(ty));
+    };
+    if let Some(t) = res.texture() {
+        let d = desc.unwrap_or_else(|| default_srv(t));
+        let mapping = d.Shader4ComponentMapping;
+        let a = &d.Anonymous;
+        // (view type, levels, layers, plane) by Direct3D's dimension numbers.
+        let (ty, (level, levels), (layer, layers), plane) = unsafe {
+            match d.ViewDimension.0 {
+                2 => (raw::ImageViewType::TYPE_1D, (a.Texture1D.MostDetailedMip, a.Texture1D.MipLevels), (0, 1), 0),
+                3 => (raw::ImageViewType::TYPE_1D_ARRAY, (a.Texture1DArray.MostDetailedMip, a.Texture1DArray.MipLevels), (a.Texture1DArray.FirstArraySlice, a.Texture1DArray.ArraySize), 0),
+                4 => (raw::ImageViewType::TYPE_2D, (a.Texture2D.MostDetailedMip, a.Texture2D.MipLevels), (0, 1), a.Texture2D.PlaneSlice),
+                5 => (raw::ImageViewType::TYPE_2D_ARRAY, (a.Texture2DArray.MostDetailedMip, a.Texture2DArray.MipLevels), (a.Texture2DArray.FirstArraySlice, a.Texture2DArray.ArraySize), a.Texture2DArray.PlaneSlice),
+                6 => (raw::ImageViewType::TYPE_2D, (0, 1), (0, 1), 0),
+                7 => (raw::ImageViewType::TYPE_2D_ARRAY, (0, 1), (a.Texture2DMSArray.FirstArraySlice, a.Texture2DMSArray.ArraySize), 0),
+                8 => (raw::ImageViewType::TYPE_3D, (a.Texture3D.MostDetailedMip, a.Texture3D.MipLevels), (0, 1), 0),
+                9 => (raw::ImageViewType::CUBE, (a.TextureCube.MostDetailedMip, a.TextureCube.MipLevels), (0, 6), 0),
+                10 => (raw::ImageViewType::CUBE_ARRAY, (a.TextureCubeArray.MostDetailedMip, a.TextureCubeArray.MipLevels), (a.TextureCubeArray.First2DArrayFace, a.TextureCubeArray.NumCubes.saturating_mul(6)), 0),
+                n => return Err(format!("a shader-resource view of dimension {n} on a texture")),
+            }
+        };
+        let (view, _) = image_view(t, ViewAsk { format: d.Format, ty, level, levels, layer, layers, plane, mapping, usage: raw::ImageUsageFlags::SAMPLED })?;
+        return Ok(Descriptor::Image(raw::DescriptorType::SAMPLED_IMAGE, view));
+    }
+    let d = desc.ok_or("a shader-resource view of a buffer with no description")?;
+    match d.ViewDimension.0 {
+        1 => {
+            let b = unsafe { d.Anonymous.Buffer };
+            if b.Flags.0 & 1 != 0 || b.StructureByteStride != 0 {
+                let stride = if b.Flags.0 & 1 != 0 { 4 } else { b.StructureByteStride as u64 };
+                let (buffer, offset, range) = buffer_range(&res, b.FirstElement, b.NumElements, stride, true)?;
+                Ok(Descriptor::Buffer(raw::DescriptorType::STORAGE_BUFFER, buffer, offset, range))
+            } else {
+                Ok(Descriptor::Texel(raw::DescriptorType::UNIFORM_TEXEL_BUFFER, texel_view(&res, d.Format, b.FirstElement, b.NumElements)?))
+            }
+        }
+        11 => Err("a ray-tracing acceleration structure's view (ray tracing is not written over Vulkan)".into()),
+        n => Err(format!("a shader-resource view of dimension {n} on a buffer")),
+    }
+}
+
+/// A texture's view with no description: its own format, every level and layer.
+fn default_srv(t: &crate::card::Texture) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let d = t.desc();
+    let mut v = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: d.Format, Shader4ComponentMapping: 0x1688, ..Default::default() };
+    let (_, layers) = t.counts();
+    let many = d.SampleDesc.Count > 1;
+    v.ViewDimension.0 = match (d.Dimension, layers > 1, many) {
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, false, _) => 2,
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, true, _) => 3,
+        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..) => 8,
+        (_, false, false) => 4,
+        (_, true, false) => 5,
+        (_, false, true) => 6,
+        (_, true, true) => 7,
+    };
+    match v.ViewDimension.0 {
+        3 => v.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: u32::MAX, FirstArraySlice: 0, ArraySize: layers, ResourceMinLODClamp: 0.0 },
+        5 => v.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: u32::MAX, FirstArraySlice: 0, ArraySize: layers, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+        7 => v.Anonymous.Texture2DMSArray.ArraySize = layers,
+        _ => v.Anonymous.Texture2D = D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: u32::MAX, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+    }
+    v
+}
+
+fn unordered_access(slot: &Slot) -> Result<Descriptor, String> {
+    let desc = slot.desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC>();
+    let Some(res) = resource_of(slot)? else {
+        let ty = match desc.map(|d| (d.ViewDimension.0, unsafe { d.Anonymous.Buffer })) {
+            Some((1, b)) if b.Flags.0 & 1 != 0 || b.StructureByteStride != 0 => raw::DescriptorType::STORAGE_BUFFER,
+            Some((1, _)) => raw::DescriptorType::STORAGE_TEXEL_BUFFER,
+            _ => raw::DescriptorType::STORAGE_IMAGE,
+        };
+        return Ok(Descriptor::Null(ty));
+    };
+    if slot.counter() != 0 {
+        once("an unordered-access view's counter", || "a counter resource is named; counters are not written over Vulkan (the view is made without it)".into());
+    }
+    if let Some(t) = res.texture() {
+        let d = desc.unwrap_or_else(|| {
+            let mut v = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: t.desc().Format, ..Default::default() };
+            let (_, layers) = t.counts();
+            v.ViewDimension.0 = match (t.desc().Dimension, layers > 1) {
+                (D3D12_RESOURCE_DIMENSION_TEXTURE1D, false) => 2,
+                (D3D12_RESOURCE_DIMENSION_TEXTURE1D, true) => 3,
+                (D3D12_RESOURCE_DIMENSION_TEXTURE3D, _) => 8,
+                (_, false) => 4,
+                (_, true) => 5,
+            };
+            v.Anonymous.Texture2DArray.ArraySize = layers;
+            if v.ViewDimension.0 == 8 {
+                v.Anonymous.Texture3D = D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: u32::MAX };
+            }
+            v
+        });
+        let a = &d.Anonymous;
+        let (ty, level, (layer, layers), plane) = unsafe {
+            match d.ViewDimension.0 {
+                2 => (raw::ImageViewType::TYPE_1D, a.Texture1D.MipSlice, (0, 1), 0),
+                3 => (raw::ImageViewType::TYPE_1D_ARRAY, a.Texture1DArray.MipSlice, (a.Texture1DArray.FirstArraySlice, a.Texture1DArray.ArraySize), 0),
+                4 => (raw::ImageViewType::TYPE_2D, a.Texture2D.MipSlice, (0, 1), a.Texture2D.PlaneSlice),
+                5 => (raw::ImageViewType::TYPE_2D_ARRAY, a.Texture2DArray.MipSlice, (a.Texture2DArray.FirstArraySlice, a.Texture2DArray.ArraySize), a.Texture2DArray.PlaneSlice),
+                6 => (raw::ImageViewType::TYPE_2D, 0, (0, 1), 0),
+                7 => (raw::ImageViewType::TYPE_2D_ARRAY, 0, (a.Texture2DMSArray.FirstArraySlice, a.Texture2DMSArray.ArraySize), 0),
+                8 => {
+                    let w = a.Texture3D;
+                    if w.FirstWSlice != 0 || (w.WSize != u32::MAX && w.WSize < t.extent(w.MipSlice).depth) {
+                        once("an unordered-access view of some of a volume's slices", || format!("slices {}..+{} of a volume of {}: Vulkan views a volume's level whole, and the whole level is given", w.FirstWSlice, w.WSize, t.extent(w.MipSlice).depth));
+                    }
+                    (raw::ImageViewType::TYPE_3D, w.MipSlice, (0, 1), 0)
+                }
+                n => return Err(format!("an unordered-access view of dimension {n} on a texture")),
+            }
+        };
+        let (view, _) = image_view(t, ViewAsk { format: d.Format, ty, level, levels: 1, layer, layers, plane, mapping: 0x1688, usage: raw::ImageUsageFlags::STORAGE })?;
+        return Ok(Descriptor::Image(raw::DescriptorType::STORAGE_IMAGE, view));
+    }
+    let d = desc.ok_or("an unordered-access view of a buffer with no description")?;
+    if d.ViewDimension.0 != 1 {
+        return Err(format!("an unordered-access view of dimension {} on a buffer", d.ViewDimension.0));
+    }
+    let b = unsafe { d.Anonymous.Buffer };
+    if b.Flags.0 & 1 != 0 || b.StructureByteStride != 0 {
+        let stride = if b.Flags.0 & 1 != 0 { 4 } else { b.StructureByteStride as u64 };
+        let (buffer, offset, range) = buffer_range(&res, b.FirstElement, b.NumElements, stride, true)?;
+        Ok(Descriptor::Buffer(raw::DescriptorType::STORAGE_BUFFER, buffer, offset, range))
+    } else {
+        Ok(Descriptor::Texel(raw::DescriptorType::STORAGE_TEXEL_BUFFER, texel_view(&res, d.Format, b.FirstElement, b.NumElements)?))
+    }
+}
+
+/// A constant-buffer view: the buffer at its card address, as a uniform buffer of its size (64
+/// KiB at most, as Direct3D's are).
+fn constant_buffer(desc: Option<D3D12_CONSTANT_BUFFER_VIEW_DESC>) -> Result<Descriptor, String> {
+    let Some(d) = desc.filter(|d| d.BufferLocation != 0 && d.SizeInBytes != 0) else { return Ok(Descriptor::Null(raw::DescriptorType::UNIFORM_BUFFER)) };
+    let (buffer, offset, rest) = crate::card::buffer_at(d.BufferLocation).ok_or_else(|| format!("a constant-buffer view at {:#x}, which no buffer holds", d.BufferLocation))?;
+    Ok(Descriptor::Buffer(raw::DescriptorType::UNIFORM_BUFFER, buffer, offset, (d.SizeInBytes as u64).min(rest).min(65536)))
+}
+
+// ---- Pictures' views. ----
+
+/// What a view of a picture is asked as, in Direct3D's terms: its DXGI format (UNKNOWN: the
+/// picture's own), Vulkan's view type, the levels (count u32::MAX: all from the first) and
+/// layers (likewise), the plane (0, or 1 for stencil), Direct3D's component mapping and the
+/// one use the view is for.
+#[derive(Clone, Copy)]
+pub(crate) struct ViewAsk {
+    pub format: DXGI_FORMAT,
+    pub ty: raw::ImageViewType,
+    pub level: u32,
+    pub levels: u32,
+    pub layer: u32,
+    pub layers: u32,
+    pub plane: u32,
+    pub mapping: u32,
+    pub usage: raw::ImageUsageFlags,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct ViewKey {
+    format: i32,
+    ty: i32,
+    aspect: u32,
+    level: u32,
+    levels: u32,
+    layer: u32,
+    layers: u32,
+    swizzle: [i32; 4],
+    usage: u32,
+}
+
+/// Every picture's views, by picture: made once per distinct view, destroyed with the picture.
+fn image_views() -> &'static Mutex<HashMap<u64, HashMap<ViewKey, raw::ImageView>>> {
+    static V: OnceLock<Mutex<HashMap<u64, HashMap<ViewKey, raw::ImageView>>>> = OnceLock::new();
+    V.get_or_init(Default::default)
+}
+
+/// Every buffer's typed views, by buffer: (format, offset, range).
+fn buffer_views() -> &'static Mutex<HashMap<u64, HashMap<(i32, u64, u64), raw::BufferView>>> {
+    static V: OnceLock<Mutex<HashMap<u64, HashMap<(i32, u64, u64), raw::BufferView>>>> = OnceLock::new();
+    V.get_or_init(Default::default)
+}
+
+/// The picture is going: its views go first.
+pub(crate) fn forget_image(card: &vk::Card, image: raw::Image) {
+    use raw::Handle;
+    if let Some(views) = image_views().lock().unwrap_or_else(|e| e.into_inner()).remove(&image.as_raw()) {
+        for v in views.into_values() {
+            unsafe { card.device.destroy_image_view(v, None) };
+        }
+    }
+}
+
+/// The buffer is going: its typed views go first.
+pub(crate) fn forget_buffer(card: &vk::Card, buffer: raw::Buffer) {
+    use raw::Handle;
+    if let Some(views) = buffer_views().lock().unwrap_or_else(|e| e.into_inner()).remove(&buffer.as_raw()) {
+        for v in views.into_values() {
+            unsafe { card.device.destroy_buffer_view(v, None) };
+        }
+    }
+}
+
+/// The component one of Direct3D's mapping's three-bit fields selects: a channel of the view
+/// (0 to 3), or a constant (4: 0, 5: 1).
+fn swizzle(field: u32, base: [raw::ComponentSwizzle; 4]) -> raw::ComponentSwizzle {
+    match field {
+        0..=3 => base[field as usize],
+        4 => raw::ComponentSwizzle::ZERO,
+        _ => raw::ComponentSwizzle::ONE,
+    }
+}
+
+/// The view a Direct3D view of a picture asks for: made at the first ask, then the same one.
+/// The Vulkan format is the view format's (a depth picture's own, with the plane the DXGI
+/// format names); a view format other than the picture's on a picture made without a mutable
+/// format (no typeless format, no castable list) is the picture's own, and said. A stencil
+/// plane is read in the second channel, as Direct3D's X24_TYPELESS_G8_UINT and
+/// X32_TYPELESS_G8X24_UINT give it; A8_UNORM's one channel is alpha.
+pub(crate) fn image_view(t: &crate::card::Texture, a: ViewAsk) -> Result<(raw::ImageView, raw::Format), String> {
+    use raw::ComponentSwizzle as C;
+    let card = crate::card::shared()?;
+    let aspects = t.aspects();
+    let (levels_all, layers_all) = t.counts();
+    let depth = aspects != raw::ImageAspectFlags::COLOR;
+    let dxgi = if a.format.0 == 0 { t.desc().Format } else { a.format };
+    let mut base = [C::R, C::G, C::B, C::A];
+    let (format, aspect) = if depth {
+        // The plane: stencil for the formats that name it or plane 1; else depth. A target's
+        // view (depth-stencil) takes every plane.
+        let stencil = matches!(dxgi.0, 22 | 47) || a.plane == 1;
+        let aspect = if a.usage == raw::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT {
+            aspects
+        } else if stencil {
+            base = [C::ZERO, C::R, C::ZERO, C::ONE];
+            raw::ImageAspectFlags::STENCIL & aspects
+        } else {
+            raw::ImageAspectFlags::DEPTH & aspects
+        };
+        (t.format(), aspect)
+    } else {
+        let info = crate::formats::info(dxgi).ok_or_else(|| format!("a view of DXGI format {}, which is not in the table of formats", dxgi.0))?;
+        if dxgi.0 == 65 {
+            base = [C::ZERO, C::ZERO, C::ZERO, C::R];
+        }
+        let mut f = info.vk;
+        // The contract's 64-bit texture atomics read a storage view of R32G32_UINT (Direct3D's
+        // form of a 64-bit integer view) as R64_UINT (set 2 binding 128 + shape): the view of
+        // that format for programs' storage use is R64_UINT where the picture allows it.
+        if dxgi.0 == 17 && a.usage == raw::ImageUsageFlags::STORAGE && t.r64() {
+            f = raw::Format::R64_UINT;
+        }
+        if f != t.format() && !t.mutable() {
+            once("a view in another format of a picture not made for it", || format!("DXGI format {} on a picture of {:?}: the picture's own is used", dxgi.0, t.format()));
+            f = t.format();
+        }
+        (f, raw::ImageAspectFlags::COLOR)
+    };
+    if aspect.is_empty() {
+        return Err(format!("a view of plane {} of a picture of {:?}", a.plane, t.format()));
+    }
+    if a.level >= levels_all {
+        return Err(format!("a view of level {} of a picture of {levels_all} levels", a.level));
+    }
+    let levels = if a.levels == u32::MAX || a.levels == 0 { levels_all - a.level } else { a.levels.min(levels_all - a.level) };
+    let three = t.desc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    // A 2D view of a volume's slices (a render target's): its layers are slices of one level.
+    let slices = if three { t.extent(a.level).depth } else { layers_all };
+    if a.ty != raw::ImageViewType::TYPE_3D && a.layer >= slices {
+        return Err(format!("a view of layer {} of a picture of {slices} layers", a.layer));
+    }
+    let layers = if a.ty == raw::ImageViewType::TYPE_3D { 1 } else if a.layers == u32::MAX || a.layers == 0 { slices.saturating_sub(a.layer).max(1) } else { a.layers.min(slices.saturating_sub(a.layer)).max(1) };
+    let m = if a.mapping & 0x1000 != 0 { a.mapping } else { 0x1688 };
+    let sw = [swizzle(m & 7, base), swizzle(m >> 3 & 7, base), swizzle(m >> 6 & 7, base), swizzle(m >> 9 & 7, base)];
+    let key = ViewKey { format: format.as_raw(), ty: a.ty.as_raw(), aspect: aspect.as_raw(), level: a.level, levels, layer: a.layer, layers, swizzle: sw.map(|s| s.as_raw()), usage: a.usage.as_raw() };
+    use raw::Handle;
+    let mut all = image_views().lock().unwrap_or_else(|e| e.into_inner());
+    let views = all.entry(t.image().as_raw()).or_default();
+    if let Some(v) = views.get(&key) {
+        return Ok((*v, format));
+    }
+    let mut usage = raw::ImageViewUsageCreateInfo::default().usage(a.usage);
+    let info = raw::ImageViewCreateInfo::default()
+        .image(t.image())
+        .view_type(a.ty)
+        .format(format)
+        .components(raw::ComponentMapping { r: sw[0], g: sw[1], b: sw[2], a: sw[3] })
+        .subresource_range(raw::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: a.level, level_count: levels, base_array_layer: a.layer, layer_count: layers })
+        .push_next(&mut usage);
+    let v = unsafe { card.device.create_image_view(&info, None) }.map_err(|e| format!("vk: a picture's view ({:?} as {format:?}, {:?}): {e:?}", t.format(), a.ty))?;
+    views.insert(key, v);
+    Ok((v, format))
+}
+
+/// A typed buffer's view: `count` elements of `format` from element `first`.
+fn texel_view(res: &ID3D12Resource, format: DXGI_FORMAT, first: u64, count: u32) -> Result<raw::BufferView, String> {
+    let info = crate::formats::info(format).filter(|i| i.block == (1, 1)).ok_or_else(|| format!("a typed buffer view of DXGI format {}, which is not in the table of formats", format.0))?;
+    let (buffer, offset, range) = buffer_range(res, first, count, info.bytes as u64, false)?;
+    let card = crate::card::shared()?;
+    let range = range.min(card.limits.max_texel_buffer_elements as u64 * info.bytes as u64);
+    use raw::Handle;
+    let mut all = buffer_views().lock().unwrap_or_else(|e| e.into_inner());
+    let views = all.entry(buffer.as_raw()).or_default();
+    let key = (info.vk.as_raw(), offset, range);
+    if let Some(v) = views.get(&key) {
+        return Ok(*v);
+    }
+    let v = unsafe { card.device.create_buffer_view(&raw::BufferViewCreateInfo::default().buffer(buffer).format(info.vk).offset(offset).range(range), None) }.map_err(|e| format!("vk: a buffer's view as {:?}: {e:?}", info.vk))?;
+    views.insert(key, v);
+    Ok(v)
+}
+
+// ---- Samplers. ----
+
+/// A sampler as Direct3D describes it, in one form for heap samplers and static ones: the
+/// filter, the three address modes, the bias, anisotropy, comparison, border colour and the
+/// range of levels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SamplerAsk {
+    pub filter: i32,
+    pub address: [i32; 3],
+    pub bias: f32,
+    pub anisotropy: u32,
+    pub compare: i32,
+    pub border: [f32; 4],
+    /// The border colour is of integers (a static sampler's _UINT colours).
+    pub border_uint: bool,
+    pub min_lod: f32,
+    pub max_lod: f32,
+}
+
+/// A heap sampler's description.
+pub(crate) fn sampler_of(d: &D3D12_SAMPLER_DESC) -> SamplerAsk {
+    SamplerAsk { filter: d.Filter.0, address: [d.AddressU.0, d.AddressV.0, d.AddressW.0], bias: d.MipLODBias, anisotropy: d.MaxAnisotropy, compare: d.ComparisonFunc.0, border: d.BorderColor, border_uint: false, min_lod: d.MinLOD, max_lod: d.MaxLOD }
+}
+
+/// A static sampler's description (Direct3D's three border colours, and their integer forms).
+pub(crate) fn static_sampler_of(d: &D3D12_STATIC_SAMPLER_DESC1) -> SamplerAsk {
+    let (border, border_uint) = match d.BorderColor.0 {
+        0 => ([0.0; 4], false),
+        1 => ([0.0, 0.0, 0.0, 1.0], false),
+        2 => ([1.0; 4], false),
+        3 => ([0.0, 0.0, 0.0, 1.0], true),
+        _ => ([1.0; 4], true),
+    };
+    SamplerAsk { filter: d.Filter.0, address: [d.AddressU.0, d.AddressV.0, d.AddressW.0], bias: d.MipLODBias, anisotropy: d.MaxAnisotropy, compare: d.ComparisonFunc.0, border, border_uint, min_lod: d.MinLOD, max_lod: d.MaxLOD }
+}
+
+/// Direct3D's comparison function as Vulkan's (Direct3D's numbers are Vulkan's plus one; 0,
+/// "none", is never).
+pub(crate) fn compare_op(f: i32) -> raw::CompareOp {
+    raw::CompareOp::from_raw((f - 1).clamp(0, 7))
+}
+
+/// The sampler for a description: made at the first ask, then the same one (kept for the run).
+/// Direct3D's filter is read by its fields: bit 0 the level filter, bit 2 the magnifying one,
+/// bit 4 the minifying one, bit 6 anisotropy, bits 7 and 8 the reduction (comparison, minimum,
+/// maximum). A border colour that is none of Vulkan's three is a custom one where the card has
+/// those, else the nearest of the three, and said.
+pub(crate) fn sampler(a: &SamplerAsk) -> Result<raw::Sampler, String> {
+    static MADE: Mutex<Vec<(SamplerAsk, raw::Sampler)>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, s)) = made.iter().find(|(k, _)| k == a) {
+        return Ok(*s);
+    }
+    let card = crate::card::shared()?;
+    let linear = |bit: i32| if a.filter >> bit & 1 != 0 { raw::Filter::LINEAR } else { raw::Filter::NEAREST };
+    let reduction = a.filter >> 7 & 3;
+    let anisotropic = a.filter & 0x40 != 0;
+    let address = |m: i32| match m {
+        1 => raw::SamplerAddressMode::REPEAT,
+        2 => raw::SamplerAddressMode::MIRRORED_REPEAT,
+        4 => raw::SamplerAddressMode::CLAMP_TO_BORDER,
+        5 => raw::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
+        _ => raw::SamplerAddressMode::CLAMP_TO_EDGE,
+    };
+    let b = a.border;
+    let standard = match (b, a.border_uint) {
+        ([0.0, 0.0, 0.0, 0.0], false) => Some(raw::BorderColor::FLOAT_TRANSPARENT_BLACK),
+        ([0.0, 0.0, 0.0, 1.0], false) => Some(raw::BorderColor::FLOAT_OPAQUE_BLACK),
+        ([1.0, 1.0, 1.0, 1.0], false) => Some(raw::BorderColor::FLOAT_OPAQUE_WHITE),
+        ([0.0, 0.0, 0.0, 1.0], true) => Some(raw::BorderColor::INT_OPAQUE_BLACK),
+        ([1.0, 1.0, 1.0, 1.0], true) => Some(raw::BorderColor::INT_OPAQUE_WHITE),
+        _ => None,
+    };
+    let bordered = a.address.contains(&4);
+    let mut custom = raw::SamplerCustomBorderColorCreateInfoEXT::default().custom_border_color(raw::ClearColorValue { float32: b }).format(raw::Format::UNDEFINED);
+    let mut minmax = raw::SamplerReductionModeCreateInfo::default().reduction_mode(if reduction == 2 { raw::SamplerReductionMode::MIN } else { raw::SamplerReductionMode::MAX });
+    let max_aniso = card.facts().max_sampler_anisotropy.max(1.0);
+    let mut info = raw::SamplerCreateInfo::default()
+        .mag_filter(linear(2))
+        .min_filter(linear(4))
+        .mipmap_mode(if a.filter & 1 != 0 { raw::SamplerMipmapMode::LINEAR } else { raw::SamplerMipmapMode::NEAREST })
+        .address_mode_u(address(a.address[0]))
+        .address_mode_v(address(a.address[1]))
+        .address_mode_w(address(a.address[2]))
+        .mip_lod_bias(a.bias)
+        .anisotropy_enable(anisotropic && a.anisotropy > 1)
+        .max_anisotropy((a.anisotropy as f32).clamp(1.0, max_aniso))
+        .compare_enable(reduction == 1)
+        .compare_op(compare_op(a.compare))
+        .min_lod(a.min_lod)
+        .max_lod(a.max_lod.max(a.min_lod))
+        .border_color(standard.unwrap_or(raw::BorderColor::FLOAT_TRANSPARENT_BLACK));
+    if bordered && standard.is_none() {
+        if card.enabled().custom_border {
+            info = info.border_color(if a.border_uint { raw::BorderColor::INT_CUSTOM_EXT } else { raw::BorderColor::FLOAT_CUSTOM_EXT }).push_next(&mut custom);
+        } else {
+            once("a sampler's border colour", || format!("{b:?} is none of Vulkan's three and the card has no custom border colours: transparent black is used"));
+        }
+    }
+    if reduction >= 2 {
+        info = info.push_next(&mut minmax);
+    }
+    let s = unsafe { card.device.create_sampler(&info, None) }.map_err(|e| format!("vk: a sampler: {e:?}"))?;
+    made.push((*a, s));
+    Ok(s)
+}

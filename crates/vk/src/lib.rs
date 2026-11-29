@@ -14,7 +14,10 @@
 //! allocated, mapped, measured (`budget`) and taken from the processor's own (`import_host`,
 //! VK_EXT_external_memory_host); and buffers of any use with their card address
 //! (VK_KHR_buffer_device_address); what the card says of a format; the one queue shared by
-//! every caller under a lock (`submit`); and a window's surface with its swap chain
+//! every caller under a lock (`submit`); the device made with every feature of Vulkan 1.0 to
+//! 1.3 the card has (geometry programs, clip and cull distances, the level clamp of a sample,
+//! 64-bit integers...) and the extensions draws use (`Enabled`: push descriptors, mutable
+//! descriptors, robustness 2, mesh programs, custom border colours, 64-bit image atomics...); and a window's surface with its swap chain
 //! (VK_KHR_surface, VK_KHR_xlib_surface, VK_KHR_swapchain: `xlib_surface`, `chain`, `acquire`,
 //! `present`). The Direct3D 12 names of the Linux build (`crates/facade`) are answered with these.
 
@@ -67,6 +70,55 @@ pub struct Card {
     /// Bytes allocated through `allocate_type` and `import_host` and not yet given to `free`,
     /// by heap: what `budget` says is in use on a card that cannot say it itself.
     in_use: [AtomicU64; vk::MAX_MEMORY_HEAPS],
+    /// What draws and dispatches use beyond Vulkan 1.3, turned on where the card has it.
+    enabled: Enabled,
+    /// VK_KHR_push_descriptor's calls, when it is on.
+    pub push: Option<ash::khr::push_descriptor::Device>,
+    /// VK_EXT_mesh_shader's calls, when it is on.
+    pub mesh: Option<ash::ext::mesh_shader::Device>,
+    /// The card's limits (VkPhysicalDeviceLimits), as read when it was opened.
+    pub limits: vk::PhysicalDeviceLimits,
+}
+
+/// What the device was made with, for draws and dispatches: each is on only where the card
+/// has it (`Card::open` turns on every feature of Vulkan 1.0 to 1.3 the card has, and these).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Enabled {
+    /// VK_KHR_push_descriptor: a set written into the command buffer itself (the root's
+    /// constants and views), with at most this many descriptors.
+    pub push_descriptors: u32,
+    /// VK_EXT_mutable_descriptor_type: one binding whose descriptors are each of any kind of
+    /// view (a Direct3D view heap's slots).
+    pub mutable: bool,
+    /// VK_EXT_robustness2: out-of-range reads give zeros and descriptors may be null, as
+    /// Direct3D's do.
+    pub robust2: bool,
+    pub null_descriptor: bool,
+    /// VK_EXT_mesh_shader's mesh and task programs.
+    pub mesh: bool,
+    pub task: bool,
+    /// VK_EXT_custom_border_color (without a format).
+    pub custom_border: bool,
+    /// VK_EXT_dynamic_rendering_unused_attachments: a pipeline may name a colour format where
+    /// no target is bound.
+    pub unused_attachments: bool,
+    /// VK_KHR_fragment_shader_barycentric.
+    pub barycentric: bool,
+    /// VK_KHR_vertex_attribute_divisor (or its EXT form): instance data stepped every n
+    /// instances, and n = 0.
+    pub divisor: bool,
+    pub divisor_zero: bool,
+    /// VK_EXT_depth_clip_enable: depth clipping apart from clamping.
+    pub depth_clip: bool,
+    /// VK_EXT_conservative_rasterization.
+    pub conservative: bool,
+    /// The core features draws read: depth bounds, dual-source blending, logic operations,
+    /// multi-draw indirect, indirect draw count, the shader stencil export extension.
+    pub depth_bounds: bool,
+    pub draw_indirect_count: bool,
+    pub stencil_export: bool,
+    /// VK_EXT_shader_image_atomic_int64: 64-bit atomics on R64_UINT storage pictures.
+    pub image_int64_atomics: bool,
 }
 
 /// What the card is and can do, read once when it is opened: Vulkan's own properties and
@@ -124,6 +176,9 @@ pub struct Facts {
     pub max_set_uniform_buffers: u32,
     pub max_set_storage_buffers: u32,
     pub max_set_samplers: u32,
+    /// How many descriptors updated after binding one stage may reach through all its sets
+    /// (maxPerStageUpdateAfterBindResources; 0 when the card is older).
+    pub max_stage_update_after_bind: u32,
     /// The largest anisotropy a sampler may ask (maxSamplerAnisotropy).
     pub max_sampler_anisotropy: f32,
     /// Timestamps: how many of a timestamp's bits the queue writes (its family's
@@ -244,8 +299,24 @@ impl Card {
 
         // What the card can do: each structure is asked only where the card knows it (its
         // version, or the extension that defines it).
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+        // The extensions draws use, each asked where the card names it.
+        let (push_named, mutable_named, robust2_named) = (has(ash::khr::push_descriptor::NAME), has(ash::ext::mutable_descriptor_type::NAME), has(ash::ext::robustness2::NAME));
+        let (border_named, unused_named, bary_named) = (has(ash::ext::custom_border_color::NAME), has(ash::ext::dynamic_rendering_unused_attachments::NAME), has(ash::khr::fragment_shader_barycentric::NAME));
+        let divisor_khr = has(ash::khr::vertex_attribute_divisor::NAME);
+        let divisor_named = divisor_khr || has(ash::ext::vertex_attribute_divisor::NAME);
+        let (clip_named, conservative_named) = (has(ash::ext::depth_clip_enable::NAME), has(ash::ext::conservative_rasterization::NAME));
+        let mut mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default();
+        let mut robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+        let mut unused = vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
+        let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
+        let mut divisor = vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR::default();
+        let mut clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
+        let int64_named = has(ash::ext::shader_image_atomic_int64::NAME);
+        let mut int64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
         let mut placed_has = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default();
         let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
         let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
@@ -254,7 +325,31 @@ impl Card {
         let core = {
             let mut f = vk::PhysicalDeviceFeatures2::default();
             if v12 {
-                f = f.push_next(&mut f12);
+                f = f.push_next(&mut f11).push_next(&mut f12);
+            }
+            if mutable_named {
+                f = f.push_next(&mut mutable);
+            }
+            if robust2_named {
+                f = f.push_next(&mut robust2);
+            }
+            if border_named {
+                f = f.push_next(&mut border);
+            }
+            if unused_named {
+                f = f.push_next(&mut unused);
+            }
+            if bary_named {
+                f = f.push_next(&mut bary);
+            }
+            if divisor_named {
+                f = f.push_next(&mut divisor);
+            }
+            if clip_named {
+                f = f.push_next(&mut clip);
+            }
+            if int64_named {
+                f = f.push_next(&mut int64);
             }
             if v13 {
                 f = f.push_next(&mut f13);
@@ -283,8 +378,12 @@ impl Card {
         let mut id = vk::PhysicalDeviceIDProperties::default();
         let mut placed_props = vk::PhysicalDeviceMapMemoryPlacedPropertiesEXT::default();
         let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+        let mut push_props = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
         {
             let mut p = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+            if push_named {
+                p = p.push_next(&mut push_props);
+            }
             if v12 {
                 p = p.push_next(&mut p11).push_next(&mut p12);
             }
@@ -342,6 +441,7 @@ impl Card {
             max_set_uniform_buffers: p12.max_descriptor_set_update_after_bind_uniform_buffers,
             max_set_storage_buffers: p12.max_descriptor_set_update_after_bind_storage_buffers,
             max_set_samplers: p12.max_descriptor_set_update_after_bind_samplers,
+            max_stage_update_after_bind: p12.max_per_stage_update_after_bind_resources,
             max_sampler_anisotropy: props.limits.max_sampler_anisotropy,
             timestamp_bits: families[family as usize].timestamp_valid_bits,
             timestamp_period: props.limits.timestamp_period,
@@ -350,19 +450,99 @@ impl Card {
         };
 
         // What is turned on: placed mappings (with the unmap that leaves the range reserved),
-        // buffers' card addresses, the heaps' budget and the import of processor memory, each
-        // where the card has it; BC-compressed pictures (a picture of such a format cannot be
-        // made without the feature on); exact occlusion counts and the calibrated clocks, for
-        // Direct3D's queries; and the swap chain. Nothing else yet: no call that would use
-        // more is written.
+        // the heaps' budget and the import of processor memory, each where the card has it;
+        // every feature of Vulkan 1.0 to 1.3 the card has (programs translated from the
+        // console's ask for many of them: 64-bit integers, storage images without a format,
+        // descriptor indexing, demotion, subgroup sizes, dynamic rendering...); the calibrated
+        // clocks for Direct3D's queries; the swap chain; and the extensions draws use
+        // (`Enabled` lists them).
         let placed = placed_named && on(placed_has.memory_map_placed) && on(placed_has.memory_unmap_reserve);
         let budget = has(ash::ext::memory_budget::NAME);
         let mut names = Vec::new();
         let mut placed_features = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default().memory_map_placed(true).memory_unmap_reserve(true);
-        let mut on12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
+        // The card's own answers, given back as what is turned on (each chain link emptied first).
+        let (mut on11, mut on12, mut on13) = (f11, f12, f13);
+        on11.p_next = std::ptr::null_mut();
+        on12.p_next = std::ptr::null_mut();
+        on13.p_next = std::ptr::null_mut();
+        // Capture and replay of addresses is a tool's: left off.
+        on12.buffer_device_address_capture_replay = vk::FALSE;
+        let mut on_mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(on(mutable.mutable_descriptor_type));
+        let mut on_robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default().robust_buffer_access2(on(robust2.robust_buffer_access2) && on(core.robust_buffer_access)).robust_image_access2(on(robust2.robust_image_access2)).null_descriptor(on(robust2.null_descriptor));
+        let mut on_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(on(mesh.mesh_shader)).task_shader(on(mesh.task_shader));
+        let mut on_border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default().custom_border_colors(on(border.custom_border_colors)).custom_border_color_without_format(on(border.custom_border_color_without_format));
+        let mut on_unused = vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default().dynamic_rendering_unused_attachments(on(unused.dynamic_rendering_unused_attachments));
+        let mut on_bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default().fragment_shader_barycentric(on(bary.fragment_shader_barycentric));
+        let mut on_divisor = vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR::default().vertex_attribute_instance_rate_divisor(on(divisor.vertex_attribute_instance_rate_divisor)).vertex_attribute_instance_rate_zero_divisor(on(divisor.vertex_attribute_instance_rate_zero_divisor));
+        let mut on_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(on(clip.depth_clip_enable));
+        let mut on_int64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default().shader_image_int64_atomics(on(int64.shader_image_int64_atomics));
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0])];
-        let features = vk::PhysicalDeviceFeatures::default().texture_compression_bc(on(facts.core.texture_compression_bc)).occlusion_query_precise(facts.occlusion_query_precise);
+        let features = core;
         let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&features);
+        let mut enabled = Enabled { depth_bounds: on(core.depth_bounds), draw_indirect_count: on(f12.draw_indirect_count), ..Enabled::default() };
+        if v12 {
+            info = info.push_next(&mut on11).push_next(&mut on12);
+        }
+        if v13 {
+            info = info.push_next(&mut on13);
+        }
+        if push_named {
+            names.push(ash::khr::push_descriptor::NAME.as_ptr());
+            enabled.push_descriptors = push_props.max_push_descriptors;
+        }
+        if mutable_named && on(mutable.mutable_descriptor_type) {
+            names.push(ash::ext::mutable_descriptor_type::NAME.as_ptr());
+            info = info.push_next(&mut on_mutable);
+            enabled.mutable = true;
+        }
+        if robust2_named && (on(robust2.robust_buffer_access2) || on(robust2.null_descriptor)) {
+            names.push(ash::ext::robustness2::NAME.as_ptr());
+            info = info.push_next(&mut on_robust2);
+            (enabled.robust2, enabled.null_descriptor) = (on(robust2.robust_buffer_access2) && on(core.robust_buffer_access), on(robust2.null_descriptor));
+        }
+        if mesh_named && on(mesh.mesh_shader) {
+            names.push(ash::ext::mesh_shader::NAME.as_ptr());
+            info = info.push_next(&mut on_mesh);
+            (enabled.mesh, enabled.task) = (true, on(mesh.task_shader));
+        }
+        if border_named && on(border.custom_border_colors) && on(border.custom_border_color_without_format) {
+            names.push(ash::ext::custom_border_color::NAME.as_ptr());
+            info = info.push_next(&mut on_border);
+            enabled.custom_border = true;
+        }
+        if unused_named && on(unused.dynamic_rendering_unused_attachments) {
+            names.push(ash::ext::dynamic_rendering_unused_attachments::NAME.as_ptr());
+            info = info.push_next(&mut on_unused);
+            enabled.unused_attachments = true;
+        }
+        if bary_named && on(bary.fragment_shader_barycentric) {
+            names.push(ash::khr::fragment_shader_barycentric::NAME.as_ptr());
+            info = info.push_next(&mut on_bary);
+            enabled.barycentric = true;
+        }
+        if divisor_named && on(divisor.vertex_attribute_instance_rate_divisor) {
+            names.push(if divisor_khr { ash::khr::vertex_attribute_divisor::NAME.as_ptr() } else { ash::ext::vertex_attribute_divisor::NAME.as_ptr() });
+            info = info.push_next(&mut on_divisor);
+            (enabled.divisor, enabled.divisor_zero) = (true, on(divisor.vertex_attribute_instance_rate_zero_divisor));
+        }
+        if clip_named && on(clip.depth_clip_enable) {
+            names.push(ash::ext::depth_clip_enable::NAME.as_ptr());
+            info = info.push_next(&mut on_clip);
+            enabled.depth_clip = true;
+        }
+        if int64_named && on(int64.shader_image_int64_atomics) {
+            names.push(ash::ext::shader_image_atomic_int64::NAME.as_ptr());
+            info = info.push_next(&mut on_int64);
+            enabled.image_int64_atomics = true;
+        }
+        if conservative_named {
+            names.push(ash::ext::conservative_rasterization::NAME.as_ptr());
+            enabled.conservative = true;
+        }
+        if facts.stencil_export {
+            names.push(ash::ext::shader_stencil_export::NAME.as_ptr());
+            enabled.stencil_export = true;
+        }
         let swapchain_named = surface_named && has(ash::khr::swapchain::NAME);
         if swapchain_named {
             names.push(ash::khr::swapchain::NAME.as_ptr());
@@ -370,9 +550,6 @@ impl Card {
         if placed {
             names.extend([ash::khr::map_memory2::NAME.as_ptr(), ash::ext::map_memory_placed::NAME.as_ptr()]);
             info = info.push_next(&mut placed_features);
-        }
-        if facts.buffer_device_address {
-            info = info.push_next(&mut on12);
         }
         if budget {
             names.push(ash::ext::memory_budget::NAME.as_ptr());
@@ -393,7 +570,10 @@ impl Card {
         let surface = surface_named.then(|| (ash::khr::surface::Instance::new(&entry, &instance), ash::khr::xlib_surface::Instance::new(&entry, &instance)));
         let swapchain = swapchain_named.then(|| ash::khr::swapchain::Device::new(&instance, &device));
         let calibration = calibrated_named.then(|| ash::ext::calibrated_timestamps::Device::new(&instance, &device));
-        let mut card = Card { surface, swapchain, calibration, queue_lock: std::sync::Mutex::new(()), _entry: entry, instance, physical, device, queue, family, memory, name: cards[i].0.clone(), placed, placed_alignment, facts, host, budget, buffer_types: 0, in_use: Default::default() };
+        let push = (enabled.push_descriptors > 0).then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
+        let mesh = enabled.mesh.then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
+        let limits = props.limits;
+        let mut card = Card { surface, swapchain, calibration, queue_lock: std::sync::Mutex::new(()), _entry: entry, instance, physical, device, queue, family, memory, name: cards[i].0.clone(), placed, placed_alignment, facts, host, budget, buffer_types: 0, in_use: Default::default(), enabled, push, mesh, limits };
         // The memory types a buffer of ours may live in: asked once, of a buffer of one page.
         let (probe, needs) = card.buffer(4096, false)?;
         unsafe { card.device.destroy_buffer(probe, None) };
@@ -448,6 +628,11 @@ impl Card {
     /// What the card is and can do, as read when it was opened.
     pub fn facts(&self) -> &Facts {
         &self.facts
+    }
+
+    /// What the device was made with beyond Vulkan 1.3 (`Enabled`).
+    pub fn enabled(&self) -> &Enabled {
+        &self.enabled
     }
 
     /// The memory type for `place` among the types a buffer may live in; None when the card has

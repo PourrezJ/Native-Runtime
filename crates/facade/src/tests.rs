@@ -18,6 +18,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
+mod draws;
 mod graphics;
 mod state;
 
@@ -487,7 +488,7 @@ fn the_cards_features_are_answered_from_vulkan_or_said_absent() {
             assert_eq!(root.HighestVersion, answered);
         }
         let o19: D3D12_FEATURE_DATA_D3D12_OPTIONS19 = ask(&dev, D3D12_FEATURE_D3D12_OPTIONS19).unwrap();
-        let least = f.max_set_sampled_images.min(f.max_set_storage_images).min(f.max_set_uniform_buffers).min(f.max_set_storage_buffers).min(f.max_update_after_bind_descriptors / 4);
+        let least = f.max_set_sampled_images.min(f.max_set_storage_images).min(f.max_set_uniform_buffers).min(f.max_set_storage_buffers).min(f.max_update_after_bind_descriptors / 4).min(f.max_stage_update_after_bind.saturating_sub(f.max_set_samplers.min(2048) + 4096) / 6);
         assert_eq!((o19.MaxViewDescriptorHeapSize, o19.MaxSamplerDescriptorHeapSize), if f.descriptor_indexing { (least, f.max_set_samplers.min(2048)) } else { (0, 0) });
         assert_eq!((o19.MaxSamplerDescriptorHeapSizeWithStaticSamplers, o19.RasterizerDesc2Supported.as_bool()), (o19.MaxSamplerDescriptorHeapSize, false));
         // A shader-visible heap is made up to those sizes and refused past them.
@@ -1158,7 +1159,7 @@ fn a_com_pointer_is_taken_as_iunknown_only() {
 }
 
 #[test]
-fn root_signatures_are_written_and_pipelines_and_the_shader_compiler_say_why_they_are_not() {
+fn root_signatures_are_written_and_a_pipeline_and_the_shader_compiler_say_why_they_are_not() {
     use crate::Win32::Graphics::Direct3D::Dxc::*;
     use crate::Win32::Graphics::Direct3D::ID3DBlob;
     use crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1179,7 +1180,7 @@ fn root_signatures_are_written_and_pipelines_and_the_shader_compiler_say_why_the
         assert!(blob.is_some() && errors.is_none());
         let bytes = std::slice::from_raw_parts(blob.as_ref().unwrap().GetBufferPointer() as *const u8, blob.as_ref().unwrap().GetBufferSize());
         assert!(dev.CreateRootSignature::<ID3D12RootSignature>(0, bytes).is_ok());
-        // No bytes are no root signature; pipelines say why none can be made.
+        // No bytes are no root signature; a pipeline with none is refused, saying so.
         let e = dev.CreateRootSignature::<ID3D12RootSignature>(0, &[]).unwrap_err();
         assert_eq!(e.code(), E_INVALIDARG);
         let mut p = D3D12_GRAPHICS_PIPELINE_STATE_DESC { SampleMask: u32::MAX, RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() }, PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, NumRenderTargets: 1, ..Default::default() };
@@ -1187,7 +1188,7 @@ fn root_signatures_are_written_and_pipelines_and_the_shader_compiler_say_why_the
         p.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xf;
         assert!(p.pRootSignature.is_none() && p.VS.pShaderBytecode.is_null(), "an empty description names no root signature and no program");
         let e = dev.CreateGraphicsPipelineState::<ID3D12PipelineState>(&p).unwrap_err();
-        assert_eq!((e.code(), e.message()), (E_NOTIMPL, "ID3D12Device::CreateGraphicsPipelineState: the program's DXIL has no SPIR-V form yet (this port converts no program for Vulkan), so no pipeline can be made".to_string()));
+        assert_eq!((e.code(), e.message()), (E_INVALIDARG, "ID3D12Device::CreateGraphicsPipelineState: a graphics pipeline with no root signature".to_string()));
         // No debug layer: none is given, and a device has no message queue, as with the layer off.
         let mut debug: Option<ID3D12Debug> = None;
         assert_eq!(D3D12GetDebugInterface(&mut debug).unwrap_err().code(), E_NOTIMPL);
