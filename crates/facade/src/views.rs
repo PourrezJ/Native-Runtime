@@ -574,7 +574,8 @@ pub(crate) fn image_view(t: &crate::card::Texture, a: ViewAsk) -> Result<(raw::I
         (t.format(), aspect)
     } else {
         let info = crate::formats::info(dxgi).ok_or_else(|| format!("a view of DXGI format {}, which is not in the table of formats", dxgi.0))?;
-        if dxgi.0 == 65 {
+        // (A8_UNORM kept as R8_UNORM on a card without A8_UNORM_KHR: its byte is alpha)
+        if dxgi.0 == 65 && info.vk == raw::Format::R8_UNORM {
             base = [C::ZERO, C::ZERO, C::ZERO, C::R];
         }
         let mut f = info.vk;

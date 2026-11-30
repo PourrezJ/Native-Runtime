@@ -1179,6 +1179,10 @@ impl List {
                 *x = if view_format.srgb { crate::formats::linear_to_srgb(x.clamp(0.0, 1.0)) } else { crate::formats::srgb_to_linear(x.clamp(0.0, 1.0)) };
             }
         }
+        // A8_UNORM kept as R8_UNORM (a card without A8_UNORM_KHR): its one byte is the alpha.
+        if format.0 == 65 && texture.format() == raw::Format::R8_UNORM {
+            c[0] = c[3];
+        }
         let value = match view_format.numbers {
             Numbers::Uint => raw::ClearColorValue { uint32: c.map(|x| x as u32) },
             Numbers::Sint => raw::ClearColorValue { int32: c.map(|x| x as i32) },

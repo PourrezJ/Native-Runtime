@@ -24,8 +24,13 @@
 //!   FocusOut). On Windows the activation and size messages are sent, not queued; here they
 //!   reach the procedure when the thread dispatches, which is when Windows would call it too
 //!   (inside the thread's own message retrieval).
-//! NOT YET WRITTEN, and nothing is made up for it: keyboard, mouse and character messages (X
-//! input is not selected, so none arrives, and TranslateMessage has nothing to translate);
+//! The keyboard: X's key presses and releases on a window (while it has the focus, as X gives
+//! them) keep the set of keys held down, by Windows' virtual key and scan code ([`keys_down`],
+//! what the input layer reads, as GameInput reads the keyboard on Windows); losing the focus
+//! lets every key go, as Windows' key state does for a window without it. X's auto-repeat is
+//! asked to be detectable (a held key sends no release until it is let go).
+//! NOT YET WRITTEN, and nothing is made up for it: keyboard, mouse and character messages (no
+//! WM_KEYDOWN or WM_CHAR is queued, and TranslateMessage has nothing to translate); the mouse;
 //! child windows, menus, icons, cursors and class or window extra bytes; minimised and
 //! maximised states (ShowWindow shows or hides); the Z order in SetWindowPos; GetMessage (a
 //! blocking wait) and PostMessage; any SystemParametersInfo action but the work area.
@@ -73,9 +78,15 @@ extern "C" {
     fn XNextEvent(d: *mut c_void, event: *mut XEvent) -> c_int;
     fn XFlush(d: *mut c_void) -> c_int;
     fn XSync(d: *mut c_void, discard: c_int) -> c_int;
+    fn XLookupKeysym(key_event: *mut XEvent, index: c_int) -> c_ulong;
+    fn XKeysymToKeycode(d: *mut c_void, sym: c_ulong) -> u8;
+    fn XSendEvent(d: *mut c_void, w: c_ulong, propagate: c_int, mask: c_long, event: *mut XEvent) -> c_int;
+    fn XkbSetDetectableAutoRepeat(d: *mut c_void, detectable: c_int, supported: *mut c_int) -> c_int;
 }
 
 /// X's event numbers and input masks (X11/X.h).
+const KEY_PRESS: c_int = 2;
+const KEY_RELEASE: c_int = 3;
 const FOCUS_IN: c_int = 9;
 const FOCUS_OUT: c_int = 10;
 const EXPOSE: c_int = 12;
@@ -83,6 +94,8 @@ const UNMAP_NOTIFY: c_int = 18;
 const MAP_NOTIFY: c_int = 19;
 const CONFIGURE_NOTIFY: c_int = 22;
 const CLIENT_MESSAGE: c_int = 33;
+const KEY_PRESS_MASK: c_long = 1 << 0;
+const KEY_RELEASE_MASK: c_long = 1 << 1;
 const EXPOSURE_MASK: c_long = 1 << 15;
 const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
 const FOCUS_CHANGE_MASK: c_long = 1 << 21;
@@ -225,6 +238,11 @@ fn display() -> Result<&'static Display, &'static str> {
                 return Err(format!("the X display {:?} (DISPLAY) cannot be opened", std::env::var_os("DISPLAY").unwrap_or_default()));
             }
             let screen = XDefaultScreen(d);
+            // A held key repeats as presses alone (no release between them): what is held is
+            // what X says is held. (This connection's own setting; where the server has no
+            // such thing, a repeat is a release and a press, a blink of the key.)
+            let mut supported = 0;
+            XkbSetDetectableAutoRepeat(d, 1, &mut supported);
             let atom = |n: &std::ffi::CStr| XInternAtom(d, n.as_ptr(), 0);
             Ok(Display { d: d as usize, root: XRootWindow(d, screen), screen, wm_protocols: atom(c"WM_PROTOCOLS"), wm_delete: atom(c"WM_DELETE_WINDOW"), net_wm_name: atom(c"_NET_WM_NAME"), utf8_string: atom(c"UTF8_STRING"), net_workarea: atom(c"_NET_WORKAREA") })
         }
@@ -324,6 +342,19 @@ fn pump() {
             let Some(i) = s.windows.iter().position(|w| w.xid == xid) else { continue };
             let hwnd = s.windows[i].hwnd;
             match ty {
+                KEY_PRESS | KEY_RELEASE => {
+                    // XKeyEvent: after the window, root, subwindow and time (longs), then x, y,
+                    // x_root, y_root and the state (ints), then the key code.
+                    let code = int_at(84) as u32;
+                    let sym = XLookupKeysym(&mut e, 0);
+                    if let Some(vk) = virtual_key(sym, code) {
+                        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+                        held.retain(|k| k.0 != vk);
+                        if ty == KEY_PRESS {
+                            held.push((vk, scan_code(code)));
+                        }
+                    }
+                }
                 CLIENT_MESSAGE => {
                     // XClientMessageEvent: message_type after the window, then the format, then five longs.
                     if e.0[5] as c_ulong == dpy.wm_protocols && e.0[7] as c_ulong == dpy.wm_delete {
@@ -355,6 +386,7 @@ fn pump() {
                     post(&mut s, hwnd, WM_SETFOCUS, 0, 0);
                 }
                 FOCUS_OUT => {
+                    HELD.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     post(&mut s, hwnd, WM_ACTIVATE, 0, 0);
                     post(&mut s, hwnd, WM_KILLFOCUS, 0, 0);
                     post(&mut s, hwnd, WM_ACTIVATEAPP, 0, 0);
@@ -364,6 +396,136 @@ fn pump() {
                 _ => {}
             }
         }
+    }
+}
+
+/// The keys held down on the process's windows: (virtual key, scan code), in pressing order.
+static HELD: Mutex<Vec<(u8, u32)>> = Mutex::new(Vec::new());
+
+/// The keys held down on the process's windows now (X's events read first): each key's
+/// Windows virtual key (the left or right one for Shift, Ctrl and Alt, as GameInput reports
+/// them) and its scan code (0xE0xx for an extended key, as MapVirtualKey's VSC_EX form gives
+/// it). None while no window of ours has the focus.
+pub fn keys_down() -> Vec<(u8, u32)> {
+    pump();
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Windows' virtual key for an X key: by its symbol in the present layout (as Windows names a
+/// letter key by the letter the layout gives it), the top row's digits by place (a layout
+/// whose top row types other signs unshifted still has them there, as Windows' VK_0..VK_9).
+/// None for a key not in the table (it is not held).
+pub fn virtual_key(sym: c_ulong, code: u32) -> Option<u8> {
+    let sym = sym as u32;
+    Some(match sym {
+        0x61..=0x7a => (sym - 0x20) as u8,
+        0x41..=0x5a | 0x30..=0x39 => sym as u8,
+        _ if (10..=19).contains(&code) => if code == 19 { b'0' } else { b'1' + (code - 10) as u8 },
+        0x20 => 0x20,
+        0xff08 => 0x08,
+        0xff09 | 0xfe20 => 0x09,
+        0xff0d | 0xff8d => 0x0D,
+        0xff13 => 0x13,
+        0xff1b => 0x1B,
+        0xff50 => 0x24,
+        0xff51 => 0x25,
+        0xff52 => 0x26,
+        0xff53 => 0x27,
+        0xff54 => 0x28,
+        0xff55 => 0x21,
+        0xff56 => 0x22,
+        0xff57 => 0x23,
+        0xff63 => 0x2D,
+        0xffff => 0x2E,
+        0xffb0..=0xffb9 => (0x60 + sym - 0xffb0) as u8,
+        0xffaa => 0x6A,
+        0xffab => 0x6B,
+        0xffad => 0x6D,
+        0xffae => 0x6E,
+        0xffaf => 0x6F,
+        0xffbe..=0xffc9 => (0x70 + sym - 0xffbe) as u8,
+        0xffe1 => 0xA0,
+        0xffe2 => 0xA1,
+        0xffe3 => 0xA2,
+        0xffe4 => 0xA3,
+        0xffe9 => 0xA4,
+        0xffea | 0xfe03 => 0xA5,
+        0xffe5 => 0x14,
+        0x3b => 0xBA,
+        0x3d => 0xBB,
+        0x2c => 0xBC,
+        0x2d => 0xBD,
+        0x2e => 0xBE,
+        0x2f => 0xBF,
+        0x60 => 0xC0,
+        0x5b => 0xDB,
+        0x5c => 0xDC,
+        0x5d => 0xDD,
+        0x27 => 0xDE,
+        _ => return None,
+    })
+}
+
+/// The scan code of an X key code (X's evdev codes are the Linux input codes plus 8, which for
+/// the main block are the PC's set-1 scan codes); the keys that send 0xE0 first on a PC
+/// keyboard (arrows, the editing block, right Ctrl and Alt, the keypad's Enter and slash) as
+/// 0xE0xx, as MapVirtualKey's VSC_EX form gives them.
+pub fn scan_code(code: u32) -> u32 {
+    match code.wrapping_sub(8) {
+        96 => 0xE01C, // keypad Enter
+        97 => 0xE01D, // right Ctrl
+        98 => 0xE035, // keypad slash
+        100 => 0xE038, // right Alt
+        102 => 0xE047, // Home
+        103 => 0xE048, // Up
+        104 => 0xE049, // Page Up
+        105 => 0xE04B, // Left
+        106 => 0xE04D, // Right
+        107 => 0xE04F, // End
+        108 => 0xE050, // Down
+        109 => 0xE051, // Page Down
+        110 => 0xE052, // Insert
+        111 => 0xE053, // Delete
+        c if c < 0x59 => c,
+        _ => 0,
+    }
+}
+
+/// The scan code of a virtual key as a PC keyboard (US) sends it (MapVirtualKey's VK_TO_VSC_EX):
+/// for keys the input layer presses itself (scripted keys), which no X key code comes with. 0
+/// for a key not in the table.
+pub fn scan_code_of(vk: u8) -> u32 {
+    const LETTERS: [u32; 26] = [0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C];
+    match vk {
+        b'A'..=b'Z' => LETTERS[(vk - b'A') as usize],
+        b'1'..=b'9' => 2 + (vk - b'1') as u32,
+        b'0' => 0x0B,
+        0x08 => 0x0E,
+        0x09 => 0x0F,
+        0x0D => 0x1C,
+        0x1B => 0x01,
+        0x20 => 0x39,
+        0x14 => 0x3A,
+        0x21 => 0xE049,
+        0x22 => 0xE051,
+        0x23 => 0xE04F,
+        0x24 => 0xE047,
+        0x25 => 0xE04B,
+        0x26 => 0xE048,
+        0x27 => 0xE04D,
+        0x28 => 0xE050,
+        0x2D => 0xE052,
+        0x2E => 0xE053,
+        0x70..=0x79 => 0x3B + (vk - 0x70) as u32,
+        0x7A => 0x57,
+        0x7B => 0x58,
+        0xA0 => 0x2A,
+        0xA1 => 0x36,
+        0xA2 => 0x1D,
+        0xA3 => 0xE01D,
+        0xA4 => 0x38,
+        0xA5 => 0xE038,
+        _ => 0,
     }
 }
 
@@ -490,7 +652,7 @@ unsafe fn create(ex_style: u32, class: ClassName, class_text: *const c_void, tit
         // The close button asks us (a WM_CLOSE message) instead of cutting the connection.
         let mut protocols = [dpy.wm_delete];
         XSetWMProtocols(d, xid, protocols.as_mut_ptr(), 1);
-        XSelectInput(d, xid, EXPOSURE_MASK | STRUCTURE_NOTIFY_MASK | FOCUS_CHANGE_MASK);
+        XSelectInput(d, xid, KEY_PRESS_MASK | KEY_RELEASE_MASK | EXPOSURE_MASK | STRUCTURE_NOTIFY_MASK | FOCUS_CHANGE_MASK);
         XFlush(d);
         let mut s = state();
         let hwnd = s.next_hwnd;
@@ -904,6 +1066,76 @@ mod tests {
             assert_eq!(TranslateMessage(std::ptr::null()), 0, "no key message exists to translate");
             let mut m = Msg::default();
             assert_eq!(PeekMessageA(&mut m, 0, 0, 0, 1), 0, "a thread with no window has no message");
+        }
+    }
+
+    /// X's keys as Windows names them: letters by the layout's letter, the top row's digits by
+    /// place, the left and right modifiers apart; scan codes as a PC keyboard sends them.
+    #[test]
+    fn x_keys_are_windows_virtual_keys_and_scan_codes() {
+        assert_eq!(virtual_key(0x61, 38), Some(b'A'), "a");
+        assert_eq!(virtual_key(0x51, 24), Some(b'Q'), "Q");
+        assert_eq!(virtual_key(0x26, 10), Some(b'1'), "a top-row key typing & unshifted (AZERTY) is VK_1");
+        assert_eq!(virtual_key(0xe0, 19), Some(b'0'));
+        assert_eq!([0xff0d, 0xff1b, 0xff09, 0xff08, 0xff52, 0xffe1, 0xffe4, 0xffbe].map(|k| virtual_key(k, 0)), [0x0D, 0x1B, 0x09, 0x08, 0x26, 0xA0, 0xA3, 0x70].map(Some));
+        assert_eq!(virtual_key(0x1008_ff11, 122), None, "a key not in the table is not held");
+        assert_eq!((scan_code(9), scan_code(36), scan_code(111), scan_code(113)), (0x01, 0x1C, 0xE048, 0xE04B), "Esc, Enter, Up, Left (evdev + 8)");
+        assert_eq!((scan_code_of(b'A'), scan_code_of(0x0D), scan_code_of(0x26), scan_code_of(b'0')), (0x1E, 0x1C, 0xE048, 0x0B));
+    }
+
+    /// A key pressed on a window of ours is held, by virtual key and scan code, until it is
+    /// released, and losing the focus lets every key go: real X events, sent to the window.
+    #[test]
+    fn keys_pressed_on_a_window_are_held_until_released_or_the_focus_goes() {
+        unsafe extern "win64" fn proc(h: isize, m: u32, w: usize, l: isize) -> isize {
+            unsafe { DefWindowProcA(h, m, w, l) }
+        }
+        if let Err(why) = display_available() {
+            println!("skipped: no window can be made here ({why})");
+            return;
+        }
+        unsafe {
+            let c = class_ex(c"win-test-class-keys", proc);
+            assert_ne!(RegisterClassExA(c.as_ptr()), 0);
+            let hwnd = CreateWindowExA(0, c"win-test-class-keys".as_ptr() as _, c"win test keys".as_ptr() as _, 0, 0, 0, 64, 64, 0, 0, 0, 0);
+            assert_ne!(hwnd, 0);
+            let (d, xid) = x11_of(hwnd).unwrap();
+            // An X event for the window: a key's (XKeyEvent) or a focus change's (XFocusChangeEvent).
+            let send = |ty: c_int, code: u8| {
+                let mut e = XEvent([0; 24]);
+                e.0[0] = ty as c_long;
+                e.0[3] = d as c_long;
+                e.0[4] = xid as c_long;
+                let w = e.0.as_mut_ptr() as *mut u8;
+                if ty == KEY_PRESS || ty == KEY_RELEASE {
+                    e.0[5] = display().unwrap().root as c_long;
+                    (w.add(84) as *mut c_int).write(code as c_int);
+                    (w.add(88) as *mut c_int).write(1);
+                }
+                let mask = if ty == FOCUS_OUT { FOCUS_CHANGE_MASK } else if ty == KEY_PRESS { KEY_PRESS_MASK } else { KEY_RELEASE_MASK };
+                assert_ne!(XSendEvent(d, xid, 0, mask, &mut e), 0);
+                XSync(d, 0);
+            };
+            let (a, up) = (XKeysymToKeycode(d, 0x61), XKeysymToKeycode(d, 0xff52));
+            assert!(a != 0 && up != 0, "the server's keyboard has a and Up");
+            let held = || {
+                let t = std::time::Instant::now();
+                loop {
+                    let k = keys_down();
+                    if t.elapsed() > std::time::Duration::from_millis(200) {
+                        return k;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            };
+            send(KEY_PRESS, a);
+            send(KEY_PRESS, up);
+            assert_eq!(held(), [(b'A', scan_code(a as u32)), (0x26, 0xE048)]);
+            send(KEY_RELEASE, a);
+            assert_eq!(held(), [(0x26, 0xE048)], "a is let go, Up still held");
+            send(FOCUS_OUT, 0);
+            assert_eq!(held(), [], "the focus gone, no key is held");
+            DestroyWindow(hwnd);
         }
     }
 

@@ -744,25 +744,131 @@ impl State {
     }
 }
 
+/// Debugging aid: `ONYX_KEYS=<seconds>:<key>,...` holds each key for
+/// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
+/// time), with or without focus. A key is a
+/// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
+/// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+/// In every build (it was diagnostics only), with `ONYX_KEYS_FILE`'s keys: the run tools
+/// (`run\toscene.ps1`) drive release runs too. Neither set, no key.
+pub(crate) fn scripted() -> Vec<u8> {
+    static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
+        let list = std::env::var("ONYX_KEYS").unwrap_or_default();
+        let keys = list.split(',').filter_map(|entry| {
+            let (at, key) = entry.split_once(':')?;
+            let vk = named(key)?;
+            let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
+            let (from, to) = match at.split_once('-') {
+                Some((from, to)) => (time(from)?, time(to)?),
+                None => (time(at)?, time(at)? + Duration::from_millis(200)),
+            };
+            Some((from, to, vk))
+        });
+        (Instant::now(), keys.collect())
+    });
+    let (start, keys) = &*SCRIPT;
+    let now = start.elapsed();
+    let mut down: Vec<u8> = keys
+        .iter()
+        .filter(|&&(from, to, _)| (from..to).contains(&now))
+        .map(|&(_, _, vk)| vk)
+        .collect();
+    down.extend(from_file());
+    down
+}
+
+/// A scripted key's name as a virtual key.
+fn named(key: &str) -> Option<u8> {
+    Some(match key.trim() {
+        "Enter" => 0x0D,
+        "Esc" => 0x1B,
+        "Tab" => 0x09,
+        "Back" => 0x08,
+        "Up" => 0x26,
+        "Down" => 0x28,
+        "Left" => 0x25,
+        "Right" => 0x27,
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+            k.as_bytes()[0].to_ascii_uppercase()
+        }
+        _ => return None,
+    })
+}
+
+/// `ONYX_KEYS_FILE=<file>`: each whole line added to the file, `<key>` or
+/// `<key>:<milliseconds>`, is held from when it is read (300 ms unless said), with or without
+/// focus; keys as for `ONYX_KEYS`. A run can be driven from outside without knowing its
+/// timing in advance. (ported from the bench session's batch-night d4c7eb3c, this repository)
+fn from_file() -> Vec<u8> {
+    static PATH: LazyLock<Option<std::ffi::OsString>> =
+        LazyLock::new(|| std::env::var_os("ONYX_KEYS_FILE"));
+    // Lines taken so far, when the file was last read, keys held and until when.
+    static STATE: Mutex<(usize, Option<Instant>, Vec<(Instant, u8)>)> =
+        Mutex::new((0, None, Vec::new()));
+    let Some(path) = &*PATH else {
+        return Vec::new();
+    };
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    if state.1.is_none_or(|at| now >= at + Duration::from_millis(50)) {
+        state.1 = Some(now);
+        if let Ok(text) = std::fs::read_to_string(path) {
+            // Whole lines only: the writer may be in the middle of one.
+            let whole = &text[..text.rfind('\n').map_or(0, |i| i + 1)];
+            let lines: Vec<&str> = whole.lines().collect();
+            for line in lines.iter().skip(state.0) {
+                let (key, ms) = line.trim().split_once(':').unwrap_or((line.trim(), "300"));
+                if let (Some(vk), Ok(ms)) = (named(key), ms.trim().parse::<u64>()) {
+                    state.2.push((now + Duration::from_millis(ms), vk));
+                    // The phase boundaries of a guided run (ENGINE-ASKS.md reads them).
+                    ::host::log!("keys: {:.2} s, present {}: {} pressed ({ms} ms)", ::host::meter::since_launch(), ::host::meter::presents(), key.trim());
+                }
+            }
+            state.0 = state.0.max(lines.len());
+        }
+    }
+    state.2.retain(|&(until, _)| until > now);
+    state.2.iter().map(|&(_, vk)| vk).collect()
+}
+
+/// Host input on Linux: the keyboard of the process's X windows (`win::window::keys_down`,
+/// held while a window of ours has the focus, as `GetAsyncKeyState` answers on Windows) and
+/// the scripted keys, both feeding the keyboard device and the stand-in pad as on Windows.
+/// NOT YET WRITTEN: game pads (Windows' XInput slots; here every slot is empty) and the mouse.
+#[cfg(not(windows))]
+fn host() -> Box<dyn Source> {
+    struct X11;
+    impl Source for X11 {
+        fn pad(&mut self, _: usize) -> Option<PadState> {
+            None
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            keys_of(scripted(), win::window::keys_down())
+        }
+        fn rumble(&mut self, _: usize, _: u16, _: u16) {}
+    }
+    Box::new(X11)
+}
+
+/// The keys held: the scripted ones (scan codes as a PC keyboard sends them) and the window's
+/// (scan codes as X gives them), each key once.
+#[cfg(not(windows))]
+fn keys_of(scripted: Vec<u8>, window: Vec<(u8, u32)>) -> Vec<KeyState> {
+    let mut down: Vec<(u8, u32)> = scripted.into_iter().map(|vk| (vk, win::window::scan_code_of(vk))).collect();
+    for k in window {
+        if !down.iter().any(|d| d.0 == k.0) {
+            down.push(k);
+        }
+    }
+    // shortcut: no characters (code point 0); the title reads scan codes and virtual keys only.
+    down.into_iter().map(|(vk, scan)| KeyState { scan_code: scan, virtual_key: vk, ..Default::default() }).collect()
+}
+
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
     Box::new(host::Host::default())
 }
 
-#[cfg(not(windows))]
-fn host() -> Box<dyn Source> {
-    struct Nothing;
-    impl Source for Nothing {
-        fn pad(&mut self, _: usize) -> Option<PadState> {
-            None
-        }
-        fn keys(&mut self) -> Vec<KeyState> {
-            Vec::new()
-        }
-        fn rumble(&mut self, _: usize, _: u16, _: u16) {}
-    }
-    Box::new(Nothing)
-}
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
 
@@ -852,7 +958,30 @@ extern "win64" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
+    asked(kind, found);
     hand(out, found)
+}
+
+static ASKED_PAD: ::host::Counter = ::host::Counter::new("sys: input: current readings the game asked of a gamepad kind");
+static ASKED_KEYS: ::host::Counter = ::host::Counter::new("sys: input: current readings the game asked of the keyboard kind");
+static GIVEN_DOWN: ::host::Counter = ::host::Counter::new("sys: input: current readings given with a button or key down");
+
+/// What the game asks of the input, and whether what it is given has anything held, counted:
+/// a run's log shows whether the title reads its input at all, and saw a press.
+fn asked(kind: u32, found: Option<&Ref>) {
+    if kind & GAMEPAD_KIND != 0 {
+        ASKED_PAD.hit();
+    }
+    if kind & KEYBOARD_KIND != 0 {
+        ASKED_KEYS.hit();
+    }
+    let down = found.is_some_and(|r| match &r.value {
+        Value::Pad(p) => p.buttons != 0,
+        Value::Keys(k) => !k.is_empty(),
+    });
+    if down {
+        GIVEN_DOWN.hit();
+    }
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
@@ -1427,7 +1556,7 @@ mod host {
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
             if slot == 0 {
-                for vk in scripted() {
+                for vk in super::scripted() {
                     if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
                         pad.buttons |= button;
                     }
@@ -1437,7 +1566,7 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            let mut down = scripted();
+            let mut down = super::scripted();
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -1587,93 +1716,6 @@ mod host {
         }
     }
 
-    /// Debugging aid: `ONYX_KEYS=<seconds>:<key>,...` holds each key for
-    /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
-    /// time), with or without focus. A key is a
-    /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
-    /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-    /// In every build (it was diagnostics only), with `ONYX_KEYS_FILE`'s keys: the run tools
-    /// (`run\toscene.ps1`) drive release runs too. Neither set, no key.
-    fn scripted() -> Vec<u8> {
-        static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
-            let list = std::env::var("ONYX_KEYS").unwrap_or_default();
-            let keys = list.split(',').filter_map(|entry| {
-                let (at, key) = entry.split_once(':')?;
-                let vk = named(key)?;
-                let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
-                let (from, to) = match at.split_once('-') {
-                    Some((from, to)) => (time(from)?, time(to)?),
-                    None => (time(at)?, time(at)? + Duration::from_millis(200)),
-                };
-                Some((from, to, vk))
-            });
-            (Instant::now(), keys.collect())
-        });
-        let (start, keys) = &*SCRIPT;
-        let now = start.elapsed();
-        let mut down: Vec<u8> = keys
-            .iter()
-            .filter(|&&(from, to, _)| (from..to).contains(&now))
-            .map(|&(_, _, vk)| vk)
-            .collect();
-        down.extend(from_file());
-        down
-    }
-
-    /// A scripted key's name as a virtual key.
-    fn named(key: &str) -> Option<u8> {
-        Some(match key.trim() {
-            "Enter" => 0x0D,
-            "Esc" => 0x1B,
-            "Tab" => 0x09,
-            "Back" => 0x08,
-            "Up" => 0x26,
-            "Down" => 0x28,
-            "Left" => 0x25,
-            "Right" => 0x27,
-            k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
-                k.as_bytes()[0].to_ascii_uppercase()
-            }
-            _ => return None,
-        })
-    }
-
-    /// `ONYX_KEYS_FILE=<file>`: each whole line added to the file, `<key>` or
-    /// `<key>:<milliseconds>`, is held from when it is read (300 ms unless said), with or without
-    /// focus; keys as for `ONYX_KEYS`. A run can be driven from outside without knowing its
-    /// timing in advance. (ported from the bench session's batch-night d4c7eb3c, this repository)
-    fn from_file() -> Vec<u8> {
-        static PATH: LazyLock<Option<std::ffi::OsString>> =
-            LazyLock::new(|| std::env::var_os("ONYX_KEYS_FILE"));
-        // Lines taken so far, when the file was last read, keys held and until when.
-        static STATE: Mutex<(usize, Option<Instant>, Vec<(Instant, u8)>)> =
-            Mutex::new((0, None, Vec::new()));
-        let Some(path) = &*PATH else {
-            return Vec::new();
-        };
-        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        if state.1.is_none_or(|at| now >= at + Duration::from_millis(50)) {
-            state.1 = Some(now);
-            if let Ok(text) = std::fs::read_to_string(path) {
-                // Whole lines only: the writer may be in the middle of one.
-                let whole = &text[..text.rfind('\n').map_or(0, |i| i + 1)];
-                let lines: Vec<&str> = whole.lines().collect();
-                for line in lines.iter().skip(state.0) {
-                    let (key, ms) = line.trim().split_once(':').unwrap_or((line.trim(), "300"));
-                    if let (Some(vk), Ok(ms)) = (named(key), ms.trim().parse::<u64>()) {
-                        state.2.push((now + Duration::from_millis(ms), vk));
-                        // The phase boundaries of a guided run (ENGINE-ASKS.md reads them).
-                        ::host::log!("keys: {:.2} s, present {}: {} pressed ({ms} ms)", ::host::meter::since_launch(), ::host::meter::presents(), key.trim());
-                    }
-                }
-                state.0 = state.0.max(lines.len());
-            }
-        }
-        state.2.retain(|&(until, _)| until > now);
-        state.2.iter().map(|&(_, vk)| vk).collect()
-    }
-
     /// The foreground window if it belongs to our process.
     fn foreground_window() -> Option<HWND> {
         let mut process = 0;
@@ -1795,5 +1837,40 @@ mod contract_tests {
         assert_eq!(SEEN.lock().unwrap().iter().filter(|s| s.0 == pad0).count(), 2, "never again once unregistered");
         assert_eq!(register_device(this, std::ptr::null(), 0, STATUS_CONNECTED, 0, std::ptr::null_mut(), None, &mut token), E_INVALIDARG);
         assert!(::host::contract::mismatches().iter().any(|l| l.starts_with("contract: GameInput device callback: a callback and a device kind:")), "named");
+    }
+}
+
+/// Linux: the X windows' keys and the scripted ones reach the keyboard device and the
+/// stand-in pad.
+#[cfg(all(test, not(windows)))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn the_windows_keys_and_scripted_keys_drive_the_keyboard_and_the_stand_in_pad() {
+        // Enter scripted and held on the window (once, the scripted scan code), A held.
+        let keys = keys_of(vec![0x0D], vec![(b'A', 0x1E), (0x0D, 0x1C)]);
+        assert_eq!(keys.iter().map(|k| (k.virtual_key, k.scan_code)).collect::<Vec<_>>(), [(0x0D, 0x1C), (b'A', 0x1E)]);
+        let pad = fallback_for(&keys, false);
+        assert_eq!(pad.buttons, A, "Enter is the pad's A");
+        assert_eq!(pad.left_x, -1.0, "the A key pushes the left stick left");
+        // Through the hub: the stand-in pad's reading has A down.
+        struct Keys;
+        impl Source for Keys {
+            fn pad(&mut self, _: usize) -> Option<PadState> {
+                None
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                keys_of(vec![], vec![(0x0D, 0x1C)])
+            }
+            fn rumble(&mut self, _: usize, _: u16, _: u16) {}
+        }
+        let hub = Hub::new(Box::new(Keys), true);
+        hub.poll();
+        let state = hub.state();
+        let last = state.slots[FALLBACK].history.back().expect("a stand-in pad reading");
+        assert!(matches!(last.value, Value::Pad(p) if p.buttons & A != 0));
+        assert_eq!(named("Enter"), Some(0x0D));
+        assert_eq!(named("y"), Some(b'Y'));
     }
 }

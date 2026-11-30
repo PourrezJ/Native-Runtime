@@ -1000,12 +1000,19 @@ fn fp16_targets_by_title_format_and_dual_source() {
     assert_eq!(fp16_targets(&s), 0b111);
 }
 
-/// The engine cache's rect geometry program for a vertex program (its rectgs.tsv by digest).
-pub(crate) fn rect_gs(vs: &[u8]) -> Option<Arc<[u8]>> {
+/// The engine cache's rect geometry program for a vertex program (its rectgs.tsv by the vertex
+/// container's digest: `<vs>\t<gk>` names `rectgs/<gk>.dxil` or `.spv`, `<vs>\t-\t<why>` the
+/// build's reason for none), or why there is none.
+pub(crate) fn rect_gs(vs: &[u8]) -> Result<Arc<[u8]>, String> {
     static M: OnceLock<HashMap<String, String>> = OnceLock::new();
     let m = M.get_or_init(|| std::fs::read_to_string(dir().join("rectgs.tsv")).unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(v, g)| (v.to_string(), g.to_string())).collect());
-    let g = m.get(&shader::overrides::digest(vs)?)?;
-    cache_read(&dir().join("rectgs").join(format!("{g}.{}", shader::overrides::PROGRAM))).map(Into::into)
+    let key = shader::overrides::digest(vs).ok_or("a vertex program of no container")?;
+    let g = m.get(&key).ok_or_else(|| format!("vertex program {key} is not in the engine cache's rectgs.tsv ({} rows)", m.len()))?;
+    if let Some(why) = g.strip_prefix("-\t") {
+        return Err(format!("vertex program {key}: the cache build made none: {why}"));
+    }
+    let path = dir().join("rectgs").join(format!("{g}.{}", shader::overrides::PROGRAM));
+    cache_read(&path).map(Into::into).ok_or_else(|| format!("vertex program {key}: {} is not in the cache", path.display()))
 }
 
 #[cfg(test)]

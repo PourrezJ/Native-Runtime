@@ -137,6 +137,9 @@ enum Read {
     FrontFace,
     /// `SV_VertexID`, `SV_InstanceID`: less the draw's base (this variable is the base's).
     LessBase(u32),
+    /// A geometry program's clip or cull distance element: its channels from this entry of the
+    /// kind's built-in array (`distance_slot`), per vertex.
+    Distance(u32),
 }
 
 pub(crate) struct Conv<'a> {
@@ -2433,6 +2436,7 @@ impl<'a> Conv<'a> {
                 let b = self.emit(op::LOAD, u32t, &[base]);
                 self.emit(op::I_SUB, u32t, &[x, b])
             }
+            Read::Distance(_) => return Err("a geometry program's distance read as another stage's input".into()),
         })
     }
 
@@ -2498,6 +2502,18 @@ impl<'a> Conv<'a> {
                         self.interface.push(var);
                         Io { var, scalar: f32t, signed: false, cols: 4, array: true, read: Read::FragCoord }
                     }
+                    6 | 7 => {
+                        // The vertex program's ClipDistance / CullDistance array (one per kind,
+                        // the elements in semantic-index order, each its channels), per vertex.
+                        let (b, c) = if e.kind == 6 { (builtin::CLIP_DISTANCE, cap::CLIP_DISTANCE) } else { (builtin::CULL_DISTANCE, cap::CULL_DISTANCE) };
+                        self.b.capability(c);
+                        let (base, total) = distance_slot(&self.s.inputs, e.kind, e.index);
+                        let len = self.u32c(total);
+                        let one = self.b.ty(Type::Array(f32t, len, None));
+                        let arr = self.b.ty(Type::Array(one, three, None));
+                        let var = self.builtin_in(b, arr, false);
+                        Io { var, scalar: f32t, signed: false, cols: u32::from(e.cols.max(1)), array: true, read: Read::Distance(base) }
+                    }
                     k => return Err(format!("a geometry input of system value {k} ({})", e.name)),
                 };
                 self.inputs.insert(id, io);
@@ -2513,6 +2529,9 @@ impl<'a> Conv<'a> {
         let ptr = if io.read == Read::FragCoord {
             let member = self.u32c(0);
             self.emit(op::ACCESS_CHAIN, p, &[io.var, kk, member, c])
+        } else if let Read::Distance(base) = io.read {
+            let at = self.u32c(base + col);
+            self.emit(op::ACCESS_CHAIN, p, &[io.var, kk, at])
         } else if io.cols == 1 {
             self.emit(op::ACCESS_CHAIN, p, &[io.var, kk])
         } else {

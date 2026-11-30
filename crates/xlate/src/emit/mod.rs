@@ -105,6 +105,9 @@ mod permlane_tests;
 #[cfg(all(test, windows))]
 mod mesh_risk_tests;
 mod rect;
+// The rectangle stage as SPIR-V, drawn on the card through the facade (Linux).
+#[cfg(all(test, not(windows)))]
+mod rect_card_tests;
 mod sampler;
 mod shader;
 // SPIR-V for Vulkan from the finished module (the native Linux host's form).

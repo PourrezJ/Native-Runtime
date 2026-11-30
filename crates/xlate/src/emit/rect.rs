@@ -349,6 +349,27 @@ pub(super) mod tests {
         }
     }
 
+    /// The vertex program's clip and cull distances go through the stage (as SPIR-V: read from
+    /// the ClipDistance / CullDistance arrays of the three vertices, written as a vertex
+    /// program writes them), and spirv-val, where it is installed, accepts it.
+    #[test]
+    fn clip_and_cull_distances_go_through_the_stage_as_spir_v() {
+        use super::super::spirv::{external_validate, spirv_of, with_spirv};
+        let mut outs = outputs();
+        outs.push(element("SV_ClipDistance", 0, 6, 9, 3, 2));
+        let mut cull = element("SV_CullDistance", 0, 7, 9, 3, 1);
+        cull.col = 2;
+        outs.push(cull);
+        let (gs, made) = with_spirv(|| build(outs, &[], None));
+        let gs = gs.unwrap();
+        let w = spirv_of(&made, &gs).unwrap_or_else(|e| panic!("{e}"));
+        if let Some(r) = external_validate(&w) {
+            r.unwrap_or_else(|e| panic!("spirv-val: {e}"));
+        }
+        let builtins: Vec<u32> = w.windows(4).filter(|x| x[0] == (4 << 16 | 71) && x[2] == 11).map(|x| x[3]).collect();
+        assert_eq!((builtins.iter().filter(|&&b| b == 3).count(), builtins.iter().filter(|&&b| b == 4).count()), (2, 2), "ClipDistance and CullDistance, in and out: {builtins:?}");
+    }
+
     /// Refused with a reason: no position, a primitive id in a register a
     /// vertex output has, more components than six vertices may carry.
     #[test]
@@ -363,7 +384,6 @@ pub(super) mod tests {
 
     /// A vertex shader that passes a position and a float4 through, and a
     /// pixel shader that writes the float4.
-    #[cfg(windows)]
     pub(crate) fn pass_through() -> (super::super::HostShader, super::super::HostShader) {
         let position = SigElement {
             interp: 4,

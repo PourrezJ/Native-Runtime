@@ -122,6 +122,10 @@ pub struct Enabled {
     pub stencil_export: bool,
     /// VK_EXT_shader_image_atomic_int64: 64-bit atomics on R64_UINT storage pictures.
     pub image_int64_atomics: bool,
+    /// VK_KHR_maintenance5: among its additions the one-channel alpha format
+    /// VK_FORMAT_A8_UNORM_KHR (Direct3D's A8_UNORM, whose one channel is alpha when sampled,
+    /// written, blended and cleared).
+    pub maintenance5: bool,
 }
 
 /// What the card is and can do, read once when it is opened: Vulkan's own properties and
@@ -331,6 +335,8 @@ impl Card {
         let mut clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
         let int64_named = has(ash::ext::shader_image_atomic_int64::NAME);
         let mut int64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
+        let m5_named = v13 && has(ash::khr::maintenance5::NAME);
+        let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
         let mut placed_has = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default();
         let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
         let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
@@ -364,6 +370,9 @@ impl Card {
             }
             if int64_named {
                 f = f.push_next(&mut int64);
+            }
+            if m5_named {
+                f = f.push_next(&mut m5);
             }
             if v13 {
                 f = f.push_next(&mut f13);
@@ -490,6 +499,7 @@ impl Card {
         let mut on_divisor = vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR::default().vertex_attribute_instance_rate_divisor(on(divisor.vertex_attribute_instance_rate_divisor)).vertex_attribute_instance_rate_zero_divisor(on(divisor.vertex_attribute_instance_rate_zero_divisor));
         let mut on_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(on(clip.depth_clip_enable));
         let mut on_int64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default().shader_image_int64_atomics(on(int64.shader_image_int64_atomics));
+        let mut on_m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0])];
         let features = core;
         let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&features);
@@ -548,6 +558,11 @@ impl Card {
             names.push(ash::ext::shader_image_atomic_int64::NAME.as_ptr());
             info = info.push_next(&mut on_int64);
             enabled.image_int64_atomics = true;
+        }
+        if m5_named && on(m5.maintenance5) {
+            names.push(ash::khr::maintenance5::NAME.as_ptr());
+            info = info.push_next(&mut on_m5);
+            enabled.maintenance5 = true;
         }
         if conservative_named {
             names.push(ash::ext::conservative_rasterization::NAME.as_ptr());

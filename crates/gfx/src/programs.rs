@@ -315,16 +315,25 @@ pub(crate) fn prepare<'a>(dev: &ID3D12Device, stream: &'a [u8], real_root: *mut 
     // three-vertex rect into a four-vertex strip.
     match crate::pcrange::stream(&mut s, &elems.iter().map(|e| e.2).collect::<Vec<_>>()) {
         Ok(false) => {}
-        Ok(true) => match if engine.is_some() { present.iter().find(|x| x.1 == "VS").and_then(|x| crate::engine::rect_gs(x.2)) } else { vs_key.as_deref().and_then(shader::cache::rect_gs) } {
-            Some(gs) => {
+        // The geometry program by the vertex program: in the engine cache by its container's
+        // digest (engine mode has no old-cache key: `vs_key` is None there), else by its key.
+        Ok(true) => match if engine.is_some() {
+            present.iter().find(|x| x.1 == "VS").ok_or_else(|| "a rect-list pipeline with no vertex program".to_string()).and_then(|x| crate::engine::rect_gs(x.2))
+        } else {
+            vs_key.as_deref().ok_or_else(|| "its vertex program has no key in the old cache".to_string()).and_then(|k| shader::cache::rect_gs(k).ok_or_else(|| format!("vertex program {k} has no geometry program in rectgs.tsv")))
+        } {
+            Ok(gs) => {
                 s[0x78..0x80].copy_from_slice(&(gs.as_ptr() as u64).to_le_bytes());
                 s[0x80..0x88].copy_from_slice(&(gs.len() as u64).to_le_bytes());
                 keep.push(gs);
                 RECT_GS.hit();
             }
-            None => {
-                if RECT_NO_GS.hit() <= 4 {
-                    host::log!("gfx: pipeline {n}: a rect-list pipeline whose vertex program ({vs_key:?}) has no geometry program in rectgs.tsv: one triangle per rect");
+            Err(why) => {
+                RECT_NO_GS.hit();
+                // (each reason once, the vertex program's key in it)
+                static SAID: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+                if SAID.lock().unwrap().get_or_insert_with(Default::default).insert(why.clone()) {
+                    host::log!("gfx: pipeline {n}: a rect-list pipeline with no geometry program: {why}: one triangle per rect");
                 }
             }
         },

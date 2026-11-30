@@ -17,3 +17,5 @@ windows = { workspace = true, features = ["Win32_Foundation", "Win32_Media_Media
 
 [target.'cfg(not(windows))'.dependencies]
 facade = { path = "../facade" }
+# The X windows' keyboard (win::window::keys_down): this workspace's own crate.
+win = { path = "../win" }

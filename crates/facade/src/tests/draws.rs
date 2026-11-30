@@ -363,6 +363,74 @@ unsafe fn signature(dev: &ID3D12Device, ty: i32, stride: u32) -> ID3D12CommandSi
     s.unwrap()
 }
 
+/// An A8_UNORM target (the game's interface draws its masks into one): the pixel program's
+/// alpha is what lands in its one channel, not its red, and a clear sets it to the colour's
+/// alpha. The triangle of the test above, its red 1 and alpha 0.5 from a root constant: the
+/// texels inside read 128, those outside the cleared 0.2 (51).
+#[test]
+fn an_alpha_target_takes_the_programs_alpha_and_the_clears_alpha() {
+    unsafe { alpha_target() }
+}
+
+const A8: i32 = 65;
+
+unsafe fn alpha_target() {
+    unsafe {
+        let dev = device();
+        let mut rig = Rig::new(&dev);
+        let root = root(&dev, &[constants(0, 4)], &[]);
+        let (vs, ps) = (vertex_program(), pixel_program());
+        let names = [c"POSITION".as_ptr() as *const u8, c"COLOR".as_ptr() as *const u8];
+        let elements = [
+            D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(names[0]), SemanticIndex: 0, Format: DXGI_FORMAT(6), InputSlot: 0, AlignedByteOffset: 0, InputSlotClass: D3D12_INPUT_CLASSIFICATION(0), InstanceDataStepRate: 0 },
+            D3D12_INPUT_ELEMENT_DESC { SemanticName: PCSTR(names[1]), SemanticIndex: 0, Format: DXGI_FORMAT(2), InputSlot: 0, AlignedByteOffset: u32::MAX, InputSlotClass: D3D12_INPUT_CLASSIFICATION(0), InstanceDataStepRate: 0 },
+        ];
+        let mut s = Stream(Vec::new());
+        s.put(0, &root.as_raw());
+        s.put(1, &D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr() as _, BytecodeLength: vs.len() });
+        s.put(2, &D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr() as _, BytecodeLength: ps.len() });
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0xf;
+        s.put(8, &blend);
+        s.put(9, &u32::MAX);
+        s.put(10, &D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE(3), CullMode: D3D12_CULL_MODE(3), DepthClipEnable: true.into(), ..Default::default() });
+        s.put(11, &D3D12_DEPTH_STENCIL_DESC::default());
+        s.put(12, &D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: 2 });
+        s.put(14, &3i32);
+        let mut formats = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+        formats.RTFormats[0] = DXGI_FORMAT(A8);
+        s.put(15, &formats);
+        s.put(17, &DXGI_SAMPLE_DESC { Count: 1, Quality: 0 });
+        let dev2: ID3D12Device2 = dev.cast().unwrap();
+        let pipeline: ID3D12PipelineState = dev2.CreatePipelineState(&D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: s.0.len(), pPipelineStateSubobjectStream: s.0.as_mut_ptr() as _ }).unwrap();
+
+        let target = texture(&dev, &texture_of(8, 8, 1, 1, A8, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let (_rtvs, rtv) = heap_of(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+        dev.CreateRenderTargetView(&target, None, rtv);
+        // Clip space (Direct3D's: y up): top-left, top-right, bottom-left; colour (1, 0.5, 0, _).
+        let vertex = |x: f32, y: f32| [x, y, 0.5, 1.0, 0.5, 0.0, 1.0].map(f32::to_bits);
+        let vertices: Vec<u32> = [vertex(-1.0, 1.0), vertex(1.0, 1.0), vertex(-1.0, -1.0)].concat();
+        let vb = uploaded(&dev, &vertices);
+        rig.list.ClearRenderTargetView(rtv, &[1.0, 1.0, 1.0, 0.2], None);
+        let list = &rig.list;
+        let v = list.vtable();
+        (v.SetGraphicsRootSignature)(list.as_raw(), root.as_raw());
+        list.SetPipelineState(&pipeline);
+        (v.SetGraphicsRoot32BitConstant)(list.as_raw(), 0, 0.5f32.to_bits(), 0);
+        (v.IASetPrimitiveTopology)(list.as_raw(), crate::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        (v.IASetVertexBuffers)(list.as_raw(), 0, 1, &D3D12_VERTEX_BUFFER_VIEW { BufferLocation: vb.GetGPUVirtualAddress(), SizeInBytes: 84, StrideInBytes: 28 });
+        list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 8.0, Height: 8.0, MinDepth: 0.0, MaxDepth: 1.0 }]);
+        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 8, bottom: 8 }]);
+        (v.OMSetRenderTargets)(list.as_raw(), 1, &rtv, false.into(), std::ptr::null());
+        (v.DrawInstanced)(list.as_raw(), 3, 1, 0, 0);
+        let (pixels, _) = rig.read(&target, 0, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        assert_eq!(pixels.len(), 64, "one byte a texel");
+        let at = |x: usize, y: usize| pixels[y * 8 + x];
+        assert_eq!((at(0, 0), at(5, 1), at(1, 5)), (128, 128, 128), "inside: the program's alpha, on {}: {pixels:?}", dev.card().name());
+        assert_eq!((at(6, 6), at(7, 7)), (51, 51), "outside: the clear's alpha");
+    }
+}
+
 unsafe fn triangle(indirect: bool) {
     unsafe {
         let dev = device();

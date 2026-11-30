@@ -62,7 +62,7 @@ fn main() {
         }
         let mut v = xlate::emit::validator::Validator::load(xlate::emit::validator::Validator::default_path().as_deref());
         match std::fs::read(&args[2]).map_err(|e| e.to_string()).and_then(|c| spirv_files(&c, &mut v)) {
-            Ok((files, note)) => {
+            Ok((files, note, _)) => {
                 for (ext, bytes) in &files {
                     if let Err(e) = std::fs::write(format!("{}.{ext}", args[3]), bytes) {
                         println!("not converted: {e}");
@@ -391,7 +391,7 @@ fn pack(dir: &std::path::Path) -> Result<String, String> {
 /// `--spirv`: a container's files as SPIR-V's form of `build` makes them, by extension: `bind`,
 /// `spv`, and `dxil` where the DXIL validator `v` loads and takes it (else a note says why it is
 /// left out); or why there is no SPIR-V (a miss).
-fn spirv_files(c: &[u8], v: &mut Result<xlate::emit::validator::Validator, String>) -> Result<(Vec<(&'static str, Vec<u8>)>, String), String> {
+fn spirv_files(c: &[u8], v: &mut Result<xlate::emit::validator::Validator, String>) -> Result<(Vec<(&'static str, Vec<u8>)>, String, xlate::emit::HostShader), String> {
     let (mut h, spirv) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| xlate::emit::spirv::translate_spirv(c))) {
         Err(_) => return Err("translator panic".into()),
         Ok(r) => r.map_err(|e| e.to_string())?,
@@ -411,7 +411,61 @@ fn spirv_files(c: &[u8], v: &mut Result<xlate::emit::validator::Validator, Strin
         }
         Err(e) => format!("{checked} (no .dxil: {})", e.trim_end_matches('\0')),
     };
-    Ok((files, note))
+    Ok((files, note, h))
+}
+
+/// `--spirv`: the second forms of a container that `xlate::cache::make` makes for the DXIL cache,
+/// as SPIR-V, each checked by `spirv-val` where it is installed: a vertex program's rectangle
+/// stage (`emit::rect_list_gs`, the same generator and rule: `rectgs/<gk>.spv`, gk its DXIL
+/// container's digest as `rectgs.tsv` names it), a pixel program's quad-mask form and a compute
+/// program's thread-count form (`dxil/<key>.qm.spv` / `.tc.spv` with their `.bind`). Each is
+/// Some(made or why not) for the stage it belongs to, None for another stage.
+struct SpirvForms {
+    files: Vec<(String, Vec<u8>)>,
+    rect: Option<Result<String, String>>,
+    quad: Option<Result<(), String>>,
+    tc: Option<Result<(), String>>,
+}
+
+fn spirv_forms(c: &[u8], h: &xlate::emit::HostShader) -> SpirvForms {
+    use xlate::emit::spirv::{external_validate, spirv_of, with_spirv, words};
+    let key = hex(&c[4..20]);
+    let checked = |w: &[u32]| match external_validate(w) {
+        Some(Err(e)) => Err(format!("spirv-val: {}", e.lines().next().unwrap_or(""))),
+        _ => Ok(()),
+    };
+    let mut files = Vec::new();
+    // A form translated as `f` translates it, and its SPIR-V: (its host shader, words), or why not.
+    let form = |f: &dyn Fn() -> Result<xlate::emit::HostShader, xlate::ShaderError>| -> Result<(xlate::emit::HostShader, Vec<u32>), String> {
+        let (h, made) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_spirv(f))) {
+            Err(_) => return Err("translator panic".into()),
+            Ok((h, made)) => (h.map_err(|e| e.to_string())?, made),
+        };
+        let w = spirv_of(&made, &h.dxil).map_err(|e| format!("SPIR-V: {e}"))?;
+        checked(&w)?;
+        Ok((h, w))
+    };
+    let rect = matches!(h.stage, xlate::HwStage::Vs).then(|| {
+        let (g, made) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_spirv(|| xlate::emit::rect_list_gs(&h.dxil, None)))) {
+            Err(_) => return Err("rectangle stage: generator panic".to_string()),
+            Ok((g, made)) => (g.map_err(|e| e.to_string())?, made),
+        };
+        let w = spirv_of(&made, &g).map_err(|e| format!("SPIR-V: {e}"))?;
+        checked(&w)?;
+        let gk = hex(&g[4..20]);
+        files.push((format!("rectgs/{gk}.spv"), words::bytes(&w)));
+        Ok(gk)
+    });
+    let mut second = |ext: &str, f: &dyn Fn() -> Result<xlate::emit::HostShader, xlate::ShaderError>| -> Result<(), String> {
+        // (its `.bind` as the plain program's in this build: `spirv_files`)
+        let (h, w) = form(f)?;
+        files.push((format!("dxil/{key}.{ext}.bind"), bind(&h, &h.dxil).into_bytes()));
+        files.push((format!("dxil/{key}.{ext}.spv"), words::bytes(&w)));
+        Ok(())
+    };
+    let quad = matches!(h.stage, xlate::HwStage::Ps).then(|| second("qm", &|| xlate::emit::with_quad_mask(|| xlate::emit::translate(c))));
+    let tc = matches!(h.stage, xlate::HwStage::Cs).then(|| second("tc", &|| xlate::emit::with_thread_count(|| xlate::emit::translate(c))));
+    SpirvForms { files, rect, quad, tc }
 }
 
 /// Returns the number of programs not converted (misses.tsv).
@@ -444,13 +498,31 @@ fn build(rpf: &str, out: &str, threads: usize, spirv: bool) -> Result<usize, Str
                     for ext in ["dxil", "bind", "qm.dxil", "qm.bind", "tc.dxil", "tc.bind"] {
                         let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
                     }
-                    // `--spirv`: SPIR-V's form of the program (`spirv_files`), its files in dxil\
-                    // (the quad-mask, thread-count and rectangle forms are not made in it)
+                    // `--spirv`: SPIR-V's form of the program (`spirv_files`), its files in dxil\,
+                    // and its second forms (`spirv_forms`: rectangle, quad-mask, thread-count)
                     if spirv {
-                        let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.spv")));
-                        let res = spirv_files(c, &mut v).map(|(files, _)| {
+                        for ext in ["spv", "qm.spv", "tc.spv"] {
+                            let _ = std::fs::remove_file(dxil_dir.join(format!("{key}.{ext}")));
+                        }
+                        let res = spirv_files(c, &mut v).map(|(files, _, h)| {
                             for (ext, bytes) in &files {
                                 let _ = std::fs::write(dxil_dir.join(format!("{key}.{ext}")), bytes);
+                            }
+                            // (the second forms, as the DXIL build's `cache::make` makes them)
+                            let m = spirv_forms(c, &h);
+                            for (path, bytes) in &m.files {
+                                let _ = std::fs::write(out.join(path), bytes);
+                            }
+                            match m.rect {
+                                Some(Ok(gk)) => rects.lock().unwrap().push((key.clone(), gk)),
+                                Some(Err(e)) => rects.lock().unwrap().push((key.clone(), format!("-{}{e}", char::from(9)))),
+                                None => {}
+                            }
+                            if let Some(q) = m.quad {
+                                quads.lock().unwrap().push((key.clone(), q));
+                            }
+                            if let Some(q) = m.tc {
+                                tcs.lock().unwrap().push((key.clone(), q));
                             }
                         });
                         rows.lock().unwrap().push((k, kind, key, res));

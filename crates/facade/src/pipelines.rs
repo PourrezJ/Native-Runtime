@@ -785,6 +785,9 @@ pub(crate) fn graphics(device: &ID3D12Device, g: &Graphics) -> Result<ID3D12Pipe
         .min_depth_bounds(0.0)
         .max_depth_bounds(1.0);
     let n = g.targets.NumRenderTargets as usize;
+    if g.targets.RTFormats[..n].iter().any(|f| f.0 == 65) && !crate::formats::a8_native() {
+        return Err(refused(format!("an A8_UNORM target: {} has no VK_FORMAT_A8_UNORM_KHR (VK_KHR_maintenance5), and in R8_UNORM the program's alpha would land in red", card.name())));
+    }
     let colours: Vec<raw::Format> = (0..n).map(|i| target_format(g.targets.RTFormats[i], false)).collect::<Result<_, _>>().map_err(invalid)?;
     let blends: Vec<raw::PipelineColorBlendAttachmentState> = (0..n)
         .map(|i| {

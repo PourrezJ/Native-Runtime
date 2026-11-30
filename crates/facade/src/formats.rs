@@ -7,8 +7,12 @@
 //! purpose, since their Vulkan counterpart is not the same bytes or needs a channel remapped
 //! in a view (views are not made yet): B8G8R8X8 (88, 92, 93), the 4:2:2 packed formats (68,
 //! 69), R1 (66), the XR-bias format (89) and the video formats (100 and up, but B4G4R4A4).
-//! A8_UNORM (65) is in the table as one byte per texel (Vulkan's R8_UNORM): it can be made,
-//! copied and sized, but it is said to support nothing a view would be needed for.
+//! A8_UNORM (65) is Vulkan's A8_UNORM_KHR where the card has it (VK_KHR_maintenance5 and the
+//! format's sampling, target and blending features: [`a8_native`]): its one channel is alpha
+//! when sampled, written by a pixel program, blended and cleared, as Direct3D's. On a card
+//! without it, one byte per texel in R8_UNORM: it can be made, copied and sized, a view reads
+//! the byte as alpha, but it is said to support nothing a view would be needed for, and a
+//! pipeline that targets it is refused (its program's alpha would land in red).
 
 use crate::Win32::Graphics::Direct3D12::*;
 use crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -103,7 +107,7 @@ pub(crate) fn info(format: DXGI_FORMAT) -> Option<Info> {
         62 => plain(F::R8_UINT, 60, 1, Uint),
         63 => plain(F::R8_SNORM, 60, 1, Float),
         64 => plain(F::R8_SINT, 60, 1, Sint),
-        65 => plain(F::R8_UNORM, 0, 1, Float),
+        65 => plain(if a8_native() { F::A8_UNORM_KHR } else { F::R8_UNORM }, 0, 1, Float),
         67 => plain(F::E5B9G9R9_UFLOAT_PACK32, 0, 4, Float),
         70 | 71 => block(F::BC1_RGBA_UNORM_BLOCK, 70, 8),
         72 => srgb(block(F::BC1_RGBA_SRGB_BLOCK, 70, 8)),
@@ -125,6 +129,18 @@ pub(crate) fn info(format: DXGI_FORMAT) -> Option<Info> {
         99 => srgb(block(F::BC7_SRGB_BLOCK, 97, 16)),
         115 => plain(F::A4R4G4B4_UNORM_PACK16, 0, 2, Float),
         _ => return None,
+    })
+}
+
+/// Whether the card has Direct3D's A8_UNORM as a format of its own (VK_KHR_maintenance5's
+/// A8_UNORM_KHR, sampled with filtering, a colour target, blended and copied); asked once.
+pub(crate) fn a8_native() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        use raw::FormatFeatureFlags as V;
+        let Ok(card) = crate::card::shared() else { return false };
+        let need = V::SAMPLED_IMAGE | V::SAMPLED_IMAGE_FILTER_LINEAR | V::COLOR_ATTACHMENT | V::COLOR_ATTACHMENT_BLEND | V::TRANSFER_SRC | V::TRANSFER_DST;
+        card.enabled().maintenance5 && card.format_properties(raw::Format::A8_UNORM_KHR).optimal_tiling_features.contains(need)
     })
 }
 
@@ -242,7 +258,7 @@ pub(crate) fn support(card: &vk::Card, format: DXGI_FORMAT) -> Option<(i32, i32)
     set(shape(raw::ImageType::TYPE_3D, raw::ImageCreateFlags::empty()), bits::TEXTURE3D);
     set(shape(raw::ImageType::TYPE_2D, raw::ImageCreateFlags::CUBE_COMPATIBLE), bits::TEXTURECUBE);
     set(i.family != 0, bits::CAST_WITHIN_BIT_LAYOUT);
-    if i.typeless || format.0 == A8_UNORM {
+    if i.typeless || (format.0 == A8_UNORM && !a8_native()) {
         return Some((s1, 0));
     }
     let sampled = tex.contains(V::SAMPLED_IMAGE);
