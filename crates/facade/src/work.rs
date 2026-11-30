@@ -1019,12 +1019,21 @@ struct Chunk {
 /// took, is let go.
 const IDLE: u32 = 8;
 
-/// Command buffers given back to their pools for having been idle `IDLE` Resets.
+/// Resets in a row after which a command buffer no list took is let go. Far more than `IDLE`:
+/// a list the game records only some frames takes a buffer again within a few Resets, and a
+/// buffer let go and made again costs the driver its streams' card memory both ways (let go
+/// after 8 Resets the world's frame was 71 ms, kept 57 ms: runs m-nokeep, m-keep). Only the
+/// buffers of a peak that does not come back are worth their memory. At 512 the world settles
+/// at some 30,000 buffers and 3.2 GB of the driver's card memory, flat from second 200 to 480
+/// (run m-final2); at 8 it held 7,500 and 1.1 GB.
+const IDLE_BUFFER: u32 = 512;
+
+/// Command buffers given back to their pools for having been idle `IDLE_BUFFER` Resets.
 pub(crate) static BUFFERS_GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
 
 /// An allocator's command buffers after its Reset: those its lists took since the last one
 /// first, in the order they were taken, then those not taken, each one Reset more idle; those
-/// idle for `IDLE` Resets come back apart (to be freed).
+/// idle for `IDLE_BUFFER` Resets come back apart (to be freed).
 ///
 /// Why: the driver keeps with each command buffer, in card memory, the largest command stream
 /// and upload block any recording into it ever needed (Mesa's RADV frees only the smaller ones
@@ -1039,7 +1048,7 @@ fn recycled<T>(used: Vec<T>, free: std::collections::VecDeque<(T, u32)>) -> (std
     let mut gone = Vec::new();
     let mut kept: std::collections::VecDeque<(T, u32)> = used.into_iter().map(|b| (b, 0)).collect();
     for (b, idle) in free {
-        if idle + 1 >= IDLE {
+        if idle + 1 >= IDLE_BUFFER {
             gone.push(b);
         } else {
             kept.push_back((b, idle + 1));
@@ -2180,21 +2189,21 @@ mod batch_tests {
     use super::*;
 
     /// After a Reset the buffers come back in the order they were taken (the k-th list of the
-    /// next frame takes what the k-th took), then the idle ones; one idle `IDLE` Resets is freed.
+    /// next frame takes what the k-th took), then the idle ones; one idle `IDLE_BUFFER` Resets is freed.
     #[test]
     fn command_buffers_come_back_in_the_order_taken_and_idle_ones_go() {
-        let free: std::collections::VecDeque<(u32, u32)> = [(7, 0), (8, IDLE - 2), (9, IDLE - 1)].into_iter().collect();
+        let free: std::collections::VecDeque<(u32, u32)> = [(7, 0), (8, IDLE_BUFFER - 2), (9, IDLE_BUFFER - 1)].into_iter().collect();
         let (kept, gone) = recycled(vec![3, 1, 2], free);
-        assert_eq!(kept.iter().copied().collect::<Vec<_>>(), vec![(3, 0), (1, 0), (2, 0), (7, 1), (8, IDLE - 1)]);
+        assert_eq!(kept.iter().copied().collect::<Vec<_>>(), vec![(3, 0), (1, 0), (2, 0), (7, 1), (8, IDLE_BUFFER - 1)]);
         assert_eq!(gone, vec![9]);
         // A steady frame: the same lists take the same buffers, Reset after Reset.
         let mut free = kept;
-        for _ in 0..IDLE - 1 {
+        for _ in 0..IDLE_BUFFER - 1 {
             let taken: Vec<u32> = (0..3).map(|_| free.pop_front().unwrap().0).collect();
             assert_eq!(taken, vec![3, 1, 2]);
             free = recycled(taken, free).0;
         }
-        // Buffers 8 and 7 went at their IDLE-th Reset untaken: the three taken are left.
+        // Buffers 8 and 7 went at their IDLE_BUFFER-th Reset untaken: the three taken are left.
         assert_eq!(free.iter().map(|b| b.0).collect::<Vec<_>>(), vec![3, 1, 2]);
     }
 
