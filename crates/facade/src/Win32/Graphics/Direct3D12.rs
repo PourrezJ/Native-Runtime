@@ -5349,6 +5349,41 @@ pub(crate) fn map_tiles_now(resource: &ID3D12Resource, runs: &[(u32, u32, &ID3D1
     made.run(buffer.card())
 }
 
+/// (port, `crate::onyx::copy_then_map_tile`) `bytes` of buffer `from` at `from_at` copied into
+/// buffer `to` at `to_at` by the card, then tile `tile` of reserved buffer `resource` mapped to
+/// tile `at` of `heap`: the copy after all work given before (a barrier over everything earlier
+/// on the queue), the bind after the copy, and nothing given by others in between. Returns once
+/// both are done, the copy's bytes visible to the processor.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_then_map_tile(resource: &ID3D12Resource, tile: u32, heap: &ID3D12Heap, at: u32, from: &ID3D12Resource, from_at: u64, to: &ID3D12Resource, to_at: u64, bytes: u64) -> std::result::Result<(), String> {
+    let buffer = resource.buffer().ok_or("not a buffer")?;
+    let sparse = buffer.sparse().ok_or("not a reserved buffer")?;
+    let (src, dst) = (from.buffer().ok_or("the source is no buffer")?.raw(), to.buffer().ok_or("the destination is no buffer")?.raw());
+    let Kind::Heap { memory: Some(m), .. } = &heap.0.kind else { return Err("a heap with no memory on the card".into()) };
+    let binds = sparse.binds(buffer.raw(), raw::Image::null(), raw::ImageAspectFlags::empty(), &[(tile, Some((m.clone(), at as u64 * crate::tiles::TILE)))]).map_err(|e| e.message())?;
+    let card = buffer.card();
+    let d = &card.device;
+    unsafe {
+        let pool = d.create_command_pool(&raw::CommandPoolCreateInfo::default().queue_family_index(card.family), None).map_err(|e| format!("vk: a command pool: {e:?}"))?;
+        let r = (|| {
+            let cb = d.allocate_command_buffers(&raw::CommandBufferAllocateInfo::default().command_pool(pool).level(raw::CommandBufferLevel::PRIMARY).command_buffer_count(1)).map_err(|e| format!("vk: a command buffer: {e:?}"))?[0];
+            d.begin_command_buffer(cb, &raw::CommandBufferBeginInfo::default().flags(raw::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("vk: begin: {e:?}"))?;
+            let all = raw::MemoryBarrier::default().src_access_mask(raw::AccessFlags::MEMORY_WRITE).dst_access_mask(raw::AccessFlags::TRANSFER_READ | raw::AccessFlags::TRANSFER_WRITE);
+            d.cmd_pipeline_barrier(cb, raw::PipelineStageFlags::ALL_COMMANDS, raw::PipelineStageFlags::TRANSFER, raw::DependencyFlags::empty(), &[all], &[], &[]);
+            d.cmd_copy_buffer(cb, src, dst, &[raw::BufferCopy { src_offset: from_at, dst_offset: to_at, size: bytes }]);
+            let out = raw::MemoryBarrier::default().src_access_mask(raw::AccessFlags::TRANSFER_WRITE).dst_access_mask(raw::AccessFlags::HOST_READ | raw::AccessFlags::MEMORY_READ | raw::AccessFlags::MEMORY_WRITE);
+            d.cmd_pipeline_barrier(cb, raw::PipelineStageFlags::TRANSFER, raw::PipelineStageFlags::HOST | raw::PipelineStageFlags::ALL_COMMANDS, raw::DependencyFlags::empty(), &[out], &[], &[]);
+            d.end_command_buffer(cb).map_err(|e| format!("vk: end: {e:?}"))?;
+            let fence = d.create_fence(&raw::FenceCreateInfo::default(), None).map_err(|e| format!("vk: a fence: {e:?}"))?;
+            let r = binds.run_after(card, &[cb], fence).and_then(|()| d.wait_for_fences(&[fence], true, 10_000_000_000).map_err(|e| format!("vk: the wait for the card: {e:?}")));
+            d.destroy_fence(fence, None);
+            r
+        })();
+        d.destroy_command_pool(pool, None);
+        r
+    }
+}
+
 impl ID3D12Device {
     /// How a reserved resource's tiles lie (`crate::tiles`): their count, the packed levels,
     /// a standard tile's shape in texels, and from subresource `first` on as many subresource

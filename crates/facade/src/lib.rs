@@ -157,23 +157,22 @@ pub mod onyx {
     pub fn map_tiles_now(resource: &crate::Win32::Graphics::Direct3D12::ID3D12Resource, runs: &[(u32, u32, &crate::Win32::Graphics::Direct3D12::ID3D12Heap, u32)]) -> Result<(), String> {
         crate::Win32::Graphics::Direct3D12::map_tiles_now(resource, runs)
     }
-    /// No submission reaches the card until the guard is dropped (the calling thread's own,
-    /// made while it holds one, excepted): what is done meanwhile is one step for the card.
-    pub fn hold_submissions() -> impl Drop {
-        crate::work::Step::take()
-    }
     /// The bytes behind an address of ours, through the memory file holding them, whatever the
-    /// pages' protections (`win::memory::read_behind`, `write_behind`).
+    /// pages' protections (`win::memory::read_behind`).
     pub fn read_behind(at: usize, out: &mut [u8]) -> Result<(), String> {
         win::memory::read_behind(at, out)
-    }
-    pub fn write_behind(at: usize, bytes: &[u8]) -> Result<(), String> {
-        win::memory::write_behind(at, bytes)
     }
     /// Faults caught on every thread (the run's report, and the access hook vectored handlers
     /// hang on): what the program does at its start.
     pub fn catch_faults() {
         win::fault::install()
+    }
+    /// `bytes` of buffer `from` at `from_at` copied into buffer `to` at `to_at` by the card after
+    /// all work given before, then tile `tile` of reserved buffer `resource` mapped to tile `at`
+    /// of `heap`, nothing of others' between them; returns once both are done.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_then_map_tile(resource: &crate::Win32::Graphics::Direct3D12::ID3D12Resource, tile: u32, heap: &crate::Win32::Graphics::Direct3D12::ID3D12Heap, at: u32, from: &crate::Win32::Graphics::Direct3D12::ID3D12Resource, from_at: u64, to: &crate::Win32::Graphics::Direct3D12::ID3D12Resource, to_at: u64, bytes: u64) -> Result<(), String> {
+        crate::Win32::Graphics::Direct3D12::copy_then_map_tile(resource, tile, heap, at, from, from_at, to, to_at, bytes)
     }
     /// Returns once the card has done all work given to it before the call.
     pub fn drain() -> Result<(), String> {

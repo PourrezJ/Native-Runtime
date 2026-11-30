@@ -1480,6 +1480,13 @@ impl Card {
     /// the next value, and a submission that waits for that (a wait holds all that is
     /// submitted later). An error is the driver's word.
     pub fn bind_sparse(&self, buffers: &[vk::SparseBufferMemoryBindInfo<'_>], opaque: &[vk::SparseImageOpaqueMemoryBindInfo<'_>], images: &[vk::SparseImageMemoryBindInfo<'_>]) -> Res<()> {
+        self.bind_sparse_after(&[], buffers, opaque, images, vk::Fence::null())
+    }
+
+    /// `bind_sparse` with `lists` run first, in the same step under the queue's lock (nothing
+    /// submitted by others comes between them), and `fence` (null: none) signalled once the
+    /// bind is done.
+    pub fn bind_sparse_after(&self, lists: &[vk::CommandBuffer], buffers: &[vk::SparseBufferMemoryBindInfo<'_>], opaque: &[vk::SparseImageOpaqueMemoryBindInfo<'_>], images: &[vk::SparseImageMemoryBindInfo<'_>], fence: vk::Fence) -> Res<()> {
         let Some((order, value)) = &self.order else { return Err(format!("vk: {} binds no sparse memory", self.name)) };
         let _held = self.queue_lock();
         let mut v = value.lock().unwrap_or_else(|e| e.into_inner());
@@ -1489,14 +1496,14 @@ impl Card {
         unsafe {
             // All earlier work done: an empty batch's signal follows everything before it.
             let mut t = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(std::slice::from_ref(&before));
-            said("a submission before a sparse bind", self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().signal_semaphores(&s).push_next(&mut t)], vk::Fence::null()))?;
+            said("a submission before a sparse bind", self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(lists).signal_semaphores(&s).push_next(&mut t)], vk::Fence::null()))?;
             let (w, g) = ([before], [bound]);
             let mut t = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&w).signal_semaphore_values(&g);
             let info = vk::BindSparseInfo::default().wait_semaphores(&s).signal_semaphores(&s).buffer_binds(buffers).image_opaque_binds(opaque).image_binds(images).push_next(&mut t);
             said("a sparse bind", self.device.queue_bind_sparse(self.queue, &[info], vk::Fence::null()))?;
             // Nothing later starts before the bind is done: an empty batch's wait holds all after it.
             let mut t = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(std::slice::from_ref(&bound));
-            said("a submission after a sparse bind", self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().wait_semaphores(&s).wait_dst_stage_mask(&all).push_next(&mut t)], vk::Fence::null()))?;
+            said("a submission after a sparse bind", self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().wait_semaphores(&s).wait_dst_stage_mask(&all).push_next(&mut t)], fence))?;
         }
         *v = bound;
         Ok(())

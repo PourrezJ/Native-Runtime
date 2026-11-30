@@ -298,13 +298,6 @@ pub fn read_behind(at: usize, out: &mut [u8]) -> Result<(), String> {
     file.read_exact_at(out, offset).map_err(|e| format!("{:#x} bytes at {at:#x} unread from its file: {e}", out.len()))
 }
 
-/// `bytes` written behind `[at, at+bytes.len())` through the memory file holding them, whatever
-/// the pages' protections.
-pub fn write_behind(at: usize, bytes: &[u8]) -> Result<(), String> {
-    let (file, offset) = behind(at, bytes.len())?;
-    file.write_all_at(bytes, offset).map_err(|e| format!("{:#x} bytes at {at:#x} unwritten to its file: {e}", bytes.len()))
-}
-
 fn behind(at: usize, len: usize) -> Result<(Arc<File>, u64), String> {
     let t = TABLE.lock().unwrap();
     let (base, a) = containing(&t, at).ok_or_else(|| format!("{at:#x} is in no allocation"))?;

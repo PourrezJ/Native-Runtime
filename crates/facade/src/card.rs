@@ -416,6 +416,12 @@ pub(crate) struct Binds {
 unsafe impl Send for Binds {}
 
 impl Binds {
+    /// A buffer's binds given to the card after `lists` in one step, `fence` signalled once
+    /// they are made (`vk::Card::bind_sparse_after`).
+    pub(crate) fn run_after(&self, card: &vk::Card, lists: &[raw::CommandBuffer], fence: raw::Fence) -> std::result::Result<(), String> {
+        card.bind_sparse_after(lists, &[raw::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(&self.bytes)], &[], &[], fence)
+    }
+
     /// The binds given to the card (`vk::Card::bind_sparse`, in the queue's order).
     pub(crate) fn run(&self, card: &vk::Card) -> std::result::Result<(), String> {
         if self.bytes.is_empty() && self.blocks.is_empty() {
