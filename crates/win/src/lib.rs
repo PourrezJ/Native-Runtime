@@ -35,7 +35,6 @@ pub mod teb;
 mod text;
 pub(crate) mod unwind;
 pub mod window;
-pub mod writes;
 
 pub use fs::{locate, record, win32_error};
 pub use modules::written;
