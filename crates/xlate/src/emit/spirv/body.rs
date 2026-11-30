@@ -428,16 +428,26 @@ impl<'a> Conv<'a> {
     /// Writes an instruction with a result of type `ty`; its id.
     fn emit(&mut self, opcode: u16, ty: u32, operands: &[u32]) -> u32 {
         let id = self.b.id();
-        let mut ops = vec![ty, id];
-        ops.extend_from_slice(operands);
-        inst(&mut self.f, opcode, &ops);
+        self.emit_to(id, opcode, ty, operands);
         id
     }
 
+    /// Every instruction with a result is written here. A float add, subtract, multiply,
+    /// divide or remainder is decorated NoContraction: the console's code rounds each of its
+    /// operations as written (a `v_mad_f32` is a rounded product, then a rounded sum; a fused
+    /// one is its own `v_fma_f32`, written as GLSL's Fma), and SPIR-V without the decoration
+    /// lets the card's compiler fuse a multiply and an add into one rounding wherever it likes.
+    /// It does so differently in two programs that compute the same position (a depth-only pass
+    /// and the colour pass after it): the depths then differ in their last bits and the colour
+    /// pass's depth test fails in scattered patches, which stay unwritten (the characters'
+    /// black blotches: the depth-only pass and the G-buffer pass of the skinned peds).
     fn emit_to(&mut self, id: u32, opcode: u16, ty: u32, operands: &[u32]) {
         let mut ops = vec![ty, id];
         ops.extend_from_slice(operands);
         inst(&mut self.f, opcode, &ops);
+        if matches!(opcode, op::F_ADD | op::F_SUB | op::F_MUL | op::F_DIV | op::F_REM) {
+            self.b.decorate(id, deco::NO_CONTRACTION, &[]);
+        }
     }
 
     fn void(&mut self, opcode: u16, operands: &[u32]) {

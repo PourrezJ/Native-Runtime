@@ -281,6 +281,7 @@ pub mod deco {
     pub const BINDING: u32 = 33;
     pub const DESCRIPTOR_SET: u32 = 34;
     pub const OFFSET: u32 = 35;
+    pub const NO_CONTRACTION: u32 = 42;
     pub const NON_UNIFORM: u32 = 5300;
     pub const PER_PRIMITIVE: u32 = 5271;
     pub const PER_VERTEX: u32 = 5285;

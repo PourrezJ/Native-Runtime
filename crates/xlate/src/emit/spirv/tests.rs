@@ -1053,6 +1053,34 @@ fn a_console_pixel_program_with_a_lane_branch_converts_and_validates() {
     }
 }
 
+/// Every float add, subtract, multiply and divide the program makes is decorated NoContraction:
+/// the console's `v_mul_f32` then `v_add_f32` are two roundings, and without the decoration the
+/// card's compiler may fuse them into one, differently in two programs computing the same value
+/// (a depth-only pass and the colour pass after it: their depths then differ in the last bits
+/// and the colour pass's depth test fails in patches, the characters' black blotches).
+#[test]
+fn float_arithmetic_is_never_contracted() {
+    let (i, o) = position_pixel_signatures();
+    let (_, spirv) = through_engine(&position_pixel(), &i, &o);
+    let w = spirv.unwrap();
+    let (mut arith, mut exact) = (Vec::new(), std::collections::HashSet::new());
+    let mut at = 5;
+    while at < w.len() {
+        let (n, opcode) = ((w[at] >> 16) as usize, (w[at] & 0xffff) as u16);
+        if matches!(opcode, op::F_ADD | op::F_SUB | op::F_MUL | op::F_DIV | op::F_REM) {
+            arith.push(w[at + 2]);
+        }
+        if opcode == op::DECORATE && w[at + 2] == deco::NO_CONTRACTION {
+            exact.insert(w[at + 1]);
+        }
+        at += n.max(1);
+    }
+    assert!(arith.len() >= 3, "the program's multiplies and add are there: {arith:?}");
+    let loose: Vec<u32> = arith.iter().copied().filter(|r| !exact.contains(r)).collect();
+    assert!(loose.is_empty(), "float results the card may contract: {loose:?} of {arith:?}");
+    validated("position pixel program", &w);
+}
+
 #[test]
 fn a_console_vertex_program_converts_and_validates() {
     let (i, o) = full_screen_vertex_signatures();
