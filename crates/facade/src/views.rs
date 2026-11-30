@@ -1,14 +1,17 @@
 //! The descriptor heaps as Vulkan sees them: what a program reads through a heap.
 //!
 //! The model (the binding contract is the translator's, `crate::spirv` lists it):
-//! - **A shader-visible view heap is one Vulkan descriptor set** (`HeapSet`) of one binding:
-//!   an array of Vulkan's mutable descriptors (VK_EXT_mutable_descriptor_type), as long as the
-//!   heap, each element of any of the six kinds a Direct3D view becomes (sampled picture,
-//!   storage picture, uniform or storage texel buffer, uniform or storage buffer). Slot `k`
-//!   of the heap is element `k`. The set is made with the heap and lives as long; its binding
-//!   is updated after binding, partly bound, of a variable count (descriptor indexing), so
-//!   binding a heap to a list (SetDescriptorHeaps) is binding its set, and a view written
-//!   into the heap at any time reaches every list that runs after.
+//! - **A shader-visible view heap is two Vulkan descriptor sets** (`HeapSet`), each of one
+//!   binding: an array of Vulkan's mutable descriptors (VK_EXT_mutable_descriptor_type) as long
+//!   as the heap, the picture set's of the two kinds a picture's view becomes (sampled, storage),
+//!   the buffer set's of the four a buffer's view becomes (uniform or storage, plain or typed).
+//!   Slot `k` of the heap is element `k` of both: its view in the set of its kind, the null
+//!   descriptor in the other, so a program reading the slot through a variable of the other kind
+//!   reads zeros, never a picture's descriptor taken for a buffer's or the reverse. The sets are
+//!   made with the heap and live as long; their bindings are updated after binding, partly bound,
+//!   of a variable count (descriptor indexing), so binding a heap to a list (SetDescriptorHeaps)
+//!   is binding its sets, and a view written into the heap at any time reaches every list that
+//!   runs after.
 //! - **A shader-visible sampler heap** is likewise a set of one binding of samplers.
 //! - **A descriptor is written into the set when its slot is written**: CreateShaderResourceView,
 //!   CreateUnorderedAccessView, CreateConstantBufferView and CreateSampler at a slot of a
@@ -76,7 +79,8 @@ impl Tally {
                         let kept = crate::work::RELEASED_AFTER_CARD.load(std::sync::atomic::Ordering::Relaxed);
                         let nulled = crate::descriptors::MADE_NULL_AT_RELEASE.load(std::sync::atomic::Ordering::Relaxed);
                         let waits = crate::work::WAITS_ON_CARD.load(std::sync::atomic::Ordering::Relaxed);
-                        eprintln!("facade: pipelines made {}, refused {}; draws and dispatches recorded {}, left out {}; heap descriptors written {}, not made {}; resources let go while the card had work given before (kept until it was done) {kept}; shown slots of resources that went made null {nulled}; queue waits on the card {waits}", now[0], now[1], now[2], now[3], now[4], now[5]);
+                        let empty = EMPTY_MADE_NULL.load(std::sync::atomic::Ordering::Relaxed);
+                        eprintln!("facade: pipelines made {}, refused {}; draws and dispatches recorded {}, left out {}; heap descriptors written {}, not made {}; resources let go while the card had work given before (kept until it was done) {kept}; shown slots of resources that went made null {nulled}; empty records given the null descriptor {empty}; queue waits on the card {waits}", now[0], now[1], now[2], now[3], now[4], now[5]);
                         last = now;
                     }
                 }
@@ -85,22 +89,26 @@ impl Tally {
     }
 }
 
-/// The kinds a view heap's slot may hold: the mutable binding's list.
-const VIEW_KINDS: [raw::DescriptorType; 6] = [
-    raw::DescriptorType::SAMPLED_IMAGE,
-    raw::DescriptorType::STORAGE_IMAGE,
+/// The kinds a view heap's picture set may hold: its mutable binding's list.
+const PICTURE_KINDS: [raw::DescriptorType; 2] = [raw::DescriptorType::SAMPLED_IMAGE, raw::DescriptorType::STORAGE_IMAGE];
+/// The kinds a view heap's buffer set may hold (plain and typed buffers, read or written).
+const BUFFER_KINDS: [raw::DescriptorType; 4] = [
     raw::DescriptorType::UNIFORM_TEXEL_BUFFER,
     raw::DescriptorType::STORAGE_TEXEL_BUFFER,
     raw::DescriptorType::UNIFORM_BUFFER,
     raw::DescriptorType::STORAGE_BUFFER,
 ];
+/// Every kind a view heap's slot may hold (the two sets' lists together).
+pub(crate) const VIEW_KINDS: usize = PICTURE_KINDS.len() + BUFFER_KINDS.len();
 
-/// What every pipeline's layout shares: the layouts of a view heap's set and a sampler heap's
-/// set, as long as the largest heaps the card allows (`crate::features::visible_heap_sizes`),
-/// and a set of each of one slot for a list that has no heap of that type bound.
+/// What every pipeline's layout shares: the layouts of a view heap's two sets (pictures, and
+/// buffers) and a sampler heap's set, as long as the largest heaps the card allows
+/// (`crate::features::visible_heap_sizes`), and a heap's sets of one slot for a list that has
+/// no heap of that type bound.
 pub(crate) struct Shared {
     pub card: Arc<vk::Card>,
     pub views: raw::DescriptorSetLayout,
+    pub view_buffers: raw::DescriptorSetLayout,
     pub samplers: raw::DescriptorSetLayout,
     pub most_views: u32,
     pub most_samplers: u32,
@@ -109,7 +117,8 @@ pub(crate) struct Shared {
 }
 
 /// The shared layouts, made at the first ask; why there are none on a card that lacks what
-/// they need (descriptor indexing, mutable descriptors, push descriptors), the same at every ask.
+/// they need (descriptor indexing, mutable descriptors, push descriptors, null descriptors),
+/// the same at every ask.
 pub(crate) fn shared() -> Result<&'static Shared, String> {
     static S: OnceLock<Result<Shared, String>> = OnceLock::new();
     S.get_or_init(|| {
@@ -125,84 +134,181 @@ pub(crate) fn shared() -> Result<&'static Shared, String> {
         if e.push_descriptors == 0 {
             lacks.push("push descriptors (VK_KHR_push_descriptor)");
         }
+        // A slot's descriptor in the set of the other kind is the null one (`HeapSet::write_made`).
+        if !e.null_descriptor {
+            lacks.push("null descriptors (VK_EXT_robustness2's nullDescriptor)");
+        }
         if !lacks.is_empty() {
             return Err(format!("{} has no {}: no program can be given a descriptor heap", card.name(), lacks.join(", no ")));
         }
         let (most_views, most_samplers) = crate::features::visible_heap_sizes(&card);
-        let views = set_layout(&card, false, most_views)?;
-        let samplers = set_layout(&card, true, most_samplers)?;
-        let no_views = HeapSet::made(&card, views, false, 1)?;
-        let no_samplers = HeapSet::made(&card, samplers, true, 1)?;
-        Ok(Shared { card, views, samplers, most_views, most_samplers, no_views, no_samplers })
+        let views = set_layout(&card, Some(&PICTURE_KINDS), most_views)?;
+        let view_buffers = set_layout(&card, Some(&BUFFER_KINDS), most_views)?;
+        let samplers = set_layout(&card, None, most_samplers)?;
+        let no_views = HeapSet::made(&card, views, Some(view_buffers), 1)?;
+        let no_samplers = HeapSet::made(&card, samplers, None, 1)?;
+        Ok(Shared { card, views, view_buffers, samplers, most_views, most_samplers, no_views, no_samplers })
     })
     .as_ref()
     .map_err(|e| e.clone())
 }
 
-/// A heap's set layout: one binding of `most` descriptors (mutable views, or samplers),
-/// updated after binding, partly bound, of a variable count.
-fn set_layout(card: &vk::Card, samplers: bool, most: u32) -> Result<raw::DescriptorSetLayout, String> {
+/// A heap set's layout: one binding of `most` descriptors (mutable ones of the `kinds` given,
+/// or samplers), updated after binding, partly bound, of a variable count.
+fn set_layout(card: &vk::Card, kinds: Option<&[raw::DescriptorType]>, most: u32) -> Result<raw::DescriptorSetLayout, String> {
     use raw::DescriptorBindingFlags as F;
     let flags = [F::UPDATE_AFTER_BIND | F::UPDATE_UNUSED_WHILE_PENDING | F::PARTIALLY_BOUND | F::VARIABLE_DESCRIPTOR_COUNT];
-    let ty = if samplers { raw::DescriptorType::SAMPLER } else { raw::DescriptorType::MUTABLE_EXT };
+    let ty = if kinds.is_none() { raw::DescriptorType::SAMPLER } else { raw::DescriptorType::MUTABLE_EXT };
     let bindings = [raw::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(ty).descriptor_count(most).stage_flags(raw::ShaderStageFlags::ALL)];
-    let lists = [raw::MutableDescriptorTypeListEXT::default().descriptor_types(&VIEW_KINDS)];
+    let lists = [raw::MutableDescriptorTypeListEXT::default().descriptor_types(kinds.unwrap_or(&[]))];
     let mut mutable = raw::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&lists);
     let mut binding_flags = raw::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
     let mut info = raw::DescriptorSetLayoutCreateInfo::default().flags(raw::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL).bindings(&bindings).push_next(&mut binding_flags);
-    if !samplers {
+    if kinds.is_some() {
         info = info.push_next(&mut mutable);
     }
-    unsafe { card.device.create_descriptor_set_layout(&info, None) }.map_err(|e| format!("vk: a descriptor heap's set layout ({most} {}): {e:?}", if samplers { "samplers" } else { "views" }))
+    unsafe { card.device.create_descriptor_set_layout(&info, None) }.map_err(|e| format!("vk: a descriptor heap's set layout ({most} {}): {e:?}", if kinds.is_none() { "samplers" } else { "views" }))
 }
 
-/// A shader-visible heap's Vulkan set: its pool, the set, and a lock (Vulkan asks a set's
-/// writes to be made one at a time).
+/// A shader-visible heap's Vulkan sets: its pool, the set its slots' pictures are in (for a
+/// sampler heap: its samplers), for a view heap the set its slots' buffers are in, and a lock
+/// (Vulkan asks a set's writes to be made one at a time). Slot `k` of a view heap is element
+/// `k` of both sets: a picture's view there, with the null descriptor at `k` of the buffer set;
+/// a buffer's (plain or typed) there, with the null picture at `k` of the picture set. A
+/// program's picture variables read the picture set, its buffer variables the buffer set
+/// (`crate::pipelines`), so a read of a slot through a variable of the other kind than its view
+/// (the game's programs read table entries raw that may hold a texture's view) reads the null
+/// descriptor, zeros, never one kind's descriptor taken for the other's: on an AMD card a
+/// picture's descriptor read as a buffer's is a wild address, and a scalar load there never
+/// returns (the world's device loss: runs r-census1, q-held1 and before).
 pub(crate) struct HeapSet {
     card: Arc<vk::Card>,
     pool: raw::DescriptorPool,
     pub set: raw::DescriptorSet,
+    /// A view heap's buffer set (null for a sampler heap).
+    pub buffers: raw::DescriptorSet,
     count: u32,
     samplers: bool,
-    writing: Mutex<()>,
+    /// Under the lock: each slot's kind now (`KIND_*`), so that the null descriptor of the other
+    /// set is written only when a slot changes kind.
+    writing: Mutex<Box<[u8]>>,
+    /// Diag `ONYX_SLOT_LOG=1`: each slot's last Vulkan descriptor written, when and how
+    /// (`SlotLog`), for the census at a loss (`crate::descriptors::census`).
+    pub(crate) log: Option<SlotLog>,
 }
+
+/// A view heap's slot's kind (`HeapSet::writing`): none written yet, a picture (the buffer set
+/// holds the null descriptor there), a buffer (the picture set holds the null one), or null in
+/// both sets.
+const KIND_NONE: u8 = 0;
+const KIND_PICTURE: u8 = 1;
+const KIND_BUFFER: u8 = 2;
+const KIND_NULL: u8 = 3;
+
+/// Diag `ONYX_SLOT_LOG=1`: per slot of a view heap's set, the Vulkan descriptor last written
+/// (in a kept descriptor's cell form) and, in one word, the milliseconds since the run's start
+/// it was written at (high bits) and how (low 8 bits: `WRITTEN_*`).
+pub(crate) struct SlotLog {
+    pub cells: Box<[crate::descriptors::Made]>,
+    pub when: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+/// How a slot's descriptor was written (`SlotLog`): made from a record (a view or sampler
+/// created there, or a copy that made it), a copy's kept descriptor, the null one at its
+/// resource's release.
+pub(crate) const WRITTEN_MADE: u8 = 1;
+pub(crate) const WRITTEN_KEPT: u8 = 2;
+pub(crate) const WRITTEN_NULL_AT_RELEASE: u8 = 3;
+
+/// Empty records written or copied into a view heap's slot, given the null descriptor there.
+pub(crate) static EMPTY_MADE_NULL: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `ONYX_SLOT_LOG=1` is set (read once).
+pub(crate) fn slot_log_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ONYX_SLOT_LOG").is_ok_and(|v| v == "1"))
+}
+
+/// Milliseconds since the first ask (the diagnostics' clock).
+pub(crate) fn run_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
 // The handles are Vulkan's; who writes is ordered by `writing`.
 unsafe impl Send for HeapSet {}
 unsafe impl Sync for HeapSet {}
 
 impl HeapSet {
-    /// The set of a shader-visible heap of `count` slots (samplers or views).
+    /// The sets of a shader-visible heap of `count` slots (samplers or views).
     pub(crate) fn new(samplers: bool, count: u32) -> Result<HeapSet, String> {
         let s = shared()?;
         let most = if samplers { s.most_samplers } else { s.most_views };
         if count > most {
             return Err(format!("a heap of {count} slots is more than the {most} its set may hold"));
         }
-        Self::made(&s.card, if samplers { s.samplers } else { s.views }, samplers, count)
+        if samplers {
+            Self::made(&s.card, s.samplers, None, count)
+        } else {
+            Self::made(&s.card, s.views, Some(s.view_buffers), count)
+        }
     }
 
-    fn made(card: &Arc<vk::Card>, layout: raw::DescriptorSetLayout, samplers: bool, count: u32) -> Result<HeapSet, String> {
-        let ty = if samplers { raw::DescriptorType::SAMPLER } else { raw::DescriptorType::MUTABLE_EXT };
-        let sizes = [raw::DescriptorPoolSize { ty, descriptor_count: count }];
-        let lists = [raw::MutableDescriptorTypeListEXT::default().descriptor_types(&VIEW_KINDS)];
+    /// A heap's sets: of `layout` (pictures, or samplers) and, for a view heap, of `buffers`.
+    fn made(card: &Arc<vk::Card>, layout: raw::DescriptorSetLayout, buffers: Option<raw::DescriptorSetLayout>, count: u32) -> Result<HeapSet, String> {
+        let samplers = buffers.is_none();
+        let mut sizes = vec![raw::DescriptorPoolSize { ty: if samplers { raw::DescriptorType::SAMPLER } else { raw::DescriptorType::MUTABLE_EXT }, descriptor_count: count }];
+        let mut lists = vec![raw::MutableDescriptorTypeListEXT::default().descriptor_types(if samplers { &[] } else { &PICTURE_KINDS })];
+        if !samplers {
+            sizes.push(raw::DescriptorPoolSize { ty: raw::DescriptorType::MUTABLE_EXT, descriptor_count: count });
+            lists.push(raw::MutableDescriptorTypeListEXT::default().descriptor_types(&BUFFER_KINDS));
+        }
         let mut mutable = raw::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&lists);
-        let mut info = raw::DescriptorPoolCreateInfo::default().flags(raw::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND).max_sets(1).pool_sizes(&sizes);
+        let mut info = raw::DescriptorPoolCreateInfo::default().flags(raw::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND).max_sets(sizes.len() as u32).pool_sizes(&sizes);
         if !samplers {
             info = info.push_next(&mut mutable);
         }
         let d = &card.device;
         let pool = unsafe { d.create_descriptor_pool(&info, None) }.map_err(|e| format!("vk: a descriptor heap's pool of {count}: {e:?}"))?;
-        let counts = [count];
+        let layouts: Vec<raw::DescriptorSetLayout> = std::iter::once(layout).chain(buffers).collect();
+        let counts = vec![count; layouts.len()];
         let mut variable = raw::DescriptorSetVariableDescriptorCountAllocateInfo::default().descriptor_counts(&counts);
-        let layouts = [layout];
-        let set = match unsafe { d.allocate_descriptor_sets(&raw::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts).push_next(&mut variable)) } {
-            Ok(s) => s[0],
+        let sets = match unsafe { d.allocate_descriptor_sets(&raw::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts).push_next(&mut variable)) } {
+            Ok(s) => s,
             Err(e) => {
                 unsafe { d.destroy_descriptor_pool(pool, None) };
                 return Err(format!("vk: a descriptor heap's set of {count}: {e:?}"));
             }
         };
-        Ok(HeapSet { card: card.clone(), pool, set, count, samplers, writing: Mutex::new(()) })
+        let log = (slot_log_on() && !samplers && count > 1).then(|| {
+            let _ = run_ms();
+            SlotLog { cells: (0..count).map(|_| crate::descriptors::Made::default()).collect(), when: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect() }
+        });
+        let kinds = if samplers { Box::default() } else { vec![KIND_NULL; count as usize].into_boxed_slice() };
+        let made = HeapSet { card: card.clone(), pool, set: sets[0], buffers: sets.get(1).copied().unwrap_or_default(), count, samplers, writing: Mutex::new(kinds), log };
+        // Every slot of a view heap null in both sets from the start: a slot never written reads
+        // zeros, as a zeroed console descriptor does, never what the pool's memory held.
+        if !samplers {
+            made.all_null();
+        }
+        Ok(made)
+    }
+
+    /// Every slot of a view heap's two sets given the null descriptor (at its making).
+    fn all_null(&self) {
+        const RUN: u32 = 4096;
+        let images = vec![raw::DescriptorImageInfo { sampler: raw::Sampler::null(), image_view: raw::ImageView::null(), image_layout: raw::ImageLayout::GENERAL }; RUN as usize];
+        let buffers = vec![raw::DescriptorBufferInfo { buffer: raw::Buffer::null(), offset: 0, range: raw::WHOLE_SIZE }; RUN as usize];
+        let mut at = 0;
+        while at < self.count {
+            let n = RUN.min(self.count - at) as usize;
+            let w = [
+                raw::WriteDescriptorSet::default().dst_set(self.set).dst_binding(0).dst_array_element(at).descriptor_type(raw::DescriptorType::SAMPLED_IMAGE).image_info(&images[..n]),
+                raw::WriteDescriptorSet::default().dst_set(self.buffers).dst_binding(0).dst_array_element(at).descriptor_type(raw::DescriptorType::STORAGE_BUFFER).buffer_info(&buffers[..n]),
+            ];
+            unsafe { self.card.device.update_descriptor_sets(&w, &[]) };
+            at += n as u32;
+        }
     }
 
     /// Slot `index` given `slot`'s record, as the program will read it (`descriptor`): the
@@ -215,70 +321,92 @@ impl HeapSet {
         }
         let d = match descriptor(slot) {
             Ok(Some(d)) => d,
-            Ok(None) => return None,
+            // An empty record (zero bytes: the console's null descriptor) or one that makes no
+            // descriptor: the slot reads zeros through any kind, never what it held before.
+            Ok(None) => {
+                if !self.samplers {
+                    EMPTY_MADE_NULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.write_made(index, Descriptor::Null(raw::DescriptorType::SAMPLED_IMAGE), WRITTEN_MADE);
+                }
+                return None;
+            }
             Err(e) => {
                 TALLY.add(&TALLY.not_made);
                 let kind = e.split(&[':', '('][..]).next().unwrap_or("").trim().to_string();
-                once(&format!("a descriptor not made ({kind})"), || e);
+                once(&format!("a descriptor not made ({kind}); the slot is given the null descriptor"), || e);
+                if !self.samplers {
+                    self.write_made(index, Descriptor::Null(raw::DescriptorType::SAMPLED_IMAGE), WRITTEN_MADE);
+                }
                 return None;
             }
         };
-        self.write_made(index, d).then_some(d)
+        self.write_made(index, d, WRITTEN_MADE).then_some(d)
     }
 
     /// Slot `index` given the descriptor `d` (made from a record now or before; its handles
-    /// live). False when it is not written (of the wrong kind of heap, said).
-    pub(crate) fn write_made(&self, index: u32, d: Descriptor) -> bool {
+    /// live), in the set of its kind; in the other set the null descriptor, when the slot held
+    /// something else of that set's kind before (one write, two or three descriptors, in one
+    /// update). False when it is not written (of the wrong kind of heap, said). `how`: one of
+    /// `WRITTEN_*`, for the diagnostic's log.
+    pub(crate) fn write_made(&self, index: u32, d: Descriptor, how: u8) -> bool {
         if index >= self.count {
             return false;
+        }
+        if let Some(log) = &self.log {
+            log.cells[index as usize].set(&d);
+            log.when[index as usize].store(run_ms() << 8 | how as u64, std::sync::atomic::Ordering::Relaxed);
         }
         TALLY.add(&TALLY.descriptors);
         if self.samplers != matches!(d, Descriptor::Sampler(_)) {
             once("a descriptor of the wrong kind of heap", || format!("{d:?} into a {} heap", if self.samplers { "sampler" } else { "view" }));
             return false;
         }
+        // The null descriptors of each set, and the slot's descriptor.
+        let null_picture = [raw::DescriptorImageInfo { sampler: raw::Sampler::null(), image_view: raw::ImageView::null(), image_layout: raw::ImageLayout::GENERAL }];
+        let null_buffer = [raw::DescriptorBufferInfo { buffer: raw::Buffer::null(), offset: 0, range: raw::WHOLE_SIZE }];
         let (images, buffers, texels);
-        let mut w = raw::WriteDescriptorSet::default().dst_set(self.set).dst_binding(0).dst_array_element(index);
-        match d {
+        let at = |set: raw::DescriptorSet| raw::WriteDescriptorSet::default().dst_set(set).dst_binding(0).dst_array_element(index);
+        let (w, kind) = match d {
             Descriptor::Image(ty, view) => {
                 images = [raw::DescriptorImageInfo { sampler: raw::Sampler::null(), image_view: view, image_layout: raw::ImageLayout::GENERAL }];
-                w = w.descriptor_type(ty).image_info(&images);
+                (Some(at(self.set).descriptor_type(ty).image_info(&images)), KIND_PICTURE)
             }
             Descriptor::Sampler(s) => {
                 images = [raw::DescriptorImageInfo { sampler: s, image_view: raw::ImageView::null(), image_layout: raw::ImageLayout::UNDEFINED }];
-                w = w.descriptor_type(raw::DescriptorType::SAMPLER).image_info(&images);
+                (Some(at(self.set).descriptor_type(raw::DescriptorType::SAMPLER).image_info(&images)), KIND_NONE)
             }
             Descriptor::Buffer(ty, buffer, offset, range) => {
                 buffers = [raw::DescriptorBufferInfo { buffer, offset, range }];
-                w = w.descriptor_type(ty).buffer_info(&buffers);
+                (Some(at(self.buffers).descriptor_type(ty).buffer_info(&buffers)), KIND_BUFFER)
             }
             Descriptor::Texel(ty, view) => {
                 texels = [view];
-                w = w.descriptor_type(ty).texel_buffer_view(&texels);
+                (Some(at(self.buffers).descriptor_type(ty).texel_buffer_view(&texels)), KIND_BUFFER)
             }
-            Descriptor::Null(ty) => {
-                if !self.card.enabled().null_descriptor {
-                    return true;
-                }
-                match ty {
-                    raw::DescriptorType::SAMPLED_IMAGE | raw::DescriptorType::STORAGE_IMAGE => {
-                        images = [raw::DescriptorImageInfo { sampler: raw::Sampler::null(), image_view: raw::ImageView::null(), image_layout: raw::ImageLayout::GENERAL }];
-                        w = w.descriptor_type(ty).image_info(&images);
-                    }
-                    raw::DescriptorType::UNIFORM_TEXEL_BUFFER | raw::DescriptorType::STORAGE_TEXEL_BUFFER => {
-                        texels = [raw::BufferView::null()];
-                        w = w.descriptor_type(ty).texel_buffer_view(&texels);
-                    }
-                    _ => {
-                        buffers = [raw::DescriptorBufferInfo { buffer: raw::Buffer::null(), offset: 0, range: raw::WHOLE_SIZE }];
-                        w = w.descriptor_type(ty).buffer_info(&buffers);
-                    }
-                }
+            // A null view of any kind: null in both sets, a read through either kind gives zeros.
+            Descriptor::Null(_) => (None, KIND_NULL),
+        };
+        let null_in_pictures = at(self.set).descriptor_type(raw::DescriptorType::SAMPLED_IMAGE).image_info(&null_picture);
+        let null_in_buffers = at(self.buffers).descriptor_type(raw::DescriptorType::STORAGE_BUFFER).buffer_info(&null_buffer);
+        let mut kinds = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        if self.samplers {
+            unsafe { self.card.device.update_descriptor_sets(&[w.expect("a sampler")], &[]) };
+            return true;
+        }
+        let was = std::mem::replace(&mut kinds[index as usize], kind);
+        // The other set's null descriptor, unless the slot's last write left it there already.
+        let (pictures_null, buffers_null) = (matches!(was, KIND_BUFFER | KIND_NULL), matches!(was, KIND_PICTURE | KIND_NULL));
+        let mut all: [raw::WriteDescriptorSet; 3] = [Default::default(), Default::default(), Default::default()];
+        let mut n = 0;
+        for (want, write) in [(w.is_some(), w.unwrap_or_default()), (kind != KIND_PICTURE && !pictures_null, null_in_pictures), (kind != KIND_BUFFER && !buffers_null, null_in_buffers)] {
+            if want {
+                all[n] = write;
+                n += 1;
             }
         }
-        // `descriptor_count` is set by the array given (1).
-        let _held = self.writing.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe { self.card.device.update_descriptor_sets(&[w], &[]) };
+        if n > 0 {
+            unsafe { self.card.device.update_descriptor_sets(&all[..n], &[]) };
+        }
         true
     }
 }
@@ -559,11 +687,46 @@ fn buffer_views() -> &'static Mutex<HashMap<u64, HashMap<(i32, u64, u64), raw::B
     V.get_or_init(Default::default)
 }
 
+/// Diagnostics (a loss's census): each live picture view's picture, by view handle.
+pub(crate) fn view_images() -> HashMap<u64, u64> {
+    let all = image_views().lock().unwrap_or_else(|e| e.into_inner());
+    all.iter().flat_map(|(&image, views)| views.values().map(move |v| (raw::Handle::as_raw(*v), image))).collect()
+}
+
+/// Diagnostics (a loss's census): each live typed buffer view's (buffer, offset, range), by view handle.
+pub(crate) fn texel_ranges() -> HashMap<u64, (u64, u64, u64)> {
+    let all = buffer_views().lock().unwrap_or_else(|e| e.into_inner());
+    all.iter().flat_map(|(&buffer, views)| views.iter().map(move |(k, v)| (raw::Handle::as_raw(*v), (buffer, k.1, k.2)))).collect()
+}
+
+/// Diag `ONYX_SLOT_LOG=1`: picture and typed-buffer views destroyed, with when (`run_ms`), for
+/// the census at a loss (the last 1 << 18).
+static DESTROYED: Mutex<Option<(HashMap<u64, u64>, std::collections::VecDeque<u64>)>> = Mutex::new(None);
+fn destroyed(view: u64) {
+    if !slot_log_on() {
+        return;
+    }
+    let mut g = DESTROYED.lock().unwrap_or_else(|e| e.into_inner());
+    let (m, q) = g.get_or_insert_with(Default::default);
+    if q.len() == 1 << 18 {
+        if let Some(old) = q.pop_front() {
+            m.remove(&old);
+        }
+    }
+    m.insert(view, run_ms());
+    q.push_back(view);
+}
+/// When a view was destroyed (`run_ms`), if it was lately.
+pub(crate) fn destroyed_at(view: u64) -> Option<u64> {
+    DESTROYED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|(m, _)| m.get(&view).copied())
+}
+
 /// The picture is going: its views go first.
 pub(crate) fn forget_image(card: &vk::Card, image: raw::Image) {
     use raw::Handle;
     if let Some(views) = image_views().lock().unwrap_or_else(|e| e.into_inner()).remove(&image.as_raw()) {
         for v in views.into_values() {
+            destroyed(v.as_raw());
             unsafe { card.device.destroy_image_view(v, None) };
         }
     }
@@ -574,6 +737,7 @@ pub(crate) fn forget_buffer(card: &vk::Card, buffer: raw::Buffer) {
     use raw::Handle;
     if let Some(views) = buffer_views().lock().unwrap_or_else(|e| e.into_inner()).remove(&buffer.as_raw()) {
         for v in views.into_values() {
+            destroyed(v.as_raw());
             unsafe { card.device.destroy_buffer_view(v, None) };
         }
     }

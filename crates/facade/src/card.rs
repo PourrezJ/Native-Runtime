@@ -287,6 +287,43 @@ pub(crate) struct Sparse {
     zero: Option<Arc<HeapMemory>>,
 }
 
+/// Diag `ONYX_PLACED_CHECK=1`: each placed texture's bytes in its heap (Vulkan's size for it),
+/// and those that overlap another live texture's when placed, counted and the first said.
+static PLACED: Mutex<Option<std::collections::HashMap<u64, (u64, u64, u64)>>> = Mutex::new(None);
+fn placed_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ONYX_PLACED_CHECK").as_deref() == Ok("1"))
+}
+fn placed_check(memory: &HeapMemory, offset: u64, size: u64, image: raw::Image, desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) {
+    use raw::Handle;
+    if !placed_on() {
+        return;
+    }
+    static OVERLAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut g = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    let mem = memory.memory.as_raw();
+    if let Some((other, (_, s, e))) = m.iter().find(|(_, (mm, s, e))| *mm == mem && *s < offset + size && offset < *e) {
+        let n = OVERLAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 20 || n.is_power_of_two() {
+            eprintln!("facade: placed check: a texture ({}x{}x{} levels {} format {}) at {offset:#x}..{:#x} of heap memory {mem:#x} overlaps live texture {other:#x} at {s:#x}..{e:#x} ({n} so far)", desc.Width, desc.Height, desc.DepthOrArraySize, desc.MipLevels, desc.Format.0, offset + size);
+        }
+    }
+    m.insert(image.as_raw(), (mem, offset, offset + size));
+}
+fn placed_gone(image: raw::Image) {
+    use raw::Handle;
+    if placed_on() {
+        if let Some(m) = PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            m.remove(&image.as_raw());
+        }
+    }
+}
+
+/// Heap memory let go by a tile's new mapping as the call made it, its last holder (diagnostics:
+/// freed then, before the card ran the bind and the work given before it).
+pub(crate) static TILE_MEMORY_LAST_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Tiles in the card's run of zero tiles (`zero_tiles`): 4 MiB.
 const ZERO_TILES: u64 = 64;
 
@@ -439,10 +476,13 @@ impl Sparse {
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         for (t, to) in tiles {
-            match to {
+            let old = match to {
                 Some((m, _)) => held.insert(*t, m.clone()),
                 None => held.remove(t),
             };
+            if old.is_some_and(|o| Arc::strong_count(&o) == 1) {
+                TILE_MEMORY_LAST_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         Ok(out)
     }
@@ -472,6 +512,16 @@ impl Sparse {
             x = stop;
         }
         runs
+    }
+
+    /// Diagnostics: the first `most` tiles mapped now, with their heap memory's handle.
+    pub(crate) fn mapped_tiles(&self, most: usize) -> Vec<(u32, String)> {
+        use raw::Handle;
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v: Vec<(u32, String)> = held.iter().map(|(t, m)| (*t, format!("memory {:#x} of {:#x} bytes, type {}, {}", m.memory.as_raw(), m.size, m.ty, match m.origin { Origin::Made { visible } => format!("made (processor-visible {visible})"), Origin::Address(a) => format!("the process's memory at {a:#x} ({:?})", m.import), Origin::Section(a) => format!("a section's view at {a:#x} ({:?})", m.import) }))).collect();
+        v.sort();
+        v.truncate(most);
+        v
     }
 
     /// How many tiles are mapped now.
@@ -698,6 +748,13 @@ pub(crate) fn buffer_at(address: u64) -> Option<(raw::Buffer, u64, u64)> {
     None
 }
 
+/// Diagnostics (a loss's census): every live buffer's card range, by its handle.
+pub(crate) fn buffer_ranges() -> std::collections::HashMap<u64, (u64, u64)> {
+    use raw::Handle;
+    let a = addresses().read().unwrap_or_else(|e| e.into_inner());
+    a.iter().flat_map(|(&start, list)| list.iter().map(move |b| (b.1.as_raw(), (start, b.0)))).collect()
+}
+
 /// The card address of a live buffer's first byte (a diagnostic's: every buffer is looked at).
 pub(crate) fn address_of(buffer: raw::Buffer) -> Option<u64> {
     let a = addresses().read().unwrap_or_else(|e| e.into_inner());
@@ -900,6 +957,7 @@ impl Texture {
             unsafe { card.device.destroy_image(image, None) };
             return Err(e);
         }
+        placed_check(memory, offset, needs.size, image, desc);
         Ok(Texture { card: card.clone(), memory: Some(memory.clone()), sparse: None, image, format, aspects: crate::formats::aspects(format), desc: crate::formats::resolved(desc), started: std::sync::atomic::AtomicU64::new(0), mutable, r64 })
     }
 
@@ -1019,6 +1077,9 @@ impl Drop for Texture {
         // goes; and one not yet recorded is taken off the list.
         crate::work::forget(self.image, self.started.load(std::sync::atomic::Ordering::Acquire));
         crate::views::forget_image(&self.card, self.image);
+        if self.memory.is_some() {
+            placed_gone(self.image);
+        }
         unsafe { self.card.device.destroy_image(self.image, None) };
     }
 }

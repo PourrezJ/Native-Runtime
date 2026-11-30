@@ -97,7 +97,7 @@ const VIEWS_MARGIN: u32 = 4096;
 
 /// The views a heap may have (`visible_heap_sizes`), for a sampler heap of `samplers`.
 pub(crate) fn views_most(f: &vk::Facts, samplers: u32) -> u32 {
-    let mutable = f.max_stage_update_after_bind.saturating_sub(samplers + VIEWS_MARGIN) / 6;
+    let mutable = f.max_stage_update_after_bind.saturating_sub(samplers + VIEWS_MARGIN) / crate::views::VIEW_KINDS as u32;
     f.max_set_sampled_images.min(f.max_set_storage_images).min(f.max_set_uniform_buffers).min(f.max_set_storage_buffers).min(f.max_update_after_bind_descriptors / 4).min(mutable)
 }
 
@@ -115,9 +115,10 @@ const MAX_SHADER_VISIBLE_SAMPLERS: u32 = 2048;
 /// Direct3D's own 2048 at most. Both 0 on a card without descriptor indexing: there no
 /// program could be given a heap at all.
 ///
-/// Since draws are written, a view heap is one array of Vulkan's mutable descriptors (each of
-/// any of six kinds: `crate::views`), which counts against a stage's limit of all descriptors
-/// updated after binding once for each kind: the views are also at most a sixth of what one
+/// Since draws are written, a view heap is two arrays of Vulkan's mutable descriptors (pictures
+/// of two kinds, buffers of four: `crate::views`), each of which counts against a stage's limit
+/// of all descriptors updated after binding once for each kind of its list: the views are also
+/// at most a sixth (`crate::views::VIEW_KINDS`) of what one
 /// stage may reach (maxPerStageUpdateAfterBindResources), less the sampler heap's and a
 /// margin for the root's own (`VIEWS_MARGIN`).
 pub(crate) fn visible_heap_sizes(card: &vk::Card) -> (u32, u32) {

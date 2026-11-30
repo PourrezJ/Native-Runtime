@@ -658,6 +658,413 @@ fn a_uniform_read_of_a_reserved_buffers_unmapped_tile_reads_zero_and_the_card_go
     }
 }
 
+/// A compute program (glslc -O, Vulkan 1.3) that reads word 5 of two view-heap slots as raw
+/// buffers, by indices from root constant b0 (the same in every lane: the card's scalar loads),
+/// and writes them plus 1 and 2 to a root UAV (u4):
+/// `layout(set = 0, binding = 0) uniform C { uvec4 v[1]; } c;
+/// layout(set = 2, binding = 96) restrict readonly buffer B { uint w[]; } heap[];
+/// layout(set = 1, binding = 4) restrict writeonly buffer U { uint u[]; } dst;
+/// void main() { dst.u[0] = heap[c.v[0].x].w[5] + 1u; dst.u[1] = heap[c.v[0].y].w[5] + 2u; }`
+const RAW_SLOT_READS: &[u32] = &[0x07230203, 0x00010600, 0x000d000b, 0x0000002a, 0x00000000, 0x00020011, 0x00000001, 0x00020011, 0x000014b6, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0008000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000a, 0x00000011, 0x00000017, 0x00060010, 0x00000004, 0x00000011, 0x00000001, 0x00000001, 0x00000001, 0x00040047, 0x00000007, 0x00000006, 0x00000004, 0x00030047, 0x00000008, 0x00000002, 0x00040048, 0x00000008, 0x00000000, 0x00000013, 0x00040048, 0x00000008, 0x00000000, 0x00000019, 0x00050048, 0x00000008, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x0000000a, 0x00000013, 0x00030047, 0x0000000a, 0x00000019, 0x00040047, 0x0000000a, 0x00000021, 0x00000004, 0x00040047, 0x0000000a, 0x00000022, 0x00000001, 0x00040047, 0x0000000d, 0x00000006, 0x00000004, 0x00030047, 0x0000000e, 0x00000002, 0x00040048, 0x0000000e, 0x00000000, 0x00000013, 0x00040048, 0x0000000e, 0x00000000, 0x00000018, 0x00050048, 0x0000000e, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000011, 0x00000013, 0x00030047, 0x00000011, 0x00000018, 0x00040047, 0x00000011, 0x00000021, 0x00000060, 0x00040047, 0x00000011, 0x00000022, 0x00000002, 0x00040047, 0x00000014, 0x00000006, 0x00000010, 0x00030047, 0x00000015, 0x00000002, 0x00050048, 0x00000015, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000017, 0x00000021, 0x00000000, 0x00040047, 0x00000017, 0x00000022, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x0003001d, 0x00000007, 0x00000006, 0x0003001e, 0x00000008, 0x00000007, 0x00040020, 0x00000009, 0x0000000c, 0x00000008, 0x0004003b, 0x00000009, 0x0000000a, 0x0000000c, 0x00040015, 0x0000000b, 0x00000020, 0x00000001, 0x0004002b, 0x0000000b, 0x0000000c, 0x00000000, 0x0003001d, 0x0000000d, 0x00000006, 0x0003001e, 0x0000000e, 0x0000000d, 0x0003001d, 0x0000000f, 0x0000000e, 0x00040020, 0x00000010, 0x0000000c, 0x0000000f, 0x0004003b, 0x00000010, 0x00000011, 0x0000000c, 0x00040017, 0x00000012, 0x00000006, 0x00000004, 0x0004002b, 0x00000006, 0x00000013, 0x00000001, 0x0004001c, 0x00000014, 0x00000012, 0x00000013, 0x0003001e, 0x00000015, 0x00000014, 0x00040020, 0x00000016, 0x00000002, 0x00000015, 0x0004003b, 0x00000016, 0x00000017, 0x00000002, 0x0004002b, 0x00000006, 0x00000018, 0x00000000, 0x00040020, 0x00000019, 0x00000002, 0x00000006, 0x0004002b, 0x0000000b, 0x0000001c, 0x00000005, 0x00040020, 0x0000001d, 0x0000000c, 0x00000006, 0x0004002b, 0x0000000b, 0x00000022, 0x00000001, 0x0004002b, 0x00000006, 0x00000027, 0x00000002, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x00070041, 0x00000019, 0x0000001a, 0x00000017, 0x0000000c, 0x0000000c, 0x00000018, 0x0004003d, 0x00000006, 0x0000001b, 0x0000001a, 0x00070041, 0x0000001d, 0x0000001e, 0x00000011, 0x0000001b, 0x0000000c, 0x0000001c, 0x0004003d, 0x00000006, 0x0000001f, 0x0000001e, 0x00050080, 0x00000006, 0x00000020, 0x0000001f, 0x00000013, 0x00060041, 0x0000001d, 0x00000021, 0x0000000a, 0x0000000c, 0x0000000c, 0x0003003e, 0x00000021, 0x00000020, 0x00070041, 0x00000019, 0x00000023, 0x00000017, 0x0000000c, 0x0000000c, 0x00000013, 0x0004003d, 0x00000006, 0x00000024, 0x00000023, 0x00070041, 0x0000001d, 0x00000025, 0x00000011, 0x00000024, 0x0000000c, 0x0000001c, 0x0004003d, 0x00000006, 0x00000026, 0x00000025, 0x00050080, 0x00000006, 0x00000028, 0x00000026, 0x00000027, 0x00060041, 0x0000001d, 0x00000029, 0x0000000a, 0x0000000c, 0x00000022, 0x0003003e, 0x00000029, 0x00000028, 0x000100fd, 0x00010038];
+
+/// A program's raw (buffer) read of a view-heap slot that holds a texture's view reads zeros
+/// and the card goes on. Direct3D leaves such a read undefined; the game's programs make it
+/// (the console lets a program read any descriptor as a buffer's) wherever a table entry read
+/// raw holds a texture. On an AMD card a texture's descriptor read as a buffer's is a wild
+/// address (its first word is the picture's address shifted down by eight bits), and a scalar
+/// load there never returns: the queue is reset at its timeout and the device is lost (the
+/// world's loss, runs r-census1 and r-twin1). Slot 3 holds the view of a reserved texture none
+/// of whose tiles is mapped (as the game's streamed ones are when first read), slot 6 that of a
+/// placed texture; slot 4 a raw view whose word 5 is 77.
+#[test]
+fn a_raw_read_of_a_heap_slot_holding_a_texture_reads_zero_and_the_card_goes_on() {
+    unsafe {
+        let dev = device();
+        if !dev.card().sparse() {
+            return println!("skipped: {} binds no sparse memory", dev.card().name());
+        }
+        let root = root(&dev, &[constants(0, 4), root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 4)], &[]);
+        let cs: Vec<u8> = RAW_SLOT_READS.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() };
+        let pipeline: ID3D12PipelineState = dev.CreateComputePipelineState(&desc).unwrap();
+        drop(ManuallyDrop::into_inner(desc.pRootSignature));
+        let (views, start) = visible(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16);
+        // The game's streamed texture as it was at the loss: 256 x 256 BC1, 7 levels, all in its
+        // one tile's mip tail, unmapped.
+        let tdesc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..super::graphics::texture_of(256, 256, 1, 7, 71, D3D12_RESOURCE_FLAG_NONE) };
+        let mut r: Option<ID3D12Resource> = None;
+        dev.CreateReservedResource(&tdesc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, None, &mut r).unwrap();
+        let reserved = r.unwrap();
+        dev.CreateShaderResourceView(&reserved, None, slot(start, 3));
+        let placed = texture(&dev, &texture_of(64, 64, 1, 1, RGBA8, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        dev.CreateShaderResourceView(&placed, None, slot(start, 6));
+        let data = uploaded(&dev, &[0, 0, 0, 0, 0, 77, 0, 0]);
+        let raw_view = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT(39), ViewDimension: D3D12_SRV_DIMENSION(1), Shader4ComponentMapping: 0x1688, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 8, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAGS(1) } } };
+        dev.CreateShaderResourceView(&data, Some(&raw_view), slot(start, 4));
+        for (a, b, want, what) in [(3u32, 4u32, [1u32, 79], "the reserved texture's slot, then the raw view's"), (6, 3, [1, 2], "the placed texture's slot, then the reserved one's")] {
+            let mut rig = Rig::new(&dev);
+            let mut out: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buffer_of(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut out).unwrap();
+            let out = out.unwrap();
+            let list = &rig.list;
+            let v = list.vtable();
+            (v.SetDescriptorHeaps)(list.as_raw(), 1, [views.as_raw()].as_ptr());
+            (v.SetComputeRootSignature)(list.as_raw(), root.as_raw());
+            list.SetPipelineState(&pipeline);
+            (v.SetComputeRoot32BitConstants)(list.as_raw(), 0, 2, [a, b].as_ptr() as _, 0);
+            (v.SetComputeRootUnorderedAccessView)(list.as_raw(), 1, out.GetGPUVirtualAddress());
+            (v.Dispatch)(list.as_raw(), 1, 1, 1);
+            let back = committed(&dev, D3D12_HEAP_TYPE_READBACK, 256);
+            list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &out, 0, 8);
+            let t = std::time::Instant::now();
+            rig.run();
+            let took = t.elapsed();
+            dev.GetDeviceRemovedReason().unwrap_or_else(|e| panic!("on {}, {what}: the card was lost ({}) after {took:?}", dev.card().name(), e.message()));
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(p as *const u32, 2), want, "on {}, {what}: a texture's slot read raw gives 0 (+1, +2), the raw view its word 77 (+2)", dev.card().name());
+            assert!(took < std::time::Duration::from_secs(1), "{what}: the card ran the program at once (no queue reset): {took:?}");
+        }
+    }
+}
+
+/// A compute program (glslc -O, Vulkan 1.3) that reads four view-heap slots by indices from root
+/// constant b0 (uniform: scalar loads where they can be), each through another kind of variable,
+/// and writes what it read to a root UAV (u4):
+/// `layout(set = 2, binding = 2) uniform texture2D pictures[];
+/// layout(set = 2, binding = 96) restrict readonly buffer B { uint w[]; } heap[];
+/// layout(set = 2, binding = 9) uniform utextureBuffer typed[];
+/// dst.u[0] = floatBitsToUint(texelFetch(pictures[c.x], ivec2(0), 0).x); dst.u[1] = heap[c.y].w[5];
+/// dst.u[2] = texelFetch(typed[c.z], 5).x; dst.u[3] = heap[c.w].w[5];`
+const KIND_READS: &[u32] = &[0x07230203, 0x00010600, 0x000d000b, 0x00000048, 0x00000000, 0x00020011, 0x00000001, 0x00020011, 0x0000002e, 0x00020011, 0x000014b6, 0x00020011, 0x000014b8, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x000a000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000a, 0x00000011, 0x00000017, 0x0000002c, 0x00000037, 0x00060010, 0x00000004, 0x00000011, 0x00000001, 0x00000001, 0x00000001, 0x00040047, 0x00000007, 0x00000006, 0x00000004, 0x00030047, 0x00000008, 0x00000002, 0x00040048, 0x00000008, 0x00000000, 0x00000013, 0x00040048, 0x00000008, 0x00000000, 0x00000019, 0x00050048, 0x00000008, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x0000000a, 0x00000013, 0x00030047, 0x0000000a, 0x00000019, 0x00040047, 0x0000000a, 0x00000021, 0x00000004, 0x00040047, 0x0000000a, 0x00000022, 0x00000001, 0x00040047, 0x00000011, 0x00000021, 0x00000002, 0x00040047, 0x00000011, 0x00000022, 0x00000002, 0x00040047, 0x00000014, 0x00000006, 0x00000010, 0x00030047, 0x00000015, 0x00000002, 0x00050048, 0x00000015, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000017, 0x00000021, 0x00000000, 0x00040047, 0x00000017, 0x00000022, 0x00000000, 0x00040047, 0x00000028, 0x00000006, 0x00000004, 0x00030047, 0x00000029, 0x00000002, 0x00040048, 0x00000029, 0x00000000, 0x00000013, 0x00040048, 0x00000029, 0x00000000, 0x00000018, 0x00050048, 0x00000029, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x0000002c, 0x00000013, 0x00030047, 0x0000002c, 0x00000018, 0x00040047, 0x0000002c, 0x00000021, 0x00000060, 0x00040047, 0x0000002c, 0x00000022, 0x00000002, 0x00040047, 0x00000037, 0x00000021, 0x00000009, 0x00040047, 0x00000037, 0x00000022, 0x00000002, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x0003001d, 0x00000007, 0x00000006, 0x0003001e, 0x00000008, 0x00000007, 0x00040020, 0x00000009, 0x0000000c, 0x00000008, 0x0004003b, 0x00000009, 0x0000000a, 0x0000000c, 0x00040015, 0x0000000b, 0x00000020, 0x00000001, 0x0004002b, 0x0000000b, 0x0000000c, 0x00000000, 0x00030016, 0x0000000d, 0x00000020, 0x00090019, 0x0000000e, 0x0000000d, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001d, 0x0000000f, 0x0000000e, 0x00040020, 0x00000010, 0x00000000, 0x0000000f, 0x0004003b, 0x00000010, 0x00000011, 0x00000000, 0x00040017, 0x00000012, 0x00000006, 0x00000004, 0x0004002b, 0x00000006, 0x00000013, 0x00000001, 0x0004001c, 0x00000014, 0x00000012, 0x00000013, 0x0003001e, 0x00000015, 0x00000014, 0x00040020, 0x00000016, 0x00000002, 0x00000015, 0x0004003b, 0x00000016, 0x00000017, 0x00000002, 0x0004002b, 0x00000006, 0x00000018, 0x00000000, 0x00040020, 0x00000019, 0x00000002, 0x00000006, 0x00040020, 0x0000001c, 0x00000000, 0x0000000e, 0x00040017, 0x0000001f, 0x0000000b, 0x00000002, 0x0005002c, 0x0000001f, 0x00000020, 0x0000000c, 0x0000000c, 0x00040017, 0x00000021, 0x0000000d, 0x00000004, 0x00040020, 0x00000025, 0x0000000c, 0x00000006, 0x0004002b, 0x0000000b, 0x00000027, 0x00000001, 0x0003001d, 0x00000028, 0x00000006, 0x0003001e, 0x00000029, 0x00000028, 0x0003001d, 0x0000002a, 0x00000029, 0x00040020, 0x0000002b, 0x0000000c, 0x0000002a, 0x0004003b, 0x0000002b, 0x0000002c, 0x0000000c, 0x0004002b, 0x0000000b, 0x0000002f, 0x00000005, 0x0004002b, 0x0000000b, 0x00000033, 0x00000002, 0x00090019, 0x00000034, 0x00000006, 0x00000005, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001d, 0x00000035, 0x00000034, 0x00040020, 0x00000036, 0x00000000, 0x00000035, 0x0004003b, 0x00000036, 0x00000037, 0x00000000, 0x0004002b, 0x00000006, 0x00000038, 0x00000002, 0x00040020, 0x0000003b, 0x00000000, 0x00000034, 0x0004002b, 0x0000000b, 0x00000041, 0x00000003, 0x0004002b, 0x00000006, 0x00000042, 0x00000003, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x00070041, 0x00000019, 0x0000001a, 0x00000017, 0x0000000c, 0x0000000c, 0x00000018, 0x0004003d, 0x00000006, 0x0000001b, 0x0000001a, 0x00050041, 0x0000001c, 0x0000001d, 0x00000011, 0x0000001b, 0x0004003d, 0x0000000e, 0x0000001e, 0x0000001d, 0x0007005f, 0x00000021, 0x00000022, 0x0000001e, 0x00000020, 0x00000002, 0x0000000c, 0x00050051, 0x0000000d, 0x00000023, 0x00000022, 0x00000000, 0x0004007c, 0x00000006, 0x00000024, 0x00000023, 0x00060041, 0x00000025, 0x00000026, 0x0000000a, 0x0000000c, 0x0000000c, 0x0003003e, 0x00000026, 0x00000024, 0x00070041, 0x00000019, 0x0000002d, 0x00000017, 0x0000000c, 0x0000000c, 0x00000013, 0x0004003d, 0x00000006, 0x0000002e, 0x0000002d, 0x00070041, 0x00000025, 0x00000030, 0x0000002c, 0x0000002e, 0x0000000c, 0x0000002f, 0x0004003d, 0x00000006, 0x00000031, 0x00000030, 0x00060041, 0x00000025, 0x00000032, 0x0000000a, 0x0000000c, 0x00000027, 0x0003003e, 0x00000032, 0x00000031, 0x00070041, 0x00000019, 0x00000039, 0x00000017, 0x0000000c, 0x0000000c, 0x00000038, 0x0004003d, 0x00000006, 0x0000003a, 0x00000039, 0x00050041, 0x0000003b, 0x0000003c, 0x00000037, 0x0000003a, 0x0004003d, 0x00000034, 0x0000003d, 0x0000003c, 0x0006005f, 0x00000012, 0x0000003e, 0x0000003d, 0x0000002f, 0x00002000, 0x00050051, 0x00000006, 0x0000003f, 0x0000003e, 0x00000000, 0x00060041, 0x00000025, 0x00000040, 0x0000000a, 0x0000000c, 0x00000033, 0x0003003e, 0x00000040, 0x0000003f, 0x00070041, 0x00000019, 0x00000043, 0x00000017, 0x0000000c, 0x0000000c, 0x00000042, 0x0004003d, 0x00000006, 0x00000044, 0x00000043, 0x00070041, 0x00000025, 0x00000045, 0x0000002c, 0x00000044, 0x0000000c, 0x0000002f, 0x0004003d, 0x00000006, 0x00000046, 0x00000045, 0x00060041, 0x00000025, 0x00000047, 0x0000000a, 0x0000000c, 0x00000041, 0x0003003e, 0x00000047, 0x00000046, 0x000100fd, 0x00010038];
+
+/// Every slot read through every kind of variable: a picture's, a raw buffer's and a typed
+/// buffer's. A read through the kind of the slot's view gives the view's value; through a picture
+/// variable a buffer's slot, and through a buffer variable a picture's slot, reads zeros (the
+/// view heap's picture and buffer sets: `crate::views::HeapSet`), and a null view reads zeros
+/// either way. A plain and a typed buffer's slots share the buffer set: on the Radeon a raw read
+/// of a typed view reads the buffer's bytes (the two descriptors' address is the same) and a
+/// typed read of a raw view reads zeros (its descriptor has no element size), and the card goes
+/// on: no wild address either way, so the two kinds need no sets of their own. The slots are written directly, by copies whose kept descriptor changes the
+/// slot's kind (a texture's view, then a buffer's, then the texture's), and rewritten in place
+/// from a texture to a buffer and back.
+#[test]
+fn each_kind_of_read_of_a_heap_slot_reads_its_view_or_zeros_and_the_card_goes_on() {
+    unsafe {
+        let dev = device();
+        let root = root(&dev, &[constants(0, 4), root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 4)], &[]);
+        let cs: Vec<u8> = KIND_READS.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() };
+        let pipeline: ID3D12PipelineState = dev.CreateComputePipelineState(&desc).unwrap();
+        drop(ManuallyDrop::into_inner(desc.pRootSignature));
+        let (views, start) = visible(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16);
+        let (_cpu, cpu) = heap_of(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4);
+        // A 1x1 R32_FLOAT texture of 3.0 (0x40400000), filled by a copy.
+        let mut rig = Rig::new(&dev);
+        let picture = texture(&dev, &texture_of(1, 1, 1, 1, 41, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST);
+        let texel = uploaded(&dev, &[0x4040_0000; 64]);
+        let fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(41), Width: 1, Height: 1, Depth: 1, RowPitch: 256 } };
+        rig.list.CopyTextureRegion(&super::graphics::indexed(&picture, 0), 0, 0, 0, &super::graphics::placed(&texel, fp), None);
+        rig.list.ResourceBarrier(&[transition(&picture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+        rig.run();
+        let tex = 0x4040_0000u32;
+        let data = uploaded(&dev, &[0, 0, 0, 0, 0, 77, 0, 0]);
+        let raw_view = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT(39), ViewDimension: D3D12_SRV_DIMENSION(1), Shader4ComponentMapping: 0x1688, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 8, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAGS(1) } } };
+        let typed_view = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT(42), ViewDimension: D3D12_SRV_DIMENSION(1), Shader4ComponentMapping: 0x1688, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 8, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAGS(0) } } };
+        let tdesc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..super::graphics::texture_of(256, 256, 1, 7, 71, D3D12_RESOURCE_FLAG_NONE) };
+        let mut r: Option<ID3D12Resource> = None;
+        let reserved = if dev.card().sparse() {
+            dev.CreateReservedResource(&tdesc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, None, &mut r).unwrap();
+            r
+        } else {
+            None
+        };
+        dev.CreateShaderResourceView(&picture, None, slot(start, 1));
+        dev.CreateShaderResourceView(&data, Some(&raw_view), slot(start, 2));
+        dev.CreateShaderResourceView(&data, Some(&typed_view), slot(start, 3));
+        dev.CreateShaderResourceView(reserved.as_ref().unwrap_or(&picture), None, slot(start, 4));
+        dev.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&raw_view), slot(start, 5));
+        let read = |at: [u32; 4], what: &str| -> [u32; 4] {
+            let mut rig = Rig::new(&dev);
+            let mut out: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buffer_of(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut out).unwrap();
+            let out = out.unwrap();
+            let list = &rig.list;
+            let v = list.vtable();
+            (v.SetDescriptorHeaps)(list.as_raw(), 1, [views.as_raw()].as_ptr());
+            (v.SetComputeRootSignature)(list.as_raw(), root.as_raw());
+            list.SetPipelineState(&pipeline);
+            (v.SetComputeRoot32BitConstants)(list.as_raw(), 0, 4, at.as_ptr() as _, 0);
+            (v.SetComputeRootUnorderedAccessView)(list.as_raw(), 1, out.GetGPUVirtualAddress());
+            (v.Dispatch)(list.as_raw(), 1, 1, 1);
+            let back = committed(&dev, D3D12_HEAP_TYPE_READBACK, 256);
+            list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &out, 0, 16);
+            let t = std::time::Instant::now();
+            rig.run();
+            let took = t.elapsed();
+            dev.GetDeviceRemovedReason().unwrap_or_else(|e| panic!("on {}, {what}: the card was lost ({}) after {took:?}", dev.card().name(), e.message()));
+            assert!(took < std::time::Duration::from_secs(1), "{what}: the card ran the program at once (no queue reset): {took:?}");
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).unwrap();
+            std::slice::from_raw_parts(p as *const u32, 4).try_into().unwrap()
+        };
+        let name = dev.card().name();
+        assert_eq!(read([1, 2, 3, 2], "each slot through its own kind"), [tex, 77, 77, 77], "on {name}: each view through its own kind");
+        assert_eq!(read([2, 1, 1, 4], "pictures read as buffers, a buffer as a picture"), [0, 0, 0, 0], "on {name}: a buffer's slot read as a picture, a picture's (placed, then reserved) read as buffers: zeros");
+        assert_eq!(read([3, 3, 2, 3], "plain and typed buffers read as each other"), [0, 77, 0, 77], "on {name}: a typed view read raw reads the buffer's bytes, a raw view read typed zeros");
+        assert_eq!(read([5, 5, 5, 5], "a null view"), [0, 0, 0, 0], "on {name}: a null view reads zeros through every kind");
+        // Copies whose kept descriptors change the slot's kind: a raw view, then a texture's, then the raw view again.
+        dev.CreateShaderResourceView(&picture, None, slot(cpu, 0));
+        dev.CreateShaderResourceView(&data, Some(&raw_view), slot(cpu, 1));
+        for (from, want, what) in [(1, [0, 77, 77, 77], "a raw view copied in"), (0, [tex, 0, 77, 0], "a texture's view copied over it"), (1, [0, 77, 77, 77], "the raw view copied over that, from its kept descriptor"), (0, [tex, 0, 77, 0], "the texture's again, from its kept descriptor")] {
+            dev.CopyDescriptorsSimple(1, slot(start, 7), slot(cpu, from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            assert_eq!(read([7, 7, 3, 7], what), want, "on {name}: {what}");
+        }
+        // A slot rewritten in place: a texture's view, a buffer's, the texture's.
+        for (raw, want, what) in [(false, [tex, 0, 77, 0], "a texture's view"), (true, [0, 77, 77, 77], "a raw view written over it"), (false, [tex, 0, 77, 0], "the texture's view written over that")] {
+            if raw {
+                dev.CreateShaderResourceView(&data, Some(&raw_view), slot(start, 9));
+            } else {
+                dev.CreateShaderResourceView(&picture, None, slot(start, 9));
+            }
+            assert_eq!(read([9, 9, 3, 9], what), want, "on {name}: {what}");
+        }
+    }
+}
+
+/// A compute program (glslc -O, Vulkan 1.3) of 8 x 8 lanes a group in which every lane samples
+/// view-heap picture `c.x` with sampler `c.y` at its own place and level (0 to 7) and counts the
+/// samples (u[1]) and those not all zero (u[0]) in a root UAV (u4).
+const FLOOD_SAMPLES: &[u32] = &[0x07230203, 0x00010600, 0x000d000b, 0x00000075, 0x00000000, 0x00020011, 0x00000001, 0x00020011, 0x000014b6, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x000a000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000d, 0x00000027, 0x0000002d, 0x00000039, 0x00000065, 0x00060010, 0x00000004, 0x00000011, 0x00000008, 0x00000008, 0x00000001, 0x00040047, 0x0000000d, 0x0000000b, 0x0000001c, 0x00040047, 0x00000027, 0x00000021, 0x00000002, 0x00040047, 0x00000027, 0x00000022, 0x00000002, 0x00040047, 0x0000002a, 0x00000006, 0x00000010, 0x00030047, 0x0000002b, 0x00000002, 0x00050048, 0x0000002b, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x0000002d, 0x00000021, 0x00000000, 0x00040047, 0x0000002d, 0x00000022, 0x00000000, 0x00040047, 0x00000039, 0x00000021, 0x00000000, 0x00040047, 0x00000039, 0x00000022, 0x00000003, 0x00040047, 0x00000062, 0x00000006, 0x00000004, 0x00030047, 0x00000063, 0x00000002, 0x00050048, 0x00000063, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000065, 0x00000021, 0x00000004, 0x00040047, 0x00000065, 0x00000022, 0x00000001, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000002, 0x00040015, 0x0000000a, 0x00000020, 0x00000000, 0x00040017, 0x0000000b, 0x0000000a, 0x00000003, 0x00040020, 0x0000000c, 0x00000001, 0x0000000b, 0x0004003b, 0x0000000c, 0x0000000d, 0x00000001, 0x00040017, 0x0000000e, 0x0000000a, 0x00000002, 0x0004002b, 0x00000006, 0x00000012, 0x3f000000, 0x0004002b, 0x0000000a, 0x0000001a, 0x00000000, 0x00040020, 0x0000001b, 0x00000001, 0x0000000a, 0x0004002b, 0x0000000a, 0x0000001e, 0x00000008, 0x00040017, 0x00000021, 0x00000006, 0x00000004, 0x00090019, 0x00000024, 0x00000006, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001d, 0x00000025, 0x00000024, 0x00040020, 0x00000026, 0x00000000, 0x00000025, 0x0004003b, 0x00000026, 0x00000027, 0x00000000, 0x00040017, 0x00000028, 0x0000000a, 0x00000004, 0x0004002b, 0x0000000a, 0x00000029, 0x00000001, 0x0004001c, 0x0000002a, 0x00000028, 0x00000029, 0x0003001e, 0x0000002b, 0x0000002a, 0x00040020, 0x0000002c, 0x00000002, 0x0000002b, 0x0004003b, 0x0000002c, 0x0000002d, 0x00000002, 0x00040015, 0x0000002e, 0x00000020, 0x00000001, 0x0004002b, 0x0000002e, 0x0000002f, 0x00000000, 0x00040020, 0x00000030, 0x00000002, 0x0000000a, 0x00040020, 0x00000033, 0x00000000, 0x00000024, 0x0002001a, 0x00000036, 0x0003001d, 0x00000037, 0x00000036, 0x00040020, 0x00000038, 0x00000000, 0x00000037, 0x0004003b, 0x00000038, 0x00000039, 0x00000000, 0x00040020, 0x0000003c, 0x00000000, 0x00000036, 0x0003001b, 0x0000003f, 0x00000024, 0x00020014, 0x00000044, 0x0004002b, 0x00000006, 0x00000047, 0x00000000, 0x0003001d, 0x00000062, 0x0000000a, 0x0003001e, 0x00000063, 0x00000062, 0x00040020, 0x00000064, 0x0000000c, 0x00000063, 0x0004003b, 0x00000064, 0x00000065, 0x0000000c, 0x00040020, 0x00000066, 0x0000000c, 0x0000000a, 0x0004002b, 0x0000002e, 0x00000069, 0x00000001, 0x0005002c, 0x00000007, 0x00000071, 0x00000012, 0x00000012, 0x0004002b, 0x00000006, 0x00000073, 0x3b000000, 0x0005002c, 0x00000007, 0x00000074, 0x00000073, 0x00000073, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003d, 0x0000000b, 0x0000000f, 0x0000000d, 0x0007004f, 0x0000000e, 0x00000010, 0x0000000f, 0x0000000f, 0x00000000, 0x00000001, 0x00040070, 0x00000007, 0x00000011, 0x00000010, 0x00050081, 0x00000007, 0x00000014, 0x00000011, 0x00000071, 0x00050085, 0x00000007, 0x00000017, 0x00000014, 0x00000074, 0x00050041, 0x0000001b, 0x0000001c, 0x0000000d, 0x0000001a, 0x0004003d, 0x0000000a, 0x0000001d, 0x0000001c, 0x00050089, 0x0000000a, 0x0000001f, 0x0000001d, 0x0000001e, 0x00040070, 0x00000006, 0x00000020, 0x0000001f, 0x00070041, 0x00000030, 0x00000031, 0x0000002d, 0x0000002f, 0x0000002f, 0x0000001a, 0x0004003d, 0x0000000a, 0x00000032, 0x00000031, 0x00050041, 0x00000033, 0x00000034, 0x00000027, 0x00000032, 0x0004003d, 0x00000024, 0x00000035, 0x00000034, 0x00070041, 0x00000030, 0x0000003a, 0x0000002d, 0x0000002f, 0x0000002f, 0x00000029, 0x0004003d, 0x0000000a, 0x0000003b, 0x0000003a, 0x00050041, 0x0000003c, 0x0000003d, 0x00000039, 0x0000003b, 0x0004003d, 0x00000036, 0x0000003e, 0x0000003d, 0x00050056, 0x0000003f, 0x00000040, 0x00000035, 0x0000003e, 0x00070058, 0x00000021, 0x00000043, 0x00000040, 0x00000017, 0x00000002, 0x00000020, 0x00050051, 0x00000006, 0x00000046, 0x00000043, 0x00000000, 0x000500b7, 0x00000044, 0x00000048, 0x00000046, 0x00000047, 0x000400a8, 0x00000044, 0x00000049, 0x00000048, 0x000300f7, 0x0000004b, 0x00000000, 0x000400fa, 0x00000049, 0x0000004a, 0x0000004b, 0x000200f8, 0x0000004a, 0x00050051, 0x00000006, 0x0000004d, 0x00000043, 0x00000001, 0x000500b7, 0x00000044, 0x0000004e, 0x0000004d, 0x00000047, 0x000200f9, 0x0000004b, 0x000200f8, 0x0000004b, 0x000700f5, 0x00000044, 0x0000004f, 0x00000048, 0x00000005, 0x0000004e, 0x0000004a, 0x000400a8, 0x00000044, 0x00000050, 0x0000004f, 0x000300f7, 0x00000052, 0x00000000, 0x000400fa, 0x00000050, 0x00000051, 0x00000052, 0x000200f8, 0x00000051, 0x00050051, 0x00000006, 0x00000055, 0x00000043, 0x00000002, 0x000500b7, 0x00000044, 0x00000056, 0x00000055, 0x00000047, 0x000200f9, 0x00000052, 0x000200f8, 0x00000052, 0x000700f5, 0x00000044, 0x00000057, 0x0000004f, 0x0000004b, 0x00000056, 0x00000051, 0x000400a8, 0x00000044, 0x00000058, 0x00000057, 0x000300f7, 0x0000005a, 0x00000000, 0x000400fa, 0x00000058, 0x00000059, 0x0000005a, 0x000200f8, 0x00000059, 0x00050051, 0x00000006, 0x0000005d, 0x00000043, 0x00000003, 0x000500b7, 0x00000044, 0x0000005e, 0x0000005d, 0x00000047, 0x000200f9, 0x0000005a, 0x000200f8, 0x0000005a, 0x000700f5, 0x00000044, 0x0000005f, 0x00000057, 0x00000052, 0x0000005e, 0x00000059, 0x000300f7, 0x00000061, 0x00000000, 0x000400fa, 0x0000005f, 0x00000060, 0x00000061, 0x000200f8, 0x00000060, 0x00060041, 0x00000066, 0x00000067, 0x00000065, 0x0000002f, 0x0000002f, 0x000700ea, 0x0000000a, 0x00000068, 0x00000067, 0x00000029, 0x0000001a, 0x00000029, 0x000200f9, 0x00000061, 0x000200f8, 0x00000061, 0x00060041, 0x00000066, 0x0000006a, 0x00000065, 0x0000002f, 0x00000069, 0x000700ea, 0x0000000a, 0x0000006b, 0x0000006a, 0x00000029, 0x0000001a, 0x00000029, 0x000100fd, 0x00010038];
+
+/// A whole screen's worth of samples of a reserved texture none of whose tiles is bound on the
+/// card reads zeros and the card goes on, as Direct3D's reads of NULL tiles do: the game's
+/// streamed textures (one tile, all in their mip tail: BC1 256 x 256 of 7 levels, BC7 128 x 256
+/// of 6) are sampled by its pixel programs before the tile's mapping has reached the card (runs
+/// r-census1 and r-split1: the card was lost two seconds after such a texture's first use, its
+/// mapping still behind the work).
+#[test]
+fn a_screen_of_samples_of_an_unbound_reserved_texture_reads_zero_and_the_card_goes_on() {
+    unsafe {
+        let dev = device();
+        if !dev.card().sparse() {
+            return println!("skipped: {} binds no sparse memory", dev.card().name());
+        }
+        let root = root(&dev, &[constants(0, 4), root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 4)], &[]);
+        let cs: Vec<u8> = FLOOD_SAMPLES.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() };
+        let pipeline: ID3D12PipelineState = dev.CreateComputePipelineState(&desc).unwrap();
+        drop(ManuallyDrop::into_inner(desc.pRootSignature));
+        let (views, start) = visible(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16);
+        let (samplers, sstart) = visible(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 4);
+        // Point, and trilinear anisotropic (the game's).
+        dev.CreateSampler(&D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(0), AddressU: D3D12_TEXTURE_ADDRESS_MODE(1), AddressV: D3D12_TEXTURE_ADDRESS_MODE(1), AddressW: D3D12_TEXTURE_ADDRESS_MODE(1), MaxLOD: 1000.0, ..Default::default() }, slot(sstart, 0));
+        dev.CreateSampler(&D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(0x55), AddressU: D3D12_TEXTURE_ADDRESS_MODE(1), AddressV: D3D12_TEXTURE_ADDRESS_MODE(1), AddressW: D3D12_TEXTURE_ADDRESS_MODE(1), MaxAnisotropy: 16, MaxLOD: 1000.0, ..Default::default() }, slot(sstart, 1));
+        let mut pictures = Vec::new();
+        for (i, (w, h, levels, format)) in [(256u64, 256u32, 7u16, 71), (128, 256, 6, 98), (1024, 1024, 0, 71)].into_iter().enumerate() {
+            let tdesc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..super::graphics::texture_of(w, h, 1, levels, format, D3D12_RESOURCE_FLAG_NONE) };
+            let mut r: Option<ID3D12Resource> = None;
+            dev.CreateReservedResource(&tdesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, None, &mut r).unwrap();
+            let r = r.unwrap();
+            dev.CreateShaderResourceView(&r, None, slot(start, i));
+            pictures.push(r);
+        }
+        for picture in 0..3u32 {
+            for sampler in 0..2u32 {
+                let mut rig = Rig::new(&dev);
+                let mut out: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buffer_of(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut out).unwrap();
+                let out = out.unwrap();
+                let list = &rig.list;
+                let v = list.vtable();
+                (v.SetDescriptorHeaps)(list.as_raw(), 2, [views.as_raw(), samplers.as_raw()].as_ptr());
+                (v.SetComputeRootSignature)(list.as_raw(), root.as_raw());
+                list.SetPipelineState(&pipeline);
+                (v.SetComputeRoot32BitConstants)(list.as_raw(), 0, 2, [picture, sampler].as_ptr() as _, 0);
+                (v.SetComputeRootUnorderedAccessView)(list.as_raw(), 1, out.GetGPUVirtualAddress());
+                // 512 x 512 lanes, eight times over.
+                for _ in 0..8 {
+                    (v.Dispatch)(list.as_raw(), 64, 64, 1);
+                }
+                let back = committed(&dev, D3D12_HEAP_TYPE_READBACK, 256);
+                list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyBufferRegion(&back, 0, &out, 0, 8);
+                let t = std::time::Instant::now();
+                rig.run();
+                let took = t.elapsed();
+                let what = format!("picture {picture}, sampler {sampler}");
+                dev.GetDeviceRemovedReason().unwrap_or_else(|e| panic!("on {}, {what}: the card was lost ({}) after {took:?}", dev.card().name(), e.message()));
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).unwrap();
+                assert_eq!(std::slice::from_raw_parts(p as *const u32, 2), [0, 8 * 512 * 512], "on {}, {what}: every sample zero", dev.card().name());
+                assert!(took < std::time::Duration::from_secs(1), "{what}: the card ran the program at once (no queue reset): {took:?}");
+            }
+        }
+    }
+}
+
+/// A compute program (glslc -O, Vulkan 1.3): 64 lanes each read a root SRV's (t3) first 16,384
+/// words `c.x` times over and say in a root UAV (u4) whether any read gave 2 (bit 0) or 0 (bit 1).
+const SPIN_READS: &[u32] = &[0x07230203, 0x00010600, 0x000d000b, 0x00000051, 0x00000000, 0x00020011, 0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0009000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x00000017, 0x00000023, 0x00000028, 0x00000044, 0x00060010, 0x00000004, 0x00000011, 0x00000040, 0x00000001, 0x00000001, 0x00040047, 0x00000014, 0x00000006, 0x00000010, 0x00030047, 0x00000015, 0x00000002, 0x00050048, 0x00000015, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000017, 0x00000021, 0x00000000, 0x00040047, 0x00000017, 0x00000022, 0x00000000, 0x00040047, 0x00000020, 0x00000006, 0x00000004, 0x00030047, 0x00000021, 0x00000002, 0x00040048, 0x00000021, 0x00000000, 0x00000013, 0x00040048, 0x00000021, 0x00000000, 0x00000018, 0x00050048, 0x00000021, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000023, 0x00000013, 0x00030047, 0x00000023, 0x00000018, 0x00040047, 0x00000023, 0x00000021, 0x00000003, 0x00040047, 0x00000023, 0x00000022, 0x00000001, 0x00040047, 0x00000028, 0x0000000b, 0x0000001d, 0x00040047, 0x00000041, 0x00000006, 0x00000004, 0x00030047, 0x00000042, 0x00000002, 0x00050048, 0x00000042, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000044, 0x00000021, 0x00000004, 0x00040047, 0x00000044, 0x00000022, 0x00000001, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x0004002b, 0x00000006, 0x00000009, 0x00000000, 0x00040017, 0x00000012, 0x00000006, 0x00000004, 0x0004002b, 0x00000006, 0x00000013, 0x00000001, 0x0004001c, 0x00000014, 0x00000012, 0x00000013, 0x0003001e, 0x00000015, 0x00000014, 0x00040020, 0x00000016, 0x00000002, 0x00000015, 0x0004003b, 0x00000016, 0x00000017, 0x00000002, 0x00040015, 0x00000018, 0x00000020, 0x00000001, 0x0004002b, 0x00000018, 0x00000019, 0x00000000, 0x00040020, 0x0000001a, 0x00000002, 0x00000006, 0x00020014, 0x0000001d, 0x0003001d, 0x00000020, 0x00000006, 0x0003001e, 0x00000021, 0x00000020, 0x00040020, 0x00000022, 0x0000000c, 0x00000021, 0x0004003b, 0x00000022, 0x00000023, 0x0000000c, 0x0004002b, 0x00000006, 0x00000025, 0x00000040, 0x00040020, 0x00000027, 0x00000001, 0x00000006, 0x0004003b, 0x00000027, 0x00000028, 0x00000001, 0x0004002b, 0x00000006, 0x0000002b, 0x00004000, 0x00040020, 0x0000002d, 0x0000000c, 0x00000006, 0x0004002b, 0x00000006, 0x00000034, 0x00000002, 0x0004002b, 0x00000018, 0x0000003f, 0x00000001, 0x0003001d, 0x00000041, 0x00000006, 0x0003001e, 0x00000042, 0x00000041, 0x00040020, 0x00000043, 0x0000000c, 0x00000042, 0x0004003b, 0x00000043, 0x00000044, 0x0000000c, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x000200f9, 0x0000000c, 0x000200f8, 0x0000000c, 0x000700f5, 0x00000006, 0x00000050, 0x00000009, 0x00000005, 0x00000032, 0x0000000d, 0x000700f5, 0x00000006, 0x0000004f, 0x00000009, 0x00000005, 0x0000003d, 0x0000000d, 0x000700f5, 0x00000006, 0x0000004e, 0x00000009, 0x00000005, 0x00000040, 0x0000000d, 0x00070041, 0x0000001a, 0x0000001b, 0x00000017, 0x00000019, 0x00000019, 0x00000009, 0x0004003d, 0x00000006, 0x0000001c, 0x0000001b, 0x000500b0, 0x0000001d, 0x0000001e, 0x0000004e, 0x0000001c, 0x000400f6, 0x0000000e, 0x0000000d, 0x00000000, 0x000400fa, 0x0000001e, 0x0000000d, 0x0000000e, 0x000200f8, 0x0000000d, 0x00050084, 0x00000006, 0x00000026, 0x0000004e, 0x00000025, 0x0004003d, 0x00000006, 0x00000029, 0x00000028, 0x00050080, 0x00000006, 0x0000002a, 0x00000026, 0x00000029, 0x00050089, 0x00000006, 0x0000002c, 0x0000002a, 0x0000002b, 0x00060041, 0x0000002d, 0x0000002e, 0x00000023, 0x00000019, 0x0000002c, 0x0004003d, 0x00000006, 0x0000002f, 0x0000002e, 0x00050080, 0x00000006, 0x00000032, 0x00000050, 0x0000002f, 0x000500aa, 0x0000001d, 0x00000035, 0x0000002f, 0x00000034, 0x000600a9, 0x00000006, 0x00000036, 0x00000035, 0x00000013, 0x00000009, 0x000500c5, 0x00000006, 0x00000038, 0x0000004f, 0x00000036, 0x000500aa, 0x0000001d, 0x0000003a, 0x0000002f, 0x00000009, 0x000600a9, 0x00000006, 0x0000003b, 0x0000003a, 0x00000034, 0x00000009, 0x000500c5, 0x00000006, 0x0000003d, 0x00000038, 0x0000003b, 0x00050080, 0x00000006, 0x00000040, 0x0000004e, 0x0000003f, 0x000200f9, 0x0000000c, 0x000200f8, 0x0000000e, 0x00060041, 0x0000002d, 0x00000045, 0x00000044, 0x00000019, 0x00000019, 0x000700f1, 0x00000006, 0x00000047, 0x00000045, 0x00000013, 0x00000009, 0x0000004f, 0x00060041, 0x0000002d, 0x00000048, 0x00000044, 0x00000019, 0x0000003f, 0x000500c7, 0x00000006, 0x0000004a, 0x00000050, 0x00000013, 0x000700ea, 0x00000006, 0x0000004b, 0x00000048, 0x00000013, 0x00000009, 0x0000004a, 0x000100fd, 0x00010038];
+
+/// A tile mapping given to a queue after a list waits for the list's work to be done on the
+/// card before it changes what the card reads: a long program reads a reserved buffer's tile
+/// (mapped to a heap of ones) while the next UpdateTileMappings maps the tile to a heap of twos.
+/// Direct3D orders the two on the queue: the program reads only ones.
+#[test]
+fn a_tile_mapping_after_a_list_waits_for_the_lists_reads() {
+    unsafe {
+        let dev = device();
+        if !dev.card().sparse() {
+            return println!("skipped: {} binds no sparse memory", dev.card().name());
+        }
+        const TILE: u64 = 0x1_0000;
+        let root = root(&dev, &[constants(0, 4), root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 3), root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 4)], &[]);
+        let cs: Vec<u8> = SPIN_READS.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() };
+        let pipeline: ID3D12PipelineState = dev.CreateComputePipelineState(&desc).unwrap();
+        drop(ManuallyDrop::into_inner(desc.pRootSignature));
+        let mut rig = Rig::new(&dev);
+        let mut r: Option<ID3D12Resource> = None;
+        dev.CreateReservedResource(&buffer_of(TILE, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+        let reserved = r.unwrap();
+        let heap = |word: u32| {
+            let mut h: Option<ID3D12Heap> = None;
+            dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: TILE, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS }, &mut h).unwrap();
+            let h = h.unwrap();
+            let mut placed: Option<ID3D12Resource> = None;
+            dev.CreatePlacedResource(&h, 0, &buffer_of(TILE, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut placed).unwrap();
+            (h, placed.unwrap(), uploaded(&dev, &vec![word; (TILE / 4) as usize]))
+        };
+        let (ones, ones_buf, ones_up) = heap(1);
+        let (twos, twos_buf, twos_up) = heap(2);
+        rig.list.CopyBufferRegion(&ones_buf, 0, &ones_up, 0, TILE);
+        rig.list.CopyBufferRegion(&twos_buf, 0, &twos_up, 0, TILE);
+        rig.run();
+        let (start, size, offset, count) = (D3D12_TILED_RESOURCE_COORDINATE::default(), D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }, 0u32, 1u32);
+        rig.queue.UpdateTileMappings(&reserved, 1, Some(&start), Some(&size), &ones, 1, None, Some(&offset), Some(&count), D3D12_TILE_MAPPING_FLAG_NONE);
+        let mut out: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buffer_of(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut out).unwrap();
+        let out = out.unwrap();
+        let list = &rig.list;
+        let v = list.vtable();
+        (v.SetComputeRootSignature)(list.as_raw(), root.as_raw());
+        list.SetPipelineState(&pipeline);
+        (v.SetComputeRoot32BitConstants)(list.as_raw(), 0, 1, [4_000_000u32].as_ptr() as _, 0);
+        (v.SetComputeRootShaderResourceView)(list.as_raw(), 1, reserved.GetGPUVirtualAddress());
+        (v.SetComputeRootUnorderedAccessView)(list.as_raw(), 2, out.GetGPUVirtualAddress());
+        (v.Dispatch)(list.as_raw(), 1, 1, 1);
+        list.Close().unwrap();
+        let t = std::time::Instant::now();
+        rig.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        rig.queue.UpdateTileMappings(&reserved, 1, Some(&start), Some(&size), &twos, 1, None, Some(&offset), Some(&count), D3D12_TILE_MAPPING_FLAG_NONE);
+        rig.signalled += 1;
+        rig.queue.Signal(&rig.fence, rig.signalled).unwrap();
+        rig.fence.SetEventOnCompletion(rig.signalled, rig.event).unwrap();
+        assert_eq!(WaitForSingleObject(rig.event, 30_000), WAIT_OBJECT_0, "the card finished the list");
+        let took = t.elapsed();
+        dev.GetDeviceRemovedReason().unwrap();
+        rig.allocator.Reset().unwrap();
+        rig.list.Reset(&rig.allocator, None).unwrap();
+        let back = committed(&dev, D3D12_HEAP_TYPE_READBACK, 256);
+        rig.list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        rig.list.CopyBufferRegion(&back, 0, &out, 0, 8);
+        rig.run();
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).unwrap();
+        let seen = std::slice::from_raw_parts(p as *const u32, 2);
+        println!("the program and the mapping after it took {took:?}; seen {seen:?}");
+        assert_eq!(seen[0], 0, "on {}: the program read only the ones it was given (bit 0: a two read, the mapping changed under it; bit 1: a zero) in {took:?}", dev.card().name());
+    }
+}
+
+/// A screen's worth of samples of reserved textures whose tiles are mapped to a heap (the game's
+/// streamed ones once their mapping has reached the card: one tile, all in the mip tail) reads
+/// what the heap holds and the card goes on.
+#[test]
+fn a_screen_of_samples_of_a_mapped_reserved_texture_reads_the_heap_and_the_card_goes_on() {
+    unsafe {
+        let dev = device();
+        if !dev.card().sparse() {
+            return println!("skipped: {} binds no sparse memory", dev.card().name());
+        }
+        let root = root(&dev, &[constants(0, 4), root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 4)], &[]);
+        let cs: Vec<u8> = FLOOD_SAMPLES.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() };
+        let pipeline: ID3D12PipelineState = dev.CreateComputePipelineState(&desc).unwrap();
+        drop(ManuallyDrop::into_inner(desc.pRootSignature));
+        let (views, start) = visible(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16);
+        let (samplers, sstart) = visible(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 4);
+        dev.CreateSampler(&D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(0x55), AddressU: D3D12_TEXTURE_ADDRESS_MODE(1), AddressV: D3D12_TEXTURE_ADDRESS_MODE(1), AddressW: D3D12_TEXTURE_ADDRESS_MODE(1), MaxAnisotropy: 16, MaxLOD: 1000.0, ..Default::default() }, slot(sstart, 0));
+        let mut heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: 16 << 16, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Alignment: 0, Flags: D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES }, &mut heap).unwrap();
+        let heap = heap.unwrap();
+        let rig = Rig::new(&dev);
+        let mut pictures = Vec::new();
+        // Made as stream makes them: castable to every format of their size class (gfx's
+        // castable_formats), and filled by a copy after the mapping.
+        let bc1: &[i32] = &[70, 71, 72, 79, 80, 81];
+        let bc7: &[i32] = &[73, 74, 75, 76, 77, 78, 82, 83, 84, 94, 95, 96, 97, 98, 99];
+        let mut rig = rig;
+        for (i, (w, h, levels, format, cast)) in [(256u64, 256u32, 7u16, 71, bc1), (128, 256, 6, 98, bc7), (1024, 512, 8, 72, bc1)].into_iter().enumerate() {
+            let tdesc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..super::graphics::texture_of(w, h, 1, levels, format, D3D12_RESOURCE_FLAG_NONE) };
+            let cast: Vec<DXGI_FORMAT> = cast.iter().map(|&f| DXGI_FORMAT(f)).collect();
+            let mut r: Option<ID3D12Resource> = None;
+            dev.cast::<ID3D12Device10>().unwrap().CreateReservedResource2(&tdesc, D3D12_BARRIER_LAYOUT_COMMON, None, None, Some(&cast), &mut r).unwrap();
+            let r = r.unwrap();
+            let mut tiles = 0u32;
+            dev.GetResourceTiling(&r, Some(&mut tiles), None, None, None, 0, std::ptr::null_mut());
+            let (at, size) = (D3D12_TILED_RESOURCE_COORDINATE::default(), D3D12_TILE_REGION_SIZE { NumTiles: tiles, ..Default::default() });
+            rig.queue.UpdateTileMappings(&r, 1, Some(&at), Some(&size), &heap, 1, None, Some(&(i as u32 * 6)), Some(&tiles), D3D12_TILE_MAPPING_FLAG_NONE);
+            // Every level copied in from an upload buffer of ones.
+            let ones = uploaded(&dev, &vec![u32::MAX; 1 << 16]);
+            for level in 0..levels as u32 {
+                let (lw, lh) = ((w as u32 >> level).max(1), (h >> level).max(1));
+                let (bw, bh) = (lw.div_ceil(4), lh.div_ceil(4));
+                let bytes = if format == 98 { 16 } else { 8 };
+                let pitch = (bw * bytes).next_multiple_of(256);
+                let fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(format), Width: bw * 4, Height: bh * 4, Depth: 1, RowPitch: pitch } };
+                if (pitch * bh) as usize <= 4 << 16 {
+                    rig.list.CopyTextureRegion(&super::graphics::indexed(&r, level), 0, 0, 0, &super::graphics::placed(&ones, fp), None);
+                }
+            }
+            rig.run();
+            dev.GetDeviceRemovedReason().unwrap_or_else(|e| panic!("on {}, picture {i}: the card was lost at its copy ({})", dev.card().name(), e.message()));
+            dev.CreateShaderResourceView(&r, None, slot(start, i));
+            pictures.push(r);
+        }
+        for picture in 0..3u32 {
+            let mut rig = Rig::new(&dev);
+            let mut out: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buffer_of(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut out).unwrap();
+            let out = out.unwrap();
+            let list = &rig.list;
+            let v = list.vtable();
+            (v.SetDescriptorHeaps)(list.as_raw(), 2, [views.as_raw(), samplers.as_raw()].as_ptr());
+            (v.SetComputeRootSignature)(list.as_raw(), root.as_raw());
+            list.SetPipelineState(&pipeline);
+            (v.SetComputeRoot32BitConstants)(list.as_raw(), 0, 2, [picture, 0].as_ptr() as _, 0);
+            (v.SetComputeRootUnorderedAccessView)(list.as_raw(), 1, out.GetGPUVirtualAddress());
+            for _ in 0..8 {
+                (v.Dispatch)(list.as_raw(), 64, 64, 1);
+            }
+            let back = committed(&dev, D3D12_HEAP_TYPE_READBACK, 256);
+            list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &out, 0, 8);
+            let t = std::time::Instant::now();
+            rig.run();
+            let took = t.elapsed();
+            dev.GetDeviceRemovedReason().unwrap_or_else(|e| panic!("on {}, picture {picture}: the card was lost ({}) after {took:?}", dev.card().name(), e.message()));
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(p as *const u32, 2)[1], 8 * 512 * 512, "on {}, picture {picture}: every lane sampled", dev.card().name());
+            assert!(took < std::time::Duration::from_secs(1), "picture {picture}: the card ran the program at once (no queue reset): {took:?}");
+        }
+    }
+}
+
 /// A program's sampling of a reserved texture's unmapped tiles reads zeros, as Direct3D's read
 /// of a NULL tile does, and the card goes on: level 0 of a texture none of whose tiles is mapped
 /// (two by two tiles), and a texture all in its mip tail with the tail unmapped. Each sample

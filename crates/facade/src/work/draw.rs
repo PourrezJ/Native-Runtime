@@ -46,7 +46,7 @@ pub(crate) struct Applied {
 struct Point {
     pipeline: raw::Pipeline,
     layout: raw::PipelineLayout,
-    sets: [raw::DescriptorSet; 3],
+    sets: [raw::DescriptorSet; 4],
     pushed: Option<Vec<Option<Arg>>>,
 }
 
@@ -68,15 +68,20 @@ pub(super) fn end_rendering(card: &vk::Card, r: &mut Recording) {
     }
 }
 
-/// The two sets of the heaps a list has bound (SetDescriptorHeaps): the view heap's and the
-/// sampler heap's, a set of one slot where none of that type is bound.
-fn heap_sets(heaps: &[ID3D12DescriptorHeap]) -> std::result::Result<[raw::DescriptorSet; 2], String> {
+/// The sets of the heaps a list has bound (SetDescriptorHeaps): the view heap's picture set,
+/// the sampler heap's set and the view heap's buffer set, sets of one slot where no heap of
+/// that type is bound.
+fn heap_sets(heaps: &[ID3D12DescriptorHeap]) -> std::result::Result<[raw::DescriptorSet; 3], String> {
     let shared = crate::views::shared()?;
-    let mut sets = [shared.no_views.set, shared.no_samplers.set];
+    let mut sets = [shared.no_views.set, shared.no_samplers.set, shared.no_views.buffers];
     for h in heaps {
         if let Kind::DescriptorHeap { desc, slots, .. } = &h.0.kind {
             if let Some(s) = slots.set() {
-                sets[(desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize] = s.set;
+                if desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
+                    sets[1] = s.set;
+                } else {
+                    (sets[0], sets[2]) = (s.set, s.buffers);
+                }
             }
         }
     }
@@ -303,8 +308,8 @@ unsafe fn bind(card: &vk::Card, r: &mut Recording, compute: bool, p: &Pipeline) 
         unsafe { d.cmd_bind_pipeline(*cb, point, p.raw) };
         at.pipeline = p.raw;
     }
-    let [views, samplers] = heap_sets(&bound.heaps)?;
-    let sets = [views, samplers, p.layout.statics];
+    let [views, samplers, view_buffers] = heap_sets(&bound.heaps)?;
+    let sets = [views, samplers, p.layout.statics, view_buffers];
     let layout_changed = at.layout != p.layout.layout;
     if layout_changed || at.sets != sets {
         unsafe { d.cmd_bind_descriptor_sets(*cb, point, p.layout.layout, crate::pipelines::VIEWS, &sets, &[]) };
@@ -510,7 +515,11 @@ impl List {
                 eprintln!("facade: draw {:?} with {:?}: area {:?}; pipeline colours {:?} depth {:?} samples {}; targets {:?} depth {:?}; viewports {:?}; scissors {:?}; topology {:?}; args {:?}", call_name(&call), pipeline.0.name(), s.area, p.colours, p.depth, p.samples, s.colours, s.depth_format, b.viewports.iter().map(|v| (v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth)).collect::<Vec<_>>(), b.scissors.iter().map(|r| (r.left, r.top, r.right, r.bottom)).collect::<Vec<_>>(), b.topology.map(|t| t.0), b.graphics.args);
             }
             let (d, cb) = (&card.device, r.cb);
-            let crumb = crate::crumbs::begin(card, cb, None, || format!("{} with {:?}: root args {:?}", call_name(&call), pipeline.0.name(), r.bound.graphics.args));
+            let args_at = match call {
+                Draw::Indirect { buffer, offset, .. } => Some((buffer, offset)),
+                _ => None,
+            };
+            let crumb = crate::crumbs::begin(card, cb, args_at, || format!("{} with {:?}: root args {:?}", call_name(&call), pipeline.0.name(), r.bound.graphics.args));
             unsafe {
                 match call {
                     Draw::Plain { vertices, instances, first_vertex, first_instance } => d.cmd_draw(cb, vertices, instances, first_vertex, first_instance),

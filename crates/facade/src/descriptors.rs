@@ -100,13 +100,14 @@ pub(crate) struct Slots {
 /// constant-buffer view names an address, whose buffer may change, and is made at each copy);
 /// a kept view is used only while its resource lives (its Vulkan views live as long), checked
 /// at each use, else it is made as before (and what it cannot make said as before).
+#[derive(Default)]
 pub(crate) struct Made([AtomicU64; 4]);
 
 impl Made {
     fn clear(&self) {
         self.0[0].store(0, Ordering::Release);
     }
-    fn set(&self, d: &crate::views::Descriptor) {
+    pub(crate) fn set(&self, d: &crate::views::Descriptor) {
         use crate::views::Descriptor as D;
         use vk::ash::vk::Handle;
         let (kind, ty, a, b, c) = match *d {
@@ -122,7 +123,7 @@ impl Made {
         self.0[3].store(c, Ordering::Relaxed);
         self.0[0].store(kind | (ty.as_raw() as u32 as u64) << 8, Ordering::Release);
     }
-    fn get(&self) -> Option<crate::views::Descriptor> {
+    pub(crate) fn get(&self) -> Option<crate::views::Descriptor> {
         use crate::views::Descriptor as D;
         use vk::ash::vk::{self as raw, Handle};
         let w = self.0[0].load(Ordering::Acquire);
@@ -333,7 +334,7 @@ pub(crate) fn copy(count: u32, to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_
             let slot = unsafe { &*(to.ptr as *const Slot).add(i) };
             if let Some(d) = dst.made(d0 + i).get() {
                 if let Some(_held) = alive(slot) {
-                    if set.write_made(d0 as u32 + i as u32, d) {
+                    if set.write_made(d0 as u32 + i as u32, d, crate::views::WRITTEN_KEPT) {
                         show(slot, dst.base, (d0 + i) as u32);
                     }
                     continue;
@@ -435,6 +436,118 @@ pub(crate) fn stale_said() -> String {
     format!("{views} shader-visible slots name a resource that is gone: {nulled} made null at its release, {kept} still with the descriptor made of it{}", if examples.is_empty() { String::new() } else { format!(" (e.g. {})", examples.join(", ")) })
 }
 
+/// Diag `ONYX_SLOT_LOG=1`, at a loss: for each fault address, the shader-visible slots whose
+/// Vulkan descriptor (as last written) reads a card range holding it; the slots whose
+/// descriptor names an object that is gone, by kind; and the resource whose picture or buffer
+/// holds the address. In lines.
+pub(crate) fn census(faults: &[u64]) -> Vec<String> {
+    use crate::views::Descriptor as D;
+    use vk::ash::vk::Handle;
+    let mut out = Vec::new();
+    let buffers = crate::card::buffer_ranges();
+    let texels = crate::views::texel_ranges();
+    let pictures = crate::views::view_images();
+    let bound = vk::bindings::bound_ranges();
+    let mut images: HashMap<u64, Vec<(u64, u64, f64)>> = HashMap::new();
+    for (s, e, ty, h, ago) in &bound {
+        if *ty == vk::ash::vk::ObjectType::IMAGE {
+            images.entry(*h).or_default().push((*s, *e, *ago));
+        }
+    }
+    const LOW48: u64 = (1 << 48) - 1;
+    let now = crate::views::run_ms();
+    // A descriptor's card range(s), or None: its object is gone.
+    let range = |d: &D| -> Option<Vec<(u64, u64)>> {
+        match *d {
+            D::Buffer(_, b, off, len) => buffers.get(&b.as_raw()).map(|&(s, e)| vec![((s + off) & LOW48, ((s + off + len).min(e)) & LOW48)]),
+            D::Texel(_, v) => texels.get(&v.as_raw()).and_then(|&(b, off, len)| buffers.get(&b).map(|&(s, e)| vec![((s + off) & LOW48, ((s + off + len).min(e)) & LOW48)])),
+            D::Image(_, v) => pictures.get(&v.as_raw()).map(|i| images.get(i).map(|l| l.iter().map(|r| (r.0, r.1)).collect()).unwrap_or_default()),
+            D::Sampler(_) | D::Null(_) => Some(Vec::new()),
+        }
+    };
+    let how = |w: u64| match (w & 0xff) as u8 {
+        crate::views::WRITTEN_MADE => "made",
+        crate::views::WRITTEN_KEPT => "kept",
+        crate::views::WRITTEN_NULL_AT_RELEASE => "null at release",
+        _ => "?",
+    };
+    let h = heaps().read().unwrap_or_else(|e| e.into_inner());
+    let mut gone: BTreeMap<String, (u64, Vec<String>, Vec<u64>)> = BTreeMap::new();
+    let mut over: Vec<Vec<String>> = vec![Vec::new(); faults.len()];
+    let mut logged = 0u64;
+    for (&base, (_, _, set, _)) in h.iter() {
+        let Some(set) = set else { continue };
+        let Some(log) = &set.log else { continue };
+        for (i, cell) in log.cells.iter().enumerate() {
+            let Some(d) = cell.get() else { continue };
+            logged += 1;
+            let w = log.when[i].load(Ordering::Relaxed);
+            let said = || {
+                let rec = unsafe { ((base + i * STEP) as *const Slot).read() };
+                let view = match d {
+                    D::Image(_, v) => Some(v.as_raw()),
+                    D::Texel(_, v) => Some(v.as_raw()),
+                    _ => None,
+                };
+                let gone = view.and_then(crate::views::destroyed_at).map_or(String::new(), |t| format!(", its view destroyed {} ms ago", now.saturating_sub(t)));
+                format!("heap {base:#x} slot {i}: {d:?} written {} ms ago ({}){gone}; the record: kind {} resource {} ({})", now.saturating_sub(w >> 8), how(w), rec.kind, rec.resource(), if rec.resource() == 0 { "none" } else if resources().read().unwrap_or_else(|e| e.into_inner()).contains_key(&rec.resource()) { "live" } else { "gone" })
+            };
+            match range(&d) {
+                None => {
+                    let kind = format!("{:?}", match d {
+                        D::Buffer(t, ..) | D::Texel(t, _) | D::Image(t, _) | D::Null(t) => t,
+                        D::Sampler(_) => vk::ash::vk::DescriptorType::SAMPLER,
+                    });
+                    let g = gone.entry(kind).or_default();
+                    g.0 += 1;
+                    // The oldest written kept (they name what went before the loss began).
+                    let age = now.saturating_sub(w >> 8);
+                    if g.1.len() < 6 || g.2.iter().any(|&a| a < age) {
+                        if g.1.len() == 6 {
+                            let k = (0..6).min_by_key(|&k| g.2[k]).unwrap();
+                            g.1.remove(k);
+                            g.2.remove(k);
+                        }
+                        g.1.push(said());
+                        g.2.push(age);
+                    }
+                }
+                Some(rs) => {
+                    for (k, &f) in faults.iter().enumerate() {
+                        let a = f & LOW48;
+                        if rs.iter().any(|&(s, e)| s <= a && a < e) && over[k].len() < 24 {
+                            over[k].push(said());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drop(h);
+    out.push(format!("slot census: {logged} slots logged; descriptors naming an object that is gone: {}", if gone.is_empty() { "none".to_string() } else { gone.iter().map(|(k, (n, ex, _))| format!("{k} {n} (the oldest written: {})", ex.join(", "))).collect::<Vec<_>>().join("; ") }));
+    for (k, &f) in faults.iter().enumerate() {
+        out.push(format!("slot census: fault at {f:#x}: {} slots read a range holding it{}", over[k].len(), if over[k].is_empty() { String::new() } else { format!(": {}", over[k].join("; ")) }));
+        out.push(format!("slot census: the driver's binds over the fault's page: {}", vk::bindings::history(f & !0xfff, 0x1000, 24)));
+        // The resource whose picture holds it.
+        let a = f & LOW48;
+        let holders: Vec<u64> = images.iter().filter(|(_, l)| l.iter().any(|r| r.0 <= a && a < r.1)).map(|(h, _)| *h).collect();
+        let numbers: Vec<u64> = resources().read().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+        for n in numbers {
+            let Some(r) = resource(n) else { continue };
+            let Some(t) = r.texture() else { continue };
+            if !holders.contains(&t.image().as_raw()) {
+                continue;
+            }
+            let d = t.desc();
+            let shown = shown_at(n).as_ref().and_then(|m| m.get(&n).map(|s| s.len())).unwrap_or(0);
+            let tiles = t.sparse().map(|s| format!("reserved: {} tiles, tail {:?}, packed levels {}, mapped now {:?}", s.tiling.total, s.tiling.tail.map(|x| (x.start, x.tiles)), s.tiling.packed_levels, s.mapped_tiles(16))).unwrap_or_else(|| "placed or committed".into());
+            out.push(format!("slot census: the fault's picture is resource {n}: {}x{}x{} levels {} format {} flags {:#x}, {tiles}; shown in {shown} slots; ranges {:?}", d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, images.get(&t.image().as_raw())));
+        }
+    }
+    out.push(format!("slot census: heap memory freed by a tile's new mapping as the call was made, before the card ran it: {}", crate::card::TILE_MEMORY_LAST_HELD.load(Ordering::Relaxed)));
+    out
+}
+
 // ---- Where each resource's views are shown. ----
 
 /// By resource number, the shader-visible slots (heap's first address, index) whose Vulkan
@@ -486,7 +599,7 @@ fn unshow(number: u64) {
         null.data[..8].copy_from_slice(&0u64.to_le_bytes());
         if let Ok(Some(d)) = crate::views::descriptor(&null) {
             heap.made(index as usize).set(&d);
-            if set.write_made(index, d) {
+            if set.write_made(index, d, crate::views::WRITTEN_NULL_AT_RELEASE) {
                 MADE_NULL_AT_RELEASE.fetch_add(1, Ordering::Relaxed);
             }
         }

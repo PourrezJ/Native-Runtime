@@ -190,6 +190,9 @@ struct Done {
     tickets: Vec<u64>,
     /// Its place in the order fences are waited for (`Engine::send_done`).
     seq: u64,
+    /// When it was given to the card, and how many command buffers it holds.
+    at: std::time::Instant,
+    lists: usize,
 }
 
 pub(crate) struct Engine {
@@ -235,6 +238,11 @@ pub(crate) fn engine() -> Result<&'static Engine> {
 /// then what was to follow it.
 fn waiter(rx: Receiver<Done>) {
     let Ok(e) = engine() else { return };
+    // How long each submission ran on the card: from when it was given (or the one before it
+    // was done, if later) to its fence; the longest of each five seconds said, and any of a
+    // second or more (the kernel resets a queue whose one submission runs past its timeout).
+    let mut last_done = std::time::Instant::now();
+    let (mut longest, mut longest_lists, mut since) = (std::time::Duration::ZERO, 0usize, std::time::Instant::now());
     for d in rx {
         // The card signals the fence when all work submitted before it is done. A card that
         // is lost signals nothing more: that is said, and what waits is let go, since no
@@ -248,6 +256,21 @@ fn waiter(rx: Receiver<Done>) {
                     break;
                 }
             }
+        }
+        let now = std::time::Instant::now();
+        let ran = now.duration_since(d.at.max(last_done));
+        last_done = now;
+        if ran > longest {
+            (longest, longest_lists) = (ran, d.lists);
+        }
+        if ran >= std::time::Duration::from_secs(1) {
+            eprintln!("facade: a submission of {} command buffers ran {:.0} ms on the card", d.lists, ran.as_secs_f64() * 1000.0);
+        }
+        if since.elapsed() >= std::time::Duration::from_secs(5) {
+            if longest >= std::time::Duration::from_millis(100) {
+                eprintln!("facade: the longest submission of the last {:.0} s ran {:.0} ms on the card ({longest_lists} command buffers)", since.elapsed().as_secs_f64(), longest.as_secs_f64() * 1000.0);
+            }
+            (longest, since) = (std::time::Duration::ZERO, std::time::Instant::now());
         }
         unsafe { e.card.device.destroy_fence(d.fence, None) };
         if !d.scratch.is_empty() {
@@ -340,12 +363,18 @@ impl Engine {
         let mut r = locked(&self.removed);
         if r.is_none() {
             // The card's own word on its loss, where it can give one (VK_EXT_device_fault).
-            let why = match self.card.fault() {
+            let fault = self.card.fault();
+            let why = match &fault {
                 Some((f, at)) => format!("{why}; the card says: {f}{}", at.iter().flat_map(|a| vk::bindings::readings(*a)).map(|(how, a)| format!("; of our buffers, read {how}: {}", crate::card::holder_of(a | if a >> 47 & 1 == 1 { 0xffff << 48 } else { 0 }))).collect::<String>()),
                 None => format!("{why}; the card says nothing of why (no VK_EXT_device_fault)"),
             };
             eprintln!("facade: the card takes no more work: {why}");
             eprintln!("facade: at the loss, {}", crate::descriptors::stale_said());
+            if crate::views::slot_log_on() {
+                for line in crate::descriptors::census(fault.as_ref().map_or(&[][..], |f| &f.1[..])) {
+                    eprintln!("facade: at the loss, {line}");
+                }
+            }
             for line in crate::crumbs::in_flight(&self.card, 48).unwrap_or_default() {
                 eprintln!("facade: in flight at the loss: {line}");
             }
@@ -458,7 +487,7 @@ impl Engine {
         }
         self.first_made.store(number, Ordering::Relaxed);
         drop(firsts);
-        let _ = self.send_done(Done { fence: own, signals: Vec::new(), scratch: vec![cb], first: number, tickets: Vec::new(), seq: 0 });
+        let _ = self.send_done(Done { fence: own, signals: Vec::new(), scratch: vec![cb], first: number, tickets: Vec::new(), seq: 0, at: std::time::Instant::now(), lists: 1 });
     }
 
     /// A ticket for an ExecuteCommandLists: running from now until the card has done its lists.
@@ -770,7 +799,8 @@ impl Queue {
                                     for (fence, value) in &batch.signals {
                                         fence.fence().promised(*value);
                                     }
-                                    let _ = e.send_done(Done { fence: f, signals: batch.signals, scratch: Vec::new(), first: 0, tickets: batch.tickets, seq: 0 });
+                                    let lists = batch.lists.len();
+                                    let _ = e.send_done(Done { fence: f, signals: batch.signals, scratch: Vec::new(), first: 0, tickets: batch.tickets, seq: 0, at: std::time::Instant::now(), lists });
                                 }
                                 Err(err) => e.lost(format!("vk: a fence: {err:?}")),
                             }

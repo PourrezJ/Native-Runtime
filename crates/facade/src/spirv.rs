@@ -12,8 +12,8 @@
 //!
 //! (In set 2 every binding is a kind of view: textures and typed buffers by shape and element,
 //! raw and constant buffers, R32_UINT storage images at 112 + shape and R64_UINT storage images
-//! at 128 + shape for texture atomics; all of them are the one mutable binding of the view
-//! heap's set here, `crate::views`.)
+//! at 128 + shape for texture atomics; here the pictures among them read the view heap's
+//! picture set and the rest its buffer set, `crate::views`, by the variable's type: `Var::picture`.)
 //!
 //! What this module does to a program (each change is a literal rewritten, or a decoration,
 //! capability or extension added): every resource variable is moved to the place the
@@ -43,6 +43,13 @@ const OP_MEMBER_DECORATE: u32 = 72;
 const OP_DECORATION_GROUP: u32 = 73;
 const OP_VARIABLE: u32 = 59;
 const OP_TYPE_POINTER: u32 = 32;
+const OP_TYPE_IMAGE: u32 = 25;
+const OP_TYPE_SAMPLER: u32 = 26;
+const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
+const OP_TYPE_ARRAY: u32 = 28;
+const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
+/// OpTypeImage's dimension of a typed buffer.
+const DIM_BUFFER: u32 = 5;
 const OP_FUNCTION: u32 = 54;
 
 pub(crate) const DEC_BUILTIN: u32 = 11;
@@ -105,6 +112,10 @@ pub(crate) struct Var {
     pub component: Option<Literal>,
     pub builtin: bool,
     pub per_primitive: bool,
+    /// A picture (an image of any dimension but Buffer, or an array of them) or a sampler: read
+    /// through a view heap's picture binding (`crate::views`); anything else of the view heap
+    /// (buffers, typed buffers) through its buffer binding.
+    pub picture: bool,
 }
 
 impl Var {
@@ -167,6 +178,10 @@ impl Module {
         let mut vars: Vec<Var> = Vec::new();
         let mut names = std::collections::HashMap::new();
         let mut decorations: Vec<(u32, u32, Option<Literal>)> = Vec::new();
+        // Types read as pictures (images not of dimension Buffer, samplers, arrays and pointers
+        // of them), by result id; and each variable's pointer type.
+        let mut pictures = std::collections::HashSet::new();
+        let mut types: Vec<(u32, u32)> = Vec::new();
         let mut stage = None;
         let (mut capabilities, mut extensions) = (Vec::new(), Vec::new());
         let (mut after_capabilities, mut after_extensions, mut after_decorations, mut first_type) = (5, 0, 0, 0);
@@ -195,7 +210,22 @@ impl Module {
                     after_decorations = i + count;
                 }
                 OP_MEMBER_DECORATE | OP_DECORATION_GROUP => after_decorations = i + count,
-                OP_VARIABLE if w.len() >= 3 => vars.push(Var { id: w[1], class: w[2], ..Default::default() }),
+                OP_VARIABLE if w.len() >= 3 => {
+                    types.push((w[1], w[0]));
+                    vars.push(Var { id: w[1], class: w[2], ..Default::default() })
+                }
+                OP_TYPE_IMAGE if w.len() >= 3 && w[2] != DIM_BUFFER => {
+                    pictures.insert(w[0]);
+                }
+                OP_TYPE_SAMPLER | OP_TYPE_SAMPLED_IMAGE if !w.is_empty() => {
+                    pictures.insert(w[0]);
+                }
+                OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY if w.len() >= 2 && pictures.contains(&w[1]) => {
+                    pictures.insert(w[0]);
+                }
+                OP_TYPE_POINTER if w.len() >= 3 && pictures.contains(&w[2]) => {
+                    pictures.insert(w[0]);
+                }
                 OP_FUNCTION => break,
                 _ => {}
             }
@@ -207,6 +237,7 @@ impl Module {
         let stage = stage.ok_or("no entry point")?;
         for v in &mut vars {
             v.name = names.get(&v.id).cloned();
+            v.picture = types.iter().any(|&(id, ty)| id == v.id && pictures.contains(&ty));
             for &(target, dec, lit) in decorations.iter().filter(|d| d.0 == v.id) {
                 let _ = target;
                 match dec {
@@ -423,5 +454,41 @@ mod tests {
         assert_eq!(at(ids[2]), (6, Some(0), true), "COLOR0 per primitive");
         assert!(again.capabilities.contains(&CAP_MESH_SHADING) && again.extensions.iter().any(|e| e == "SPV_EXT_mesh_shader"));
         assert!(!is_spirv(b"DXBC0123456789abcdef") && Module::read(b"nope").is_err());
+    }
+
+    /// The view heap's variables are told apart by type: pictures (images of any dimension but
+    /// Buffer, arrays of them) from buffers (blocks, typed buffers), whose variables read the
+    /// heap's two sets (`crate::views::HeapSet`).
+    #[test]
+    fn a_heap_variable_is_a_picture_by_its_type() {
+        let mut a = Asm::new();
+        let main = a.id();
+        let (float, uint, img2d, imgbuf, rt_img, rt_buf, rt_u, blk, rt_blk) = (a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id());
+        let (p_img, p_buf, p_blk, v_img, v_buf, v_blk) = (a.id(), a.id(), a.id(), a.id(), a.id(), a.id());
+        a.op(OP_CAPABILITY, &[1]);
+        a.op(14, &[0, 1]);
+        a.op_str(OP_ENTRY_POINT, &[5, main], "main", &[]);
+        for (v, b) in [(v_img, 2), (v_buf, 9), (v_blk, 96)] {
+            a.op(OP_DECORATE, &[v, DEC_SET, 2]);
+            a.op(OP_DECORATE, &[v, DEC_BINDING, b]);
+        }
+        a.op(22, &[float, 32]);
+        a.op(21, &[uint, 32, 0]);
+        a.op(OP_TYPE_IMAGE, &[img2d, float, 1, 0, 0, 0, 1, 0]);
+        a.op(OP_TYPE_IMAGE, &[imgbuf, uint, DIM_BUFFER, 0, 0, 0, 1, 0]);
+        a.op(OP_TYPE_RUNTIME_ARRAY, &[rt_img, img2d]);
+        a.op(OP_TYPE_RUNTIME_ARRAY, &[rt_buf, imgbuf]);
+        a.op(OP_TYPE_RUNTIME_ARRAY, &[rt_u, uint]);
+        a.op(30, &[blk, rt_u]);
+        a.op(OP_TYPE_RUNTIME_ARRAY, &[rt_blk, blk]);
+        a.op(OP_TYPE_POINTER, &[p_img, 0, rt_img]);
+        a.op(OP_TYPE_POINTER, &[p_buf, 0, rt_buf]);
+        a.op(OP_TYPE_POINTER, &[p_blk, 12, rt_blk]);
+        a.op(OP_VARIABLE, &[p_img, v_img, 0]);
+        a.op(OP_VARIABLE, &[p_buf, v_buf, 0]);
+        a.op(OP_VARIABLE, &[p_blk, v_blk, 12]);
+        let m = Module::read(&a.bytes()).unwrap();
+        let picture = |id: u32| m.vars.iter().find(|v| v.id == id).unwrap().picture;
+        assert_eq!((picture(v_img), picture(v_buf), picture(v_blk)), (true, false, false));
     }
 }

@@ -135,6 +135,35 @@ pub(crate) unsafe extern "system" fn reported(_severity: vk::DebugUtilsMessageSe
     vk::FALSE
 }
 
+/// Diagnostics: every live bound range, as (start, one past its end, object type, handle,
+/// seconds since it was bound), addresses on their low 48 bits.
+pub fn bound_ranges() -> Vec<(u64, u64, vk::ObjectType, u64, f64)> {
+    match &*RECORD.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(r) => r.bound.iter().flat_map(|(&s, l)| l.iter().map(move |b| (s, b.0, b.1, b.2, b.3.elapsed().as_secs_f64()))).collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Diagnostics: every bind and unbind kept that overlaps `[address, address + len)`, oldest
+/// first, in words (at most `most`, the latest).
+pub fn history(address: u64, len: u64, most: usize) -> String {
+    let (a, e) = (address & LOW48, (address & LOW48) + len);
+    let g = RECORD.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(r) = &*g else { return "the driver reported no address bindings".into() };
+    let mut all: Vec<(f64, String)> = Vec::new();
+    for (&s, l) in r.bound.range(..e) {
+        for b in l.iter().filter(|b| b.0 > a) {
+            all.push((b.3.elapsed().as_secs_f64(), format!("bound {:?} {:#x} at {s:#x}..{:#x} {:.3} s ago (live)", b.1, b.2, b.0, b.3.elapsed().as_secs_f64())));
+        }
+    }
+    for u in r.unbound.iter().filter(|u| u.0 < e && u.1 > a) {
+        all.push((u.4.elapsed().as_secs_f64(), format!("unbound {:?} {:#x} at {:#x}..{:#x} {:.3} s ago", u.2, u.3, u.0, u.1, u.4.elapsed().as_secs_f64())));
+    }
+    all.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal));
+    let skip = all.len().saturating_sub(most);
+    format!("{} events over {a:#x}..{e:#x} (the last {}): {}", all.len(), all.len() - skip, all[skip..].iter().map(|x| x.1.as_str()).collect::<Vec<_>>().join("; "))
+}
+
 /// The binds and unbinds the driver has reported so far (None: no report came).
 pub fn counts() -> Option<(u64, u64)> {
     RECORD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| (r.binds, r.unbinds))

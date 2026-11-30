@@ -16,10 +16,14 @@
 //!   buffer at the address set). A descriptor table has no binding: the contract's programs
 //!   reach the heaps directly, and a program that would read a table finds nothing to bind
 //!   (its pipeline is refused, by name).
-//! - set 1 (`VIEWS`): the view heap's set (`crate::views`), shared by every layout.
+//! - set 1 (`VIEWS`): the view heap's picture set (`crate::views`), shared by every layout:
+//!   what a program's picture variables of the heap read.
 //! - set 2 (`SAMPLERS`): the sampler heap's set, likewise.
 //! - set 3 (`STATICS`): the static samplers, binding `k` the signature's `k`th, immutable: the
 //!   layout's own set, made with it and bound with every draw.
+//! - set 4 (`BUFFER_VIEWS`): the view heap's buffer set, what its buffer variables (plain and
+//!   typed) read: the same slots, so that a read of a slot through the other kind than its
+//!   view's reads the null descriptor (`crate::views::HeapSet`).
 //!
 //! **Graphics pipelines** use dynamic rendering (the colour and depth formats are the
 //! pipeline's, no render pass object) and, as dynamic state, what Direct3D sets on the list:
@@ -51,6 +55,7 @@ pub(crate) const PUSH: u32 = 0;
 pub(crate) const VIEWS: u32 = 1;
 pub(crate) const SAMPLERS: u32 = 2;
 pub(crate) const STATICS: u32 = 3;
+pub(crate) const BUFFER_VIEWS: u32 = 4;
 
 /// What a root parameter is, for the push set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,7 +175,7 @@ impl RootLayout {
                     return Err(format!("vk: a root signature's static samplers' set: {e:?}"));
                 }
             };
-            let sets = [push_layout, shared.views, shared.samplers, statics_layout];
+            let sets = [push_layout, shared.views, shared.samplers, statics_layout, shared.view_buffers];
             let layout = match d.create_pipeline_layout(&raw::PipelineLayoutCreateInfo::default().set_layouts(&sets), None) {
                 Ok(l) => l,
                 Err(e) => {
@@ -231,7 +236,7 @@ fn fit(m: &mut Module, layout: &RootLayout) -> Result<(), String> {
                 let views = || layout.params.iter().filter(|p| matches!(p.kind, ParamKind::Cbv | ParamKind::Srv | ParamKind::Uav) && p.register == i && p.space == 1 && sees(p.visibility, stage));
                 views().find(|p| want.is_none_or(|w| p.kind == w) && (want.is_some() || p.kind != ParamKind::Cbv)).or_else(|| views().next()).map(|p| (PUSH, p.index))
             }
-            (2, _) => Some((VIEWS, 0)),
+            (2, _) => Some((if v.picture { VIEWS } else { BUFFER_VIEWS }, 0)),
             (3, _) => Some((SAMPLERS, 0)),
             _ => None,
         };

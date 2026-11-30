@@ -183,8 +183,56 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
     if VIEWS.set(v).is_err() {
         host::stop!("gfx: a second placed view heap (the first kept: the second's handles reach no view)", ());
     }
+    #[cfg(target_os = "linux")]
+    twin_check_start();
     host::log!("gfx: the game's view table at {base:#x}, {slots} slots, beside a host heap of {}", host_slots());
     Ok(VIEWS.get().unwrap())
+}
+
+/// Diag `ONYX_TWIN_CHECK=1` (Linux, where a descriptor handle is the address of the facade's
+/// record of the slot: its kind byte first, its resource's number at byte 4, a view's
+/// description from byte 20, its dimension at byte 24): once a second, every game slot's raw-read entry (the slot table's twin run, the
+/// host slot a raw read of that game slot reads) is looked at, and the entries naming a host slot
+/// whose view is a texture are counted and the first few said: a raw read there takes a
+/// texture's descriptor for a buffer's.
+#[cfg(target_os = "linux")]
+fn twin_check_start() {
+    if std::env::var("ONYX_TWIN_CHECK").as_deref() != Ok("1") {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("gfx: twin check".into()).spawn(|| {
+        let mut last = 0u64;
+        loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let Some(v) = get() else { continue };
+        let null = v.null_raw.get().copied();
+        let (mut tex, mut checked, mut ex) = (0u64, 0u64, Vec::new());
+        for g in 0..v.slots.min(1 << 21) {
+            let Some((remap, twin)) = crate::engine::slot_entries(g) else { break };
+            if Some(twin) == null || twin >= host_slots() {
+                continue;
+            }
+            checked += 1;
+            let at = v.host_cpu + twin as usize * v.incr;
+            let (kind, described, resource, dim) = unsafe { (*(at as *const u8), *((at + 1) as *const u8), std::ptr::read_unaligned((at + 4) as *const u64), *((at + 24) as *const i32)) };
+            // A null view (no resource) reads zeros as any kind: not counted.
+            let texture = matches!(kind, 3 | 4) && resource != 0 && (described == 0 || dim != 1);
+            if texture {
+                tex += 1;
+                let by = v.by[twin as usize].load(Relaxed);
+                let when = v.when[twin as usize].load(Relaxed);
+                ex.push((when, format!("game slot {g}: remap {remap}, twin {twin} (kind {kind}, dimension {dim}; holds game slot {}'s view, written at present {}; facts {:?}; the remap slot's twin {})", by as i64 - 1, when as i64 - 1, v.host_facts(twin), v.twins.get(remap as usize).map_or(0, |t| t.load(Relaxed)) as i64 - 1)));
+            }
+        }
+        if tex > 0 && tex != last {
+            // The latest written first.
+            ex.sort_by(|a, b| b.0.cmp(&a.0));
+            let zero_facts = ex.iter().filter(|e| e.1.contains("facts [0, 0, 0, 0, 0, 0, 0, 0]")).count();
+            host::log!("gfx: twin check at present {}: {tex} of {checked} raw-read entries name a host slot holding a texture view ({zero_facts} of them with no facts at their host slot); the latest written: {}", presents_now(), ex.iter().take(8).map(|e| e.1.as_str()).collect::<Vec<_>>().join("; "));
+        }
+        last = tex;
+        }
+    });
 }
 
 /// The game's ring chunk in slots (X-715): tables are cut inside one, and a chunk is used again

@@ -187,6 +187,7 @@ fn tables_said(st: &ListState, layout: &Layout) {
 /// (lane I2) `ONYX_WATCH_PROGRAM` (watch.rs): a watched program's table entries (title address
 /// and bytes of each view its bind file says it reads) and root constants, kept at every use.
 fn watch(st: &ListState, layout: &Layout) {
+    watch_entry(st, layout);
     if crate::watch::keys().is_empty() {
         return;
     }
@@ -202,6 +203,41 @@ fn watch(st: &ListState, layout: &Layout) {
             })
             .collect();
         crate::watch::keep(&b.key, st.program, entries, st.consts.clone(), st.list);
+    }
+}
+
+/// Diag `ONYX_WATCH_ENTRY=<program key>:<title parameter>:<entry's byte offset>:<byte read>`
+/// (diag builds): at every draw or dispatch of the program, the word a raw read of that table
+/// entry finds at that byte as the processor sees the title's memory, with the entry's slot-table
+/// entries (its host slot and the raw-read one) and facts; said for the first draws that find 0
+/// and every 2,000th draw. A program whose loop runs to a count it reads there runs 2^32 times
+/// when it reads 0.
+fn watch_entry(st: &ListState, layout: &Layout) {
+    static W: OnceLock<Option<(String, u32, usize, usize)>> = OnceLock::new();
+    let Some((key, param, entry, byte)) = W.get_or_init(|| {
+        let v = std::env::var("ONYX_WATCH_ENTRY").ok()?;
+        let p: Vec<&str> = v.split(':').collect();
+        Some((p.first()?.to_ascii_lowercase(), p.get(1)?.parse().ok()?, p.get(2)?.parse().ok()?, p.get(3)?.parse().ok()?))
+    }) else { return };
+    if !layout.binds.iter().any(|b| &b.key == key) {
+        return;
+    }
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static ZEROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Some(t) = get(&st.tables, *param) else {
+        return host::log!("gfx: watched entry: pipeline {}: table {param} unbound", st.program);
+    };
+    let game = t as usize + entry;
+    let va = crate::views::address(game);
+    let f = crate::views::facts(game);
+    let slot = crate::views::get().and_then(|v| v.game_slot(game));
+    let entries = slot.and_then(super::slot_entries);
+    let word = (va != 0 && crate::readable(va as usize + byte, 4)).then(|| unsafe { std::ptr::read_unaligned((va as usize + byte) as *const u32) });
+    let zero = word.is_none_or(|w| w == 0);
+    let z = if zero { ZEROS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 } else { ZEROS.load(std::sync::atomic::Ordering::Relaxed) };
+    if (zero && z <= 40) || n % 2000 == 0 {
+        host::log!("gfx: watched entry: draw {n} (zeros so far {z}), pipeline {}, list {:#x}: table {param} at {t:#x}, entry +{entry} = game {game:#x} (slot {slot:?}, host and raw-read slots {entries:?}), title address {va:#x}, facts {f:?}, word at +{byte}: {word:?}; gfx wrote a view there: {:?}, made over {:#x}, view dimension {:?}", st.program, st.list, crate::views::written(game), crate::views::owner(game), crate::views::dim(game));
     }
 }
 
