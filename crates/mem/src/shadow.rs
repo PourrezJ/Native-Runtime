@@ -1,12 +1,14 @@
 //! The write-only pool's card home, kept in card memory where only the card works on it
-//! (`ONYX_MEM_SHADOW`; Linux, with the pool in PC memory, `card::in_pc`).
+//! (`ONYX_MEM_SHADOW`, `written` by default wherever the pool is in PC memory, `card::in_pc`:
+//! Linux; `0` off).
 //!
 //! With the pool in PC memory the card reads and writes the game's own pages over the bus: its
 //! indirect argument records (GPU-written culling output, exe: X-452), and the buffers its shaders
 //! write and read back (culling lists, counters, skinning and simulation outputs). Measured on the
-//! full scene (runs y-b0 against y-w1): with those ranges in card memory the passes that read them
-//! run 3 to 20 times faster (hair strands 2.06 -> 0.17 ms a frame, the skinned shadow draws 3.37 ->
-//! 0.11). Here the pool's home is one reserved buffer of the pool's size instead of a buffer over
+//! full scene (runs y-b0, y-b1 against y-w4): with those ranges in card memory the passes that read
+//! them run 3 to 25 times faster (hair strands 1.98 -> 0.18 ms a frame, their previous positions
+//! 0.76 -> 0.03, their constraints 0.39 -> 0.11, the light proxies 0.31 -> 0.05) and the frame's
+//! pass union falls from 46.3 to 41.9 ms at the same memory clock. Here the pool's home is one reserved buffer of the pool's size instead of a buffer over
 //! the opened PC memory: each 64 KiB tile is mapped either to the game's own pages (the opened
 //! heap, tile for tile: what the card read before) or to a tile of card memory. Every view, bind
 //! and copy resolves to the same buffer and offset either way, so a tile moves under all of them
@@ -21,14 +23,14 @@
 //!
 //! One copy of the bytes at a time. A moved tile's bytes are the card's; the processor's pages
 //! there are made inaccessible. The processor's first touch of one (a read of what the card wrote,
-//! or a write) faults, and the tile comes back before the access goes on: no submission is let
-//! through meanwhile, the card finishes all work given before (`drain`), the card's bytes are
-//! written into the game's pages, the tile is mapped onto them again and their protection given
-//! back. Such a tile is the processor's from then on and never moves again. So the processor reads
+//! or a write) faults, and the tile comes back before the access goes on: the card copies its
+//! tile into the game's pages after all work given before and maps the tile onto them again
+//! before anything given later (one step on its queue, `copy_then_map_tile`), and the pages'
+//! protection is given back. Such a tile is the processor's from then on and never moves again. So the processor reads
 //! what the card wrote and the card reads what the processor wrote, as on the console; the price
-//! is one card drain per tile the processor touches (a measured count: `BACK`), none per frame
-//! once the scene is steady. The pages are read and written behind their protection through their
-//! memory file (`win::memory::read_behind`), never through the game's mapping. A tile moves
+//! is one card wait per tile the processor touches (a measured count: `BACK`), none per frame
+//! once the scene is steady. A move reads the pages behind their protection through their memory file
+//! (`win::memory::read_behind`), never through the game's mapping. A tile moves
 //! within a submission's step (facade's `before_submission`), the card drained first, so the
 //! game's pages then hold what the card and the processor last wrote.
 //!
@@ -55,6 +57,7 @@ pub enum Why {
 }
 
 /// The switch's level: 0 off, 1 the reserved buffer alone, 2 `args`, 3 `written`, 4 `all`.
+/// Unset: `written` wherever the pool is in PC memory (the default on Linux); `0` turns it off.
 pub(crate) fn level() -> u8 {
     #[cfg(test)]
     if TEST_LEVEL.load(Ordering::Relaxed) > 0 {
@@ -62,14 +65,17 @@ pub(crate) fn level() -> u8 {
     }
     static L: OnceLock<u8> = OnceLock::new();
     *L.get_or_init(|| {
+        let usable = cfg!(not(windows)) && crate::card::in_pc();
         let l = match std::env::var("ONYX_MEM_SHADOW").as_deref() {
+            Ok("0") => 0,
             Ok("1") => 1,
             Ok("args") => 2,
             Ok("written") => 3,
             Ok("all") => 4,
+            _ if usable => 3,
             _ => 0,
         };
-        if l > 0 && !(cfg!(not(windows)) && crate::card::in_pc()) {
+        if l > 0 && !usable {
             host::log!("mem: ONYX_MEM_SHADOW set but the pool is not in PC memory: off");
             return 0;
         }
@@ -105,6 +111,8 @@ struct Shadow {
     size: usize,
     home: ID3D12Resource,
     opened: ID3D12Heap,
+    /// A buffer over the opened heap: the game's pages as the card writes them back.
+    pc: ID3D12Resource,
     /// Per tile: 0 on the game's pages, else 1 + slab * SLAB_TILES + index; and the protection
     /// its pages had before the move.
     slot: Vec<(u32, u32)>,
@@ -195,9 +203,13 @@ fn make(base: usize, size: usize, dev: &ID3D12Device3) -> Result<Shadow, String>
     let mut r: Option<ID3D12Resource> = None;
     unsafe { dev.cast::<ID3D12Device>().map_err(|e| e.to_string())?.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.map_err(|e| format!("a reserved buffer: {e}"))?;
     let home = r.ok_or("no reserved buffer")?;
+    let pc_desc = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..desc };
+    let mut p: Option<ID3D12Resource> = None;
+    unsafe { dev.cast::<ID3D12Device>().map_err(|e| e.to_string())?.CreatePlacedResource(&opened, 0, &pc_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut p) }.map_err(|e| format!("a buffer over the PC memory: {e}"))?;
+    let pc = p.ok_or("no buffer over the PC memory")?;
     let tiles = (size / TILE) as u32;
     windows::onyx::map_tiles_now(&home, &[(0, tiles, &opened, 0)]).map_err(|e| format!("its tiles on the PC memory: {e}"))?;
-    Ok(Shadow { base, size, home, opened, slot: vec![(0, 0); tiles as usize], slabs: Vec::new() })
+    Ok(Shadow { base, size, home, opened, pc, slot: vec![(0, 0); tiles as usize], slabs: Vec::new() })
 }
 
 /// `[va, va+len)` is wanted on the card for `why`: moved at the next submission when the level
@@ -275,16 +287,22 @@ impl Shadow {
             let va = self.base + t * TILE;
             // The processor's pages closed first, then their bytes read behind the protection:
             // a write racing the move either lands before the read or faults and waits for it.
+            // Marked on the card before its pages close: a processor access from then on faults
+            // into `touched`, which waits for this move (the shadow's lock) and brings it back.
+            set_bit(&ON_CARD, t, true);
             let mut old = PAGE_PROTECTION_FLAGS(0);
-            unsafe { VirtualProtect(va as _, TILE, PAGE_NOACCESS, &mut old) }.map_err(|e| format!("the tile at {va:#x} could not be closed to the processor: {e}"))?;
+            if let Err(e) = unsafe { VirtualProtect(va as _, TILE, PAGE_NOACCESS, &mut old) } {
+                set_bit(&ON_CARD, t, false);
+                return Err(format!("the tile at {va:#x} could not be closed to the processor: {e}"));
+            }
             let card = unsafe { std::slice::from_raw_parts_mut((slab.at + i * TILE) as *mut u8, TILE) };
             if let Err(e) = windows::onyx::read_behind(va, card) {
                 let _ = unsafe { VirtualProtect(va as _, TILE, old, &mut PAGE_PROTECTION_FLAGS(0)) };
+                set_bit(&ON_CARD, t, false);
                 return Err(e);
             }
             slab.used += 1;
             self.slot[t] = ((1 + k * SLAB_TILES + i) as u32, old.0);
-            set_bit(&ON_CARD, t, true);
             match binds.last_mut() {
                 Some(b) if b.0 + b.1 == t as u32 && b.2 == k && b.3 + b.1 == i as u32 => b.1 += 1,
                 _ => binds.push((t as u32, 1, k, i as u32)),
@@ -308,12 +326,10 @@ impl Shadow {
             return Ok(());
         }
         let (k, i) = ((slot - 1) as usize / SLAB_TILES, (slot - 1) as usize % SLAB_TILES);
-        windows::onyx::drain()?;
         let va = self.base + t * TILE;
-        let mut bytes = vec![0u8; TILE];
-        unsafe { std::ptr::copy_nonoverlapping((self.slabs[k].at + i * TILE) as *const u8, bytes.as_mut_ptr(), TILE) };
-        windows::onyx::write_behind(va, &bytes)?;
-        windows::onyx::map_tiles_now(&self.home, &[(t as u32, 1, &self.opened, t as u32)])?;
+        // The card copies its tile into the game's pages after all it was given, and the tile is
+        // mapped onto them before anything given later: no submission is held meanwhile.
+        windows::onyx::copy_then_map_tile(&self.home, t as u32, &self.opened, t as u32, &self.slabs[k]._buffer, (i * TILE) as u64, &self.pc, (t * TILE) as u64, TILE as u64)?;
         unsafe { VirtualProtect(va as _, TILE, PAGE_PROTECTION_FLAGS(protect), &mut PAGE_PROTECTION_FLAGS(0)) }.map_err(|e| format!("the tile at {va:#x} could not be opened again: {e}"))?;
         self.slot[t] = (0, 0);
         set_bit(&TOUCHED, t, true);
@@ -328,24 +344,28 @@ struct Returns {
     asked: u64,
     done: u64,
     tile: Option<usize>,
+    /// What touched it: a write (else a read), and the instruction's address.
+    by: (bool, usize),
 }
-static RETURNS: Mutex<Returns> = Mutex::new(Returns { asked: 0, done: 0, tile: None });
+static RETURNS: Mutex<Returns> = Mutex::new(Returns { asked: 0, done: 0, tile: None, by: (false, 0) });
 static RETURNED: Condvar = Condvar::new();
 
 fn start_returns() {
     let _ = std::thread::Builder::new().name("mem: pool tiles back to the processor".into()).spawn(|| loop {
-        let t = {
+        let (t, by) = {
             let mut r = RETURNS.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if let Some(t) = r.tile {
-                    break t;
+                    break (t, r.by);
                 }
                 r = RETURNED.wait(r).unwrap_or_else(|e| e.into_inner());
             }
         };
+        if BACK.get() < 256 {
+            host::log!("mem: write-only pool: the processor {} the card's tile {t} at {:#x} (instruction {:#x}): it comes back to PC memory", if by.0 { "writes" } else { "reads" }, RANGE.0.load(Ordering::Acquire) + t * TILE, by.1);
+        }
         let at = std::time::Instant::now();
         {
-            let _held = windows::onyx::hold_submissions();
             let mut g = SHADOW.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(s) = g.as_mut() {
                 if let Err(e) = s.back(t) {
@@ -379,9 +399,6 @@ unsafe extern "system" fn touched(p: *mut windows::Win32::System::Diagnostics::D
         // Already back (another thread's fault brought it): the access may go on.
         return if bit(&TOUCHED, t) { -1 } else { 0 };
     }
-    if BACK.get() < 32 {
-        host::log!("mem: write-only pool: the processor {} the card's tile at {:#x} (instruction {:#x}): it comes back to PC memory", if r.ExceptionInformation[0] == 1 { "writes" } else { "reads" }, base + t * TILE, r.ExceptionAddress as usize);
-    }
     let mut g = RETURNS.lock().unwrap_or_else(|e| e.into_inner());
     while g.tile.is_some() {
         g = RETURNED.wait(g).unwrap_or_else(|e| e.into_inner());
@@ -392,6 +409,7 @@ unsafe extern "system" fn touched(p: *mut windows::Win32::System::Diagnostics::D
     g.asked += 1;
     let mine = g.asked;
     g.tile = Some(t);
+    g.by = (r.ExceptionInformation[0] == 1, r.ExceptionAddress as usize);
     RETURNED.notify_all();
     while g.done < mine {
         g = RETURNED.wait(g).unwrap_or_else(|e| e.into_inner());
