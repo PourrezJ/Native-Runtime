@@ -65,6 +65,11 @@ use vk::ash::vk as raw;
 
 mod draw;
 mod sync;
+
+/// `ONYX_BARRIERS_FULL=1` (`sync::full`).
+pub(crate) fn barriers_full() -> bool {
+    sync::full()
+}
 pub(crate) use draw::Draw;
 
 /// Queue Waits given to the card (a timeline wait on the next submissions), not held on a
@@ -141,8 +146,31 @@ unsafe fn barriers(card: &vk::Card, cb: raw::CommandBuffer, memory: bool, images
     if !memory && images.is_empty() {
         return;
     }
+    crate::census::hit(&crate::census::FULL_BARRIERS);
+    crate::census::add(&crate::census::MOVES, images.len() as u64);
+    crate::census::barrier(raw::PipelineStageFlags::ALL_COMMANDS, raw::PipelineStageFlags::ALL_COMMANDS);
     let all = [raw::MemoryBarrier::default().src_access_mask(ANY_ACCESS).dst_access_mask(ANY_ACCESS)];
     unsafe { card.device.cmd_pipeline_barrier(cb, raw::PipelineStageFlags::ALL_COMMANDS, raw::PipelineStageFlags::ALL_COMMANDS, raw::DependencyFlags::empty(), if memory { &all[..] } else { &[] }, &[], images) };
+}
+
+/// A target's move into the layout a clear takes (`move.new_layout` TRANSFER_DST_OPTIMAL) or
+/// back, ordered against the target's own work only: Direct3D clears a render target in its
+/// render-target scope and a depth-stencil view in its depth-stencil scope (the caller's
+/// barriers bring the picture's earlier uses there, and take its later ones from there), and
+/// Vulkan chains the two barriers through those stages. (A barrier over every stage here
+/// stopped the whole card twice per clear.)
+unsafe fn around_clear(card: &vk::Card, cb: raw::CommandBuffer, r#move: raw::ImageMemoryBarrier, depth: bool) {
+    use raw::{AccessFlags as A, PipelineStageFlags as S};
+    let (stages, accesses) = if depth {
+        (S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS, A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE)
+    } else {
+        (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE)
+    };
+    let into = r#move.new_layout == raw::ImageLayout::TRANSFER_DST_OPTIMAL;
+    let (src, dst, sa, da) = if into { (stages, S::TRANSFER, accesses, A::TRANSFER_WRITE) } else { (S::TRANSFER, stages, A::TRANSFER_WRITE, accesses) };
+    crate::census::hit(&crate::census::NARROW_BARRIERS);
+    crate::census::hit(&crate::census::MOVES);
+    unsafe { card.device.cmd_pipeline_barrier(cb, src, dst, raw::DependencyFlags::empty(), &[], &[], &[r#move.src_access_mask(sa).dst_access_mask(da)]) };
 }
 
 /// Whether one picture is of a depth format with no stencil and the other of a colour
@@ -226,6 +254,7 @@ pub(crate) fn engine() -> Result<&'static Engine> {
     E.get_or_init(|| {
         let card = crate::card::shared()?;
         let pool = unsafe { card.device.create_command_pool(&raw::CommandPoolCreateInfo::default().queue_family_index(card.family).flags(raw::CommandPoolCreateFlags::TRANSIENT), None) }.map_err(|e| format!("vk: a command pool: {e:?}"))?;
+        vk::census::made(vk::census::Kind::CommandPool, 1);
         let (tx, rx) = channel();
         std::thread::Builder::new().name("facade: the card's fences".into()).spawn(move || waiter(rx)).map_err(|e| format!("no thread to wait for the card: {e}"))?;
         Ok(Engine { card, firsts: Mutex::new(Vec::new()), first_made: AtomicU64::new(0), first_done: Mutex::new(0), first_reached: Condvar::new(), scratch: Mutex::new(pool), done: Mutex::new(tx), removed: Mutex::new(None), tickets: AtomicU64::new(0), running: Mutex::new(Default::default()), ran: Condvar::new(), sent: AtomicU64::new(0), deferred: Mutex::new(Default::default()) })
@@ -274,9 +303,11 @@ fn waiter(rx: Receiver<Done>) {
             (longest, since) = (std::time::Duration::ZERO, std::time::Instant::now());
         }
         unsafe { e.card.device.destroy_fence(d.fence, None) };
+        vk::census::gone(vk::census::Kind::Fence, 1);
         if !d.scratch.is_empty() {
             let pool = locked(&e.scratch);
             unsafe { e.card.device.free_command_buffers(*pool, &d.scratch) };
+            vk::census::gone(vk::census::Kind::CommandBuffer, d.scratch.len() as u64);
         }
         if d.first != 0 {
             *locked(&e.first_done) = d.first;
@@ -441,6 +472,7 @@ impl Engine {
         let made = (|| unsafe {
             let pool = locked(&self.scratch);
             let cb = d.allocate_command_buffers(&raw::CommandBufferAllocateInfo::default().command_pool(*pool).level(raw::CommandBufferLevel::PRIMARY).command_buffer_count(1)).map_err(|e| format!("vk: a command buffer: {e:?}"))?[0];
+            vk::census::made(vk::census::Kind::CommandBuffer, 1);
             d.begin_command_buffer(cb, &raw::CommandBufferBeginInfo::default().flags(raw::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| format!("vk: begin: {e:?}"))?;
             let moves: Vec<_> = firsts.iter().map(|f| moved(f.image, raw::ImageSubresourceRange { aspect_mask: f.aspects, base_mip_level: 0, level_count: raw::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: raw::REMAINING_ARRAY_LAYERS }, raw::ImageLayout::UNDEFINED, f.to)).collect();
             barriers(&self.card, cb, false, &moves);
@@ -452,7 +484,10 @@ impl Engine {
             Err(e) => return self.lost(e),
         };
         let own = match unsafe { d.create_fence(&raw::FenceCreateInfo::default(), None) } {
-            Ok(f) => f,
+            Ok(f) => {
+                vk::census::made(vk::census::Kind::Fence, 1);
+                f
+            }
             Err(e) => return self.lost(format!("vk: a fence: {e:?}")),
         };
         // Two submissions with nothing between them (the queue is held): the first moves with
@@ -589,7 +624,7 @@ impl Drop for Timeline {
         struct Gone(Arc<vk::Card>, raw::Semaphore);
         impl Drop for Gone {
             fn drop(&mut self) {
-                unsafe { self.0.device.destroy_semaphore(self.1, None) };
+                unsafe { self.0.destroy_semaphore(self.1) };
             }
         }
         let gone = Gone(self.card.clone(), self.semaphore);
@@ -811,6 +846,7 @@ impl Queue {
                             match unsafe { e.card.device.create_fence(&raw::FenceCreateInfo::default(), None) } {
                                 Ok(f) => {
                                     host::timeline::mark("fq:submit<", batch.lists.len() as u64, on_card.len() as u64);
+                                    vk::census::made(vk::census::Kind::Fence, 1);
                                     e.submit_timeline(&batch.lists, &on_card, &raised, f);
                                     host::timeline::mark("fq:submit>", batch.lists.len() as u64, batch.signals.len() as u64);
                                     for (fence, value) in &batch.signals {
@@ -873,6 +909,9 @@ impl Queue {
             if let Some(t) = &r.tickets {
                 locked(t).push(ticket);
             }
+            if r.prologue != raw::CommandBuffer::null() {
+                buffers.push(r.prologue);
+            }
             buffers.push(r.cb);
         }
         self.send(Op::Run(buffers, ticket));
@@ -918,7 +957,10 @@ impl Drop for Queue {
 
 struct Pool {
     pool: raw::CommandPool,
-    free: Vec<raw::CommandBuffer>,
+    /// Buffers not taken since the last Reset, in the order they are given out (`recycled`),
+    /// each with the Resets in a row it was not taken.
+    free: std::collections::VecDeque<(raw::CommandBuffer, u32)>,
+    /// Buffers taken since the last Reset, in the order they were taken.
     used: Vec<raw::CommandBuffer>,
     /// Lists recording into one of its buffers now.
     recording: u32,
@@ -973,8 +1015,38 @@ struct Chunk {
     large: bool,
 }
 
-/// Resets in a row after which a block of `CHUNK` no list used is let go.
+/// Resets in a row after which a block of `CHUNK` no list used, or a command buffer no list
+/// took, is let go.
 const IDLE: u32 = 8;
+
+/// Command buffers given back to their pools for having been idle `IDLE` Resets.
+pub(crate) static BUFFERS_GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// An allocator's command buffers after its Reset: those its lists took since the last one
+/// first, in the order they were taken, then those not taken, each one Reset more idle; those
+/// idle for `IDLE` Resets come back apart (to be freed).
+///
+/// Why: the driver keeps with each command buffer, in card memory, the largest command stream
+/// and upload block any recording into it ever needed (Mesa's RADV frees only the smaller ones
+/// at a reset; a stream starts at 80 KiB). Kept for ever, the buffers of the game's allocators
+/// only grew in number (29,000 at 275 s, about 110 KiB of the driver's card memory each, all of
+/// it growing some 4 MB a second: run k-census); freed once idle, some 7,000 are alive and the
+/// driver's memory stays at 1.0 to 1.1 GB (runs k-full, k-narrow). The order: a game records its
+/// lists with an allocator in the same order every frame, so given out in the order they were
+/// taken the k-th list of a frame records into the buffer the k-th list of the frame before used,
+/// and each buffer holds what its own list needs, not the largest list of its allocator.
+fn recycled<T>(used: Vec<T>, free: std::collections::VecDeque<(T, u32)>) -> (std::collections::VecDeque<(T, u32)>, Vec<T>) {
+    let mut gone = Vec::new();
+    let mut kept: std::collections::VecDeque<(T, u32)> = used.into_iter().map(|b| (b, 0)).collect();
+    for (b, idle) in free {
+        if idle + 1 >= IDLE {
+            gone.push(b);
+        } else {
+            kept.push_back((b, idle + 1));
+        }
+    }
+    (kept, gone)
+}
 unsafe impl Send for Chunk {}
 
 const CHUNK: u64 = 1 << 20;
@@ -992,8 +1064,9 @@ impl Allocator {
     pub(crate) fn new() -> Result<Allocator> {
         let card = engine()?.card.clone();
         let pool = unsafe { card.device.create_command_pool(&raw::CommandPoolCreateInfo::default().queue_family_index(card.family), None) }.map_err(|e| crate::card::failed(format!("vk: a command pool: {e:?}")))?;
+        vk::census::made(vk::census::Kind::CommandPool, 1);
         ALLOCATORS.fetch_add(1, Ordering::Relaxed);
-        Ok(Allocator { card, pool: Mutex::new(Pool { pool, free: Vec::new(), used: Vec::new(), recording: 0 }), upload: Mutex::new(Upload::default()), tickets: Default::default(), held: Default::default() })
+        Ok(Allocator { card, pool: Mutex::new(Pool { pool, free: Default::default(), used: Vec::new(), recording: 0 }), upload: Mutex::new(Upload::default()), tickets: Default::default(), held: Default::default() })
     }
 
     /// `bytes` written into the allocator's upload memory: the buffer and offset where they are.
@@ -1039,7 +1112,7 @@ impl Allocator {
             let memory = match card.allocate_type(ty, needs.size) {
                 Ok(m) => m,
                 Err(e) => {
-                    unsafe { card.device.destroy_buffer(buffer, None) };
+                    unsafe { card.destroy_buffer(buffer) };
                     return Err(crate::card::failed(e));
                 }
             };
@@ -1048,7 +1121,7 @@ impl Allocator {
                 Ok(a) => a as *mut u8,
                 Err(e) => {
                     unsafe {
-                        card.device.destroy_buffer(buffer, None);
+                        card.destroy_buffer(buffer);
                         card.free(memory, ty, needs.size);
                     }
                     return Err(crate::card::failed(e));
@@ -1078,8 +1151,19 @@ impl Allocator {
         let held = std::mem::take(&mut *locked(&self.held));
         drop(held);
         unsafe { self.card.device.reset_command_pool(p.pool, raw::CommandPoolResetFlags::empty()) }.map_err(|e| crate::card::failed(format!("vk: a command pool's reset: {e:?}")))?;
-        let used = std::mem::take(&mut p.used);
-        p.free.extend(used);
+        let (used, free) = (std::mem::take(&mut p.used), std::mem::take(&mut p.free));
+        let (free, gone) = recycled(used, free);
+        p.free = free;
+        if !gone.is_empty() {
+            // Given back to the pool, and the pool's hold on them ended (Mesa's pools keep a
+            // freed buffer, its streams with it, for reuse until trimmed).
+            unsafe {
+                self.card.device.free_command_buffers(p.pool, &gone);
+                self.card.device.trim_command_pool(p.pool, raw::CommandPoolTrimFlags::empty());
+            }
+            vk::census::gone(vk::census::Kind::CommandBuffer, gone.len() as u64);
+            BUFFERS_GIVEN_BACK.fetch_add(gone.len() as u64, Ordering::Relaxed);
+        }
         let mut u = locked(&self.upload);
         (u.current, u.used) = (0, 0);
         // The card is done with them (`settle` above): blocks larger than `CHUNK`, and those
@@ -1092,7 +1176,7 @@ impl Allocator {
             if !keep {
                 unsafe {
                     card.unmap(c.memory);
-                    card.device.destroy_buffer(c.buffer, None);
+                    card.destroy_buffer(c.buffer);
                     card.free(c.memory, c.ty, c.size);
                 }
                 UPLOAD_CHUNKS.fetch_sub(c.size, Ordering::Relaxed);
@@ -1108,22 +1192,52 @@ impl Allocator {
         locked(&self.upload).chunks.iter().map(|c| c.size).sum()
     }
 
-    /// A command buffer of the pool, begun.
-    fn begin(&self) -> Result<raw::CommandBuffer> {
+    /// A list's prologue (`Recording::prologue`): a command buffer of the pool with the resets of
+    /// `queries`, a range for each run of one pool's indices, recorded and ended.
+    fn prologue(&self, queries: &[(raw::QueryPool, u32)]) -> Result<raw::CommandBuffer> {
+        let cb = self.take()?;
+        let d = &self.card.device;
+        let mut q = queries.to_vec();
+        q.sort_by_key(|&(p, i)| (raw::Handle::as_raw(p), i));
+        let mut k = 0;
+        while k < q.len() {
+            let (pool, first) = q[k];
+            let mut n = 1;
+            while k + (n as usize) < q.len() && q[k + n as usize] == (pool, first + n) {
+                n += 1;
+            }
+            unsafe { d.cmd_reset_query_pool(cb, pool, first, n) };
+            k += n as usize;
+        }
+        unsafe { d.end_command_buffer(cb) }.map_err(|e| crate::card::failed(format!("vk: end: {e:?}")))?;
+        Ok(cb)
+    }
+
+    /// A command buffer of the pool, begun (for simultaneous use: Direct3D runs a closed list as
+    /// often as it is given, again before the card is done with it too), and counted taken.
+    fn take(&self) -> Result<raw::CommandBuffer> {
         let mut p = locked(&self.pool);
         let d = &self.card.device;
-        let cb = match p.free.pop() {
-            Some(cb) => cb,
-            None => unsafe { d.allocate_command_buffers(&raw::CommandBufferAllocateInfo::default().command_pool(p.pool).level(raw::CommandBufferLevel::PRIMARY).command_buffer_count(1)) }.map_err(|e| crate::card::failed(format!("vk: a command buffer: {e:?}")))?[0],
+        let cb = match p.free.pop_front() {
+            Some((cb, _)) => cb,
+            None => {
+                let cb = unsafe { d.allocate_command_buffers(&raw::CommandBufferAllocateInfo::default().command_pool(p.pool).level(raw::CommandBufferLevel::PRIMARY).command_buffer_count(1)) }.map_err(|e| crate::card::failed(format!("vk: a command buffer: {e:?}")))?[0];
+                vk::census::made(vk::census::Kind::CommandBuffer, 1);
+                cb
+            }
         };
-        // Direct3D runs a closed list as often as it is given, again before the card is done
-        // with it too: Vulkan's simultaneous use (a one-time buffer is spent once run).
         if let Err(e) = unsafe { d.begin_command_buffer(cb, &raw::CommandBufferBeginInfo::default().flags(raw::CommandBufferUsageFlags::SIMULTANEOUS_USE)) } {
-            p.free.push(cb);
+            p.free.push_front((cb, 0));
             return Err(crate::card::failed(format!("vk: begin: {e:?}")));
         }
         p.used.push(cb);
-        p.recording += 1;
+        Ok(cb)
+    }
+
+    /// A command buffer of the pool, begun, for a list to record into.
+    fn begin(&self) -> Result<raw::CommandBuffer> {
+        let cb = self.take()?;
+        locked(&self.pool).recording += 1;
         Ok(cb)
     }
 }
@@ -1157,10 +1271,12 @@ impl Drop for Allocator {
         self.settle("an allocator let go");
         let p = self.pool.get_mut().unwrap_or_else(|e| e.into_inner());
         unsafe { self.card.device.destroy_command_pool(p.pool, None) };
+        vk::census::gone(vk::census::Kind::CommandPool, 1);
+        vk::census::gone(vk::census::Kind::CommandBuffer, (p.free.len() + p.used.len()) as u64);
         for c in self.upload.get_mut().unwrap_or_else(|e| e.into_inner()).chunks.drain(..) {
             unsafe {
                 self.card.unmap(c.memory);
-                self.card.device.destroy_buffer(c.buffer, None);
+                self.card.destroy_buffer(c.buffer);
                 self.card.free(c.memory, c.ty, c.size);
             }
             UPLOAD_CHUNKS.fetch_sub(c.size, Ordering::Relaxed);
@@ -1181,6 +1297,11 @@ struct Recording {
     applied: draw::Applied,
     /// Diag `ONYX_PASS_DUMP` (`crate::passdump`): this recording's part of the frame caught.
     dump: crate::passdump::ListDump,
+    /// The queries this recording uses (`List::query_used`): reset by its prologue.
+    queries: Vec<(raw::QueryPool, u32)>,
+    /// A command buffer the card runs right before `cb` each time the list is executed (null:
+    /// none): the resets of the queries the recording uses, made at Close.
+    prologue: raw::CommandBuffer,
 }
 
 /// A command list: what it records goes into a command buffer of its allocator.
@@ -1315,7 +1436,7 @@ impl List {
         let card = engine()?.card.clone();
         let cb = pool_of(&allocator)?.begin()?;
         let tickets = Some(pool_of(&allocator)?.tickets.clone());
-        Ok(List { card, state: Mutex::new(Recording { allocator: Some(allocator), tickets, cb, open: true, bound: State { pipeline: initial, ..Default::default() }, applied: Default::default(), dump: Default::default() }) })
+        Ok(List { card, state: Mutex::new(Recording { allocator: Some(allocator), tickets, cb, open: true, bound: State { pipeline: initial, ..Default::default() }, applied: Default::default(), dump: Default::default(), queries: Vec::new(), prologue: raw::CommandBuffer::null() }) })
     }
 
     /// What the list's state calls have set (a copy). Read by this crate's tests until draws
@@ -1457,10 +1578,18 @@ impl List {
         if !r.open {
             return Err(Error::new(E_FAIL, "ID3D12GraphicsCommandList::Close: the list is closed already"));
         }
-        draw::end_rendering(&self.card, &mut r);
+        if draw::end_rendering(&self.card, &mut r) {
+            crate::census::hit(&crate::census::ENDED_CLOSE);
+        }
         if crate::passdump::armed() {
             let cb = r.cb;
             crate::passdump::close(&self.card, cb, &mut r.dump);
+        }
+        if !r.queries.is_empty() {
+            let pool = r.allocator.as_ref().map(pool_of).transpose()?;
+            if let Some(pool) = pool {
+                r.prologue = pool.prologue(&r.queries)?;
+            }
         }
         r.open = false;
         if let Some(a) = r.allocator.take() {
@@ -1487,9 +1616,39 @@ impl List {
         r.bound = State { pipeline: initial, ..Default::default() };
         r.applied = Default::default();
         r.dump = Default::default();
+        r.queries.clear();
+        r.prologue = raw::CommandBuffer::null();
         let cb = r.cb;
         r.dump.begun(cb);
         Ok(())
+    }
+
+    /// Query `index` of `pool` is used by the open recording: whether this is its first use in
+    /// it, which the recording's prologue then resets (`Recording::prologue`), before anything
+    /// of the list runs; a query used again in one recording is reset where it is used again
+    /// (by the caller).
+    ///
+    /// Why: Vulkan asks a query to be reset before each use and Direct3D does not, and a reset
+    /// recorded among the list's work stops the card there until all its earlier work is done
+    /// (Mesa's RADV makes a reset after an ended query wait for the bottom of the pipe), so each
+    /// occlusion query and each timestamp drained the whole card. In a prologue nothing of the
+    /// list is before it.
+    pub(crate) fn query_used(&self, pool: raw::QueryPool, index: u32) -> bool {
+        let mut r = locked(&self.state);
+        if !r.open || r.queries.contains(&(pool, index)) {
+            return false;
+        }
+        r.queries.push((pool, index));
+        true
+    }
+
+    /// `record`, inside the rendering scope begun if one is (for the commands Vulkan allows
+    /// there: a timestamp); a closed list records nothing.
+    pub(crate) fn record_here(&self, record: impl FnOnce(&vk::Card, raw::CommandBuffer)) {
+        let r = locked(&self.state);
+        if r.open {
+            record(&self.card, r.cb);
+        }
     }
 
     /// The open list's command buffer given to `record`, outside any rendering scope (one
@@ -1499,7 +1658,9 @@ impl List {
         let at = std::panic::Location::caller();
         let mut r = locked(&self.state);
         if r.open {
-            draw::end_rendering(&self.card, &mut r);
+            if draw::end_rendering(&self.card, &mut r) {
+                crate::census::hit(&crate::census::ENDED_COMMAND);
+            }
             // (Breadcrumbs: copies, clears, barriers and queries are calls the card runs too.)
             let crumb = crate::crumbs::begin(&self.card, r.cb, 0, None, || format!("recorded at {}:{}", at.file(), at.line()));
             record(&self.card, r.cb);
@@ -1516,29 +1677,46 @@ impl List {
         self.hold(list.iter().filter(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION).filter_map(|b| unsafe { b.Anonymous.Transition.pResource.as_ref() }));
         let dumped = crate::passdump::armed();
         let mut seen = Vec::new();
-        self.record(|card, cb| {
-            let mut moves = Vec::new();
-            for b in list {
-                if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || b.Flags.0 & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 != 0 {
+        // Each barrier's scopes from its states (`sync::state_scope`), all of the call's in one
+        // Vulkan barrier: a transition waits for the work of its before state and holds back
+        // the work of its after state, a UAV barrier orders unordered accesses, an aliasing
+        // barrier (or a type Direct3D has not) orders everything. The first half of a split
+        // transition (BEGIN_ONLY) orders nothing: a call of those alone records nothing.
+        let mesh = self.card.mesh.is_some();
+        let mut scope = sync::Legacy::default();
+        let mut moves = Vec::new();
+        for b in list {
+            match b.Type {
+                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION if b.Flags.0 & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 != 0 => continue,
+                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {}
+                D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                    scope.add_uav(mesh);
                     continue;
                 }
-                let t = unsafe { &b.Anonymous.Transition };
-                let Some(texture) = t.pResource.as_ref().and_then(|r| r.texture()) else { continue };
-                let (from, to) = (fitting(layout_of_state(t.StateBefore), texture.aspects()), fitting(layout_of_state(t.StateAfter), texture.aspects()));
-                if dumped {
-                    let (level, layer, _) = crate::formats::subresource(texture.desc(), t.Subresource).unwrap_or((0, 0, 0));
-                    seen.push(((*t.pResource).clone().expect("a texture"), level, layer, t.StateBefore.0, t.StateAfter.0, to));
-                }
-                if from == to {
+                _ => {
+                    scope.add_all();
                     continue;
-                }
-                match whole_planes(texture, subresources(texture, t.Subresource)) {
-                    Some(range) => moves.push(moved(texture.image(), range, from, to)),
-                    None => eprintln!("facade: ResourceBarrier names subresource {} of a texture that has no such one: left out", t.Subresource),
                 }
             }
-            unsafe { barriers(card, cb, true, &moves) };
-        });
+            let t = unsafe { &b.Anonymous.Transition };
+            let (src_access, dst_access) = scope.add_transition(t.StateBefore.0 as u32, t.StateAfter.0 as u32, mesh);
+            let Some(texture) = t.pResource.as_ref().and_then(|r| r.texture()) else { continue };
+            let (from, to) = (fitting(layout_of_state(t.StateBefore), texture.aspects()), fitting(layout_of_state(t.StateAfter), texture.aspects()));
+            if dumped {
+                let (level, layer, _) = crate::formats::subresource(texture.desc(), t.Subresource).unwrap_or((0, 0, 0));
+                seen.push(((*t.pResource).clone().expect("a texture"), level, layer, t.StateBefore.0, t.StateAfter.0, to));
+            }
+            if from == to {
+                continue;
+            }
+            match whole_planes(texture, subresources(texture, t.Subresource)) {
+                Some(range) => moves.push(moved(texture.image(), range, from, to).src_access_mask(src_access).dst_access_mask(dst_access)),
+                None => eprintln!("facade: ResourceBarrier names subresource {} of a texture that has no such one: left out", t.Subresource),
+            }
+        }
+        if !scope.is_empty() {
+            self.record(|card, cb| unsafe { scope.record(card, cb, &moves) });
+        }
         if dumped {
             self.dumped(|card, cb, d, _| {
                 for (r, level, layer, before, after, to) in &seen {
@@ -1657,6 +1835,7 @@ impl List {
         if regions.is_empty() {
             return;
         }
+        crate::census::hit(&crate::census::COPIES);
         self.record(|card, cb| unsafe { card.device.cmd_copy_buffer(cb, s.raw(), d.raw(), &regions) });
     }
 
@@ -1666,6 +1845,7 @@ impl List {
     pub(crate) fn copy_texture_region(&self, dst: &D3D12_TEXTURE_COPY_LOCATION, at: (u32, u32, u32), src: &D3D12_TEXTURE_COPY_LOCATION, src_box: Option<&D3D12_BOX>) {
         self.hold(dst.pResource.as_ref().into_iter().chain(src.pResource.as_ref()));
         let (Some(d), Some(s)) = (dst.pResource.as_ref(), src.pResource.as_ref()) else { return };
+        crate::census::hit(&crate::census::COPIES);
         let general = raw::ImageLayout::GENERAL;
         let offset = |x: u32, y: u32, z: u32| raw::Offset3D { x: x as i32, y: y as i32, z: z as i32 };
         // A subresource of a texture as Vulkan names it: one level, one layer, one plane.
@@ -1722,6 +1902,7 @@ impl List {
     /// bytes, or every subresource of a texture.
     pub(crate) fn copy_resource(&self, dst: &ID3D12Resource, src: &ID3D12Resource) {
         self.hold([dst, src]);
+        crate::census::hit(&crate::census::COPIES);
         match ((dst.buffer(), src.buffer()), (dst.texture(), src.texture())) {
             ((Some(d), Some(s)), _) => {
                 let bytes = unsafe { dst.GetDesc() }.Width.min(unsafe { src.GetDesc() }.Width);
@@ -1737,6 +1918,19 @@ impl List {
                 // R16_FLOAT, both R16_TYPELESS); Vulkan copies a depth plane only to and from a
                 // buffer, so the bits go through one of the allocator's.
                 if d.counts() == (levels, layers) && d.extent(0) == s.extent(0) && depth_and_colour(d, s) {
+                    // With VK_KHR_maintenance8 the card copies a depth plane and a colour picture
+                    // of a matching format one into the other itself: one copy, no buffer.
+                    let (depth, colour) = if s.aspects().contains(raw::ImageAspectFlags::DEPTH) { (s, d) } else { (d, s) };
+                    if self.card.enabled().maintenance8 && vk::depth_colour_copyable(depth.format(), colour.format()) {
+                        let plane = |t: &crate::card::Texture| if t.aspects().contains(raw::ImageAspectFlags::DEPTH) { raw::ImageAspectFlags::DEPTH } else { raw::ImageAspectFlags::COLOR };
+                        let regions: Vec<_> = (0..levels)
+                            .map(|level| {
+                                let l = |t: &crate::card::Texture| raw::ImageSubresourceLayers { aspect_mask: plane(t), mip_level: level, base_array_layer: 0, layer_count: layers };
+                                raw::ImageCopy { src_subresource: l(s), src_offset: raw::Offset3D::default(), dst_subresource: l(d), dst_offset: raw::Offset3D::default(), extent: s.extent(level) }
+                            })
+                            .collect();
+                        return self.record(|card, cb| unsafe { card.device.cmd_copy_image(cb, s.image(), raw::ImageLayout::GENERAL, d.image(), raw::ImageLayout::GENERAL, &regions) });
+                    }
                     return self.copy_through_buffer(d, s);
                 }
                 if d.counts() != (levels, layers) || d.aspects() != aspects || d.extent(0) != s.extent(0) {
@@ -1784,7 +1978,11 @@ impl List {
         }
         self.record(|card, cb| unsafe {
             card.device.cmd_copy_image_to_buffer(cb, s.image(), raw::ImageLayout::GENERAL, buffer, &out);
-            barriers(card, cb, true, &[]);
+            // The second copy reads what the first wrote: a copy after a copy, nothing else
+            // (a barrier over every stage here stopped the whole card twice per depth twin's sync).
+            crate::census::hit(&crate::census::NARROW_BARRIERS);
+            let between = [raw::MemoryBarrier::default().src_access_mask(raw::AccessFlags::TRANSFER_WRITE).dst_access_mask(raw::AccessFlags::TRANSFER_READ)];
+            card.device.cmd_pipeline_barrier(cb, raw::PipelineStageFlags::TRANSFER, raw::PipelineStageFlags::TRANSFER, raw::DependencyFlags::empty(), &between, &[], &[]);
             card.device.cmd_copy_buffer_to_image(cb, buffer, d.image(), raw::ImageLayout::GENERAL, &into);
         });
     }
@@ -1852,11 +2050,12 @@ impl List {
             Numbers::Sint => raw::ClearColorValue { int32: c.map(|x| x as i32) },
             _ => raw::ClearColorValue { float32: c },
         };
+        crate::census::hit(&crate::census::CLEARS);
         let (target, clear) = (raw::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, raw::ImageLayout::TRANSFER_DST_OPTIMAL);
         self.record(|card, cb| unsafe {
-            barriers(card, cb, false, &[moved(texture.image(), range, target, clear)]);
+            around_clear(card, cb, moved(texture.image(), range, target, clear), false);
             card.device.cmd_clear_color_image(cb, texture.image(), clear, &value, &[range]);
-            barriers(card, cb, false, &[moved(texture.image(), range, clear, target)]);
+            around_clear(card, cb, moved(texture.image(), range, clear, target), false);
         });
     }
 
@@ -1890,11 +2089,12 @@ impl List {
         // Both planes move (they share one layout); the planes asked are cleared.
         let both = range;
         range.aspect_mask = planes;
+        crate::census::hit(&crate::census::CLEARS);
         let (target, clear) = (raw::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, raw::ImageLayout::TRANSFER_DST_OPTIMAL);
         self.record(|card, cb| unsafe {
-            barriers(card, cb, false, &[moved(texture.image(), both, target, clear)]);
+            around_clear(card, cb, moved(texture.image(), both, target, clear), true);
             card.device.cmd_clear_depth_stencil_image(cb, texture.image(), clear, &raw::ClearDepthStencilValue { depth, stencil: stencil as u32 }, &[range]);
-            barriers(card, cb, false, &[moved(texture.image(), both, clear, target)]);
+            around_clear(card, cb, moved(texture.image(), both, clear, target), true);
         });
     }
 }
@@ -1978,6 +2178,25 @@ fn depth_stencil_range(texture: &crate::card::Texture, desc: Option<&D3D12_DEPTH
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+
+    /// After a Reset the buffers come back in the order they were taken (the k-th list of the
+    /// next frame takes what the k-th took), then the idle ones; one idle `IDLE` Resets is freed.
+    #[test]
+    fn command_buffers_come_back_in_the_order_taken_and_idle_ones_go() {
+        let free: std::collections::VecDeque<(u32, u32)> = [(7, 0), (8, IDLE - 2), (9, IDLE - 1)].into_iter().collect();
+        let (kept, gone) = recycled(vec![3, 1, 2], free);
+        assert_eq!(kept.iter().copied().collect::<Vec<_>>(), vec![(3, 0), (1, 0), (2, 0), (7, 1), (8, IDLE - 1)]);
+        assert_eq!(gone, vec![9]);
+        // A steady frame: the same lists take the same buffers, Reset after Reset.
+        let mut free = kept;
+        for _ in 0..IDLE - 1 {
+            let taken: Vec<u32> = (0..3).map(|_| free.pop_front().unwrap().0).collect();
+            assert_eq!(taken, vec![3, 1, 2]);
+            free = recycled(taken, free).0;
+        }
+        // Buffers 8 and 7 went at their IDLE-th Reset untaken: the three taken are left.
+        assert_eq!(free.iter().map(|b| b.0).collect::<Vec<_>>(), vec![3, 1, 2]);
+    }
 
     /// A queue's calls in a row go to the card as one submission: lists then signals; a wait,
     /// a call, or lists after a signal start the next.

@@ -104,6 +104,10 @@ impl Drop for RootLayout {
             d.destroy_descriptor_pool(self.statics_pool, None);
             d.destroy_descriptor_set_layout(self.statics_layout, None);
         }
+        use vk::census::{gone, Kind};
+        gone(Kind::PipelineLayout, 1);
+        gone(Kind::SetLayout, 2);
+        gone(Kind::DescriptorPool, 1);
     }
 }
 
@@ -185,6 +189,12 @@ impl RootLayout {
                     return Err(format!("vk: a root signature's pipeline layout: {e:?}"));
                 }
             };
+            {
+                use vk::census::{made, Kind};
+                made(Kind::PipelineLayout, 1);
+                made(Kind::SetLayout, 2);
+                made(Kind::DescriptorPool, 1);
+            }
             Ok(RootLayout {
                 card: card.clone(),
                 layout,
@@ -282,10 +292,14 @@ struct ShaderModule<'a>(&'a vk::Card, raw::ShaderModule);
 impl Drop for ShaderModule<'_> {
     fn drop(&mut self) {
         unsafe { self.0.device.destroy_shader_module(self.1, None) };
+        vk::census::gone(vk::census::Kind::ShaderModule, 1);
     }
 }
 fn shader_module<'a>(card: &'a vk::Card, words: &[u32]) -> Result<ShaderModule<'a>, crate::core::Error> {
-    unsafe { card.device.create_shader_module(&raw::ShaderModuleCreateInfo::default().code(words), None) }.map(|m| ShaderModule(card, m)).map_err(|e| crate::card::failed(format!("vk: a shader module: {e:?}")))
+    unsafe { card.device.create_shader_module(&raw::ShaderModuleCreateInfo::default().code(words), None) }.map(|m| {
+        vk::census::made(vk::census::Kind::ShaderModule, 1);
+        ShaderModule(card, m)
+    }).map_err(|e| crate::card::failed(format!("vk: a shader module: {e:?}")))
 }
 
 /// What a draw needs to know of the pipeline it binds.
@@ -314,6 +328,7 @@ unsafe impl Sync for Pipeline {}
 impl Drop for Pipeline {
     fn drop(&mut self) {
         unsafe { self.card.device.destroy_pipeline(self.raw, None) };
+        vk::census::gone(vk::census::Kind::Pipeline, 1);
     }
 }
 
@@ -839,6 +854,7 @@ pub(crate) fn graphics(device: &ID3D12Device, g: &Graphics) -> Result<ID3D12Pipe
     let made = unsafe { card.device.create_graphics_pipelines(cache(&card), &[info], None) };
     drop(modules);
     let raw_pipeline = made.map_err(|(_, e)| crate::card::failed(format!("vk: a graphics pipeline: {e:?}")))?[0];
+    vk::census::made(vk::census::Kind::Pipeline, 1);
     let summary = format!(
         "depth {} func {} write {} stencil {} cull {} front-ccw {} bias {}/{} clip {} blend0 {}",
         depth_on,
@@ -871,6 +887,7 @@ pub(crate) fn compute(device: &ID3D12Device, root: Option<ID3D12RootSignature>, 
     let made = unsafe { card.device.create_compute_pipelines(cache(&card), &[info], None) };
     drop(m);
     let raw_pipeline = made.map_err(|(_, e)| crate::card::failed(format!("vk: a compute pipeline: {e:?}")))?[0];
+    vk::census::made(vk::census::Kind::Pipeline, 1);
     let made = Pipeline { card: card.clone(), raw: raw_pipeline, layout, root, compute: true, mesh: false, colours: Vec::new(), depth: raw::Format::UNDEFINED, samples: 1, slots: 0, strip_cut: false, summary: String::new() };
     Ok(ID3D12PipelineState(crate::object::Object::new(crate::object::Kind::PipelineState { device: device.clone(), made })))
 }

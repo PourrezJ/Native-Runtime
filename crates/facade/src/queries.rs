@@ -11,14 +11,19 @@
 //!   its BeginQuery and EndQuery (vkCmdBeginQuery, precise where the card counts exactly, which
 //!   is told once on the error stream where it does not). Draws are not yet written over Vulkan,
 //!   so every count is that of no draw: 0.
-//! - Vulkan asks a query to be reset before it is used again, Direct3D does not: each query is
-//!   reset in the list right before it is begun or written. A pool is made with every query
+//! - Vulkan asks a query to be reset before it is used again, Direct3D does not: the queries a
+//!   recording uses are reset by a command buffer of its own that the card runs right before
+//!   the list (`List::query_used`; a reset among the list's work stopped the whole card there),
+//!   and a query used twice in one recording is reset again before its second use. A pool is made with every query
 //!   written once (a timestamp; an occlusion query of nothing, 0), so that a query resolved
 //!   before the game ever issued it has a value to give, where Vulkan's wait for it would hold
 //!   the card for ever (Direct3D calls that value undefined).
 //! - ResolveQueryData: the values, 64 bits each, copied into a buffer at an offset on 8 bytes
-//!   (vkCmdCopyQueryPoolResults, waiting for each to be written), ordered after all the list's
-//!   earlier work and before its later work and the processor's reads.
+//!   (vkCmdCopyQueryPoolResults, waiting for each to be written: its WAIT flag holds the copy
+//!   until each query is, with no barrier before it, as the public vkd3d-proton records it; a
+//!   barrier over every stage there stopped the whole card at each resolve), the copy a transfer
+//!   in Direct3D's copy scope (the caller's barriers order the buffer's other uses, as for any
+//!   copy), and its writes made visible to every later stage and to the processor's reads.
 //!
 //! NOT YET WRITTEN (E_NOTIMPL by name at CreateQueryHeap, or said once at a list's call):
 //! pipeline and stream-output statistics, video decode statistics; the 0-or-1 answer of a
@@ -65,6 +70,7 @@ impl Pool {
         let d = &card.device;
         let info = raw::QueryPoolCreateInfo::default().query_type(if timestamps { raw::QueryType::TIMESTAMP } else { raw::QueryType::OCCLUSION }).query_count(desc.Count);
         let pool = unsafe { d.create_query_pool(&info, None) }.map_err(|e| crate::card::failed(format!("vk: a query pool: {e:?}")))?;
+        vk::census::made(vk::census::Kind::QueryPool, 1);
         let made = Pool { card: card.clone(), pool, timestamps, count: desc.Count };
         // Every query written once (the module's text says why), and waited for.
         let precise = made.precise(D3D12_QUERY_TYPE_OCCLUSION);
@@ -94,6 +100,7 @@ impl Drop for Pool {
     fn drop(&mut self) {
         // As Direct3D asks, the card is done with what used the heap before it is let go.
         unsafe { self.card.device.destroy_query_pool(self.pool, None) };
+        vk::census::gone(vk::census::Kind::QueryPool, 1);
     }
 }
 
@@ -131,8 +138,12 @@ impl crate::work::List {
             return;
         }
         let flags = p.precise(ty);
+        crate::census::hit(&crate::census::OCCLUSION);
+        let first = self.query_used(p.pool, index);
         self.record(|card, cb| unsafe {
-            card.device.cmd_reset_query_pool(cb, p.pool, index, 1);
+            if !first {
+                card.device.cmd_reset_query_pool(cb, p.pool, index, 1);
+            }
             card.device.cmd_begin_query(cb, p.pool, index, flags);
         });
     }
@@ -144,14 +155,21 @@ impl crate::work::List {
         if !fits("EndQuery", p, ty, index, 1) {
             return;
         }
-        self.record(|card, cb| unsafe {
-            if p.timestamps {
-                card.device.cmd_reset_query_pool(cb, p.pool, index, 1);
-                card.device.cmd_write_timestamp(cb, raw::PipelineStageFlags::BOTTOM_OF_PIPE, p.pool, index);
+        crate::census::hit(if p.timestamps { &crate::census::TIMESTAMPS } else { &crate::census::OCCLUSION });
+        if p.timestamps {
+            // Reset by the list's prologue (`List::query_used`); written where the list is, in
+            // its rendering scope too (a timestamp does not end it).
+            if self.query_used(p.pool, index) {
+                self.record_here(|card, cb| unsafe { card.device.cmd_write_timestamp(cb, raw::PipelineStageFlags::BOTTOM_OF_PIPE, p.pool, index) });
             } else {
-                card.device.cmd_end_query(cb, p.pool, index);
+                self.record(|card, cb| unsafe {
+                    card.device.cmd_reset_query_pool(cb, p.pool, index, 1);
+                    card.device.cmd_write_timestamp(cb, raw::PipelineStageFlags::BOTTOM_OF_PIPE, p.pool, index);
+                });
             }
-        });
+        } else {
+            self.record(|card, cb| unsafe { card.device.cmd_end_query(cb, p.pool, index) });
+        }
     }
 
     /// ResolveQueryData: `count` queries' values from `first`, 64 bits each, into `buffer` at
@@ -172,9 +190,13 @@ impl crate::work::List {
             return eprintln!("facade: ResolveQueryData of {count} queries at offset {offset:#x} of a buffer of {size:#x} bytes (on 8 bytes, inside it): left out");
         }
         let all = raw::AccessFlags::MEMORY_READ | raw::AccessFlags::MEMORY_WRITE;
+        crate::census::hit(&crate::census::RESOLVES);
+        crate::census::hit(&crate::census::NARROW_BARRIERS);
         self.record(|card, cb| unsafe {
             let d = &card.device;
-            d.cmd_pipeline_barrier(cb, raw::PipelineStageFlags::ALL_COMMANDS, raw::PipelineStageFlags::TRANSFER, raw::DependencyFlags::empty(), &[raw::MemoryBarrier::default().src_access_mask(all).dst_access_mask(all)], &[], &[]);
+            if crate::work::barriers_full() {
+                d.cmd_pipeline_barrier(cb, raw::PipelineStageFlags::ALL_COMMANDS, raw::PipelineStageFlags::TRANSFER, raw::DependencyFlags::empty(), &[raw::MemoryBarrier::default().src_access_mask(all).dst_access_mask(all)], &[], &[]);
+            }
             d.cmd_copy_query_pool_results(cb, p.pool, first, count, b.raw(), offset, 8, raw::QueryResultFlags::TYPE_64 | raw::QueryResultFlags::WAIT);
             d.cmd_pipeline_barrier(cb, raw::PipelineStageFlags::TRANSFER, raw::PipelineStageFlags::ALL_COMMANDS | raw::PipelineStageFlags::HOST, raw::DependencyFlags::empty(), &[raw::MemoryBarrier::default().src_access_mask(raw::AccessFlags::TRANSFER_WRITE).dst_access_mask(all | raw::AccessFlags::HOST_READ)], &[], &[]);
         });

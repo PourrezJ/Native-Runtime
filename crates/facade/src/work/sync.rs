@@ -157,6 +157,128 @@ pub(crate) fn fit(stages: S, accesses: A, mesh: bool) -> S {
     }
 }
 
+/// The stages and accesses of the work a resource in a legacy Direct3D state
+/// (D3D12_RESOURCE_STATES' bits) is used by, as this crate records that work: what a
+/// ResourceBarrier's transition waits for on its before side and holds back on its after side.
+/// COMMON (and PRESENT, its alias) is every stage and access: a resource in it may be promoted
+/// to any use without a barrier, and decays to it between ExecuteCommandLists. A state this crate
+/// does not record (stream output, ray tracing, shading rate, video) is every stage and access.
+/// (The public vkd3d-proton maps the states the same way: `vk_access_and_stage_flags_from_d3d12_resource_state`.)
+///
+/// `ONYX_BARRIERS_FULL=1` (a measurement's switch, read once): every state is every stage and
+/// access, as each legacy barrier was before (the whole card stopped and its caches flushed).
+pub(crate) fn state_scope(state: u32, mesh: bool) -> (S, A) {
+    if full() {
+        return (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE);
+    }
+    const VERTEX_AND_CONSTANT_BUFFER: u32 = 0x1;
+    const INDEX_BUFFER: u32 = 0x2;
+    const RENDER_TARGET: u32 = 0x4;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    const DEPTH_WRITE: u32 = 0x10;
+    const DEPTH_READ: u32 = 0x20;
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+    const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+    const INDIRECT_ARGUMENT: u32 = 0x200;
+    const COPY_DEST: u32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
+    const RESOLVE_DEST: u32 = 0x1000;
+    const RESOLVE_SOURCE: u32 = 0x2000;
+    const KNOWN: u32 = VERTEX_AND_CONSTANT_BUFFER | INDEX_BUFFER | RENDER_TARGET | UNORDERED_ACCESS | DEPTH_WRITE | DEPTH_READ | NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE | INDIRECT_ARGUMENT | COPY_DEST | COPY_SOURCE | RESOLVE_DEST | RESOLVE_SOURCE;
+    if state == 0 || state & !KNOWN != 0 {
+        return (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE);
+    }
+    let (mut s, mut a) = (S::empty(), A::empty());
+    let mut on = |bit: u32, stages: S, accesses: A| {
+        if state & bit != 0 {
+            s |= stages;
+            a |= accesses;
+        }
+    };
+    // A constant buffer may be read as a storage buffer too (gfx's raw views over the home).
+    on(VERTEX_AND_CONSTANT_BUFFER, S::VERTEX_INPUT | shaders(mesh), A::VERTEX_ATTRIBUTE_READ | A::UNIFORM_READ | A::SHADER_READ);
+    on(INDEX_BUFFER, S::VERTEX_INPUT, A::INDEX_READ);
+    on(RENDER_TARGET, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE);
+    on(UNORDERED_ACCESS, shaders(mesh), A::SHADER_READ | A::SHADER_WRITE);
+    on(DEPTH_WRITE, S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS, A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE);
+    on(DEPTH_READ, S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS, A::DEPTH_STENCIL_ATTACHMENT_READ);
+    on(NON_PIXEL_SHADER_RESOURCE, pre_raster(mesh) | S::COMPUTE_SHADER, A::SHADER_READ);
+    on(PIXEL_SHADER_RESOURCE, S::FRAGMENT_SHADER, A::SHADER_READ);
+    // (PREDICATION is the same bit: predication is not recorded here.)
+    on(INDIRECT_ARGUMENT, S::DRAW_INDIRECT, A::INDIRECT_COMMAND_READ);
+    on(COPY_DEST | RESOLVE_DEST, S::TRANSFER, A::TRANSFER_WRITE);
+    on(COPY_SOURCE | RESOLVE_SOURCE, S::TRANSFER, A::TRANSFER_READ);
+    (s, a)
+}
+
+/// `ONYX_BARRIERS_FULL=1`: legacy barriers and query resolves over every stage, as before.
+pub(crate) fn full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ONYX_BARRIERS_FULL").as_deref() == Ok("1"))
+}
+
+/// One ResourceBarrier call's scopes (legacy barriers): the union of its barriers' stages and
+/// accesses on each side (`add_*`), recorded as one Vulkan barrier with the layout moves.
+#[derive(Default)]
+pub(crate) struct Legacy {
+    src: S,
+    dst: S,
+    src_access: A,
+    dst_access: A,
+}
+
+impl Legacy {
+    /// A transition from `before` to `after` (D3D12_RESOURCE_STATES): its two sides' accesses,
+    /// for the picture's layout move.
+    pub(crate) fn add_transition(&mut self, before: u32, after: u32, mesh: bool) -> (A, A) {
+        let (s, sa) = state_scope(before, mesh);
+        let (d, da) = state_scope(after, mesh);
+        self.add(s, d, sa, da);
+        (sa, da)
+    }
+
+    /// A UAV barrier: every unordered access (shader reads and writes) before it against every
+    /// one after it.
+    pub(crate) fn add_uav(&mut self, mesh: bool) {
+        let (s, a) = state_scope(0x8, mesh);
+        self.add(s, s, a, a);
+    }
+
+    /// An aliasing barrier, or one of a type Direct3D has not: everything against everything.
+    pub(crate) fn add_all(&mut self) {
+        let any = A::MEMORY_READ | A::MEMORY_WRITE;
+        self.add(S::ALL_COMMANDS, S::ALL_COMMANDS, any, any);
+    }
+
+    fn add(&mut self, s: S, d: S, sa: A, da: A) {
+        self.src |= s;
+        self.dst |= d;
+        self.src_access |= sa;
+        self.dst_access |= da;
+    }
+
+    /// Nothing added: the call has nothing to order (each of its barriers was a split
+    /// transition's first half).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.src.is_empty()
+    }
+
+    /// (source stages, destination stages, source accesses, destination accesses).
+    pub(crate) fn masks(&self) -> (S, S, A, A) {
+        (self.src, self.dst, self.src_access, self.dst_access)
+    }
+
+    /// The Vulkan barrier: the memory dependency of every barrier added, with the layout moves.
+    pub(crate) unsafe fn record(&self, card: &vk::Card, cb: raw::CommandBuffer, images: &[raw::ImageMemoryBarrier]) {
+        let (src, dst, sa, da) = self.masks();
+        crate::census::hit(if src == S::ALL_COMMANDS && dst == S::ALL_COMMANDS { &crate::census::FULL_BARRIERS } else { &crate::census::NARROW_BARRIERS });
+        crate::census::add(&crate::census::MOVES, images.len() as u64);
+        crate::census::barrier(src, dst);
+        let memory = [raw::MemoryBarrier::default().src_access_mask(sa).dst_access_mask(da)];
+        unsafe { card.device.cmd_pipeline_barrier(cb, src, dst, raw::DependencyFlags::empty(), &memory, &[], images) };
+    }
+}
+
 /// One Barrier call's scopes: the union of its barriers' stages and accesses on each side.
 #[derive(Default)]
 pub(crate) struct Scope {
@@ -192,6 +314,9 @@ impl Scope {
     /// The Vulkan barrier: the memory dependency of every barrier added, with the layout moves.
     pub(crate) unsafe fn record(&self, card: &vk::Card, cb: raw::CommandBuffer, images: &[raw::ImageMemoryBarrier], mesh: bool) {
         let (src, dst, sa, da) = self.masks(images, mesh);
+        crate::census::hit(if src == S::ALL_COMMANDS && dst == S::ALL_COMMANDS { &crate::census::FULL_BARRIERS } else { &crate::census::NARROW_BARRIERS });
+        crate::census::add(&crate::census::MOVES, images.len() as u64);
+        crate::census::barrier(src, dst);
         let memory = [raw::MemoryBarrier::default().src_access_mask(sa).dst_access_mask(da)];
         unsafe { card.device.cmd_pipeline_barrier(cb, src, dst, raw::DependencyFlags::empty(), &memory, &[], images) };
     }
@@ -218,6 +343,40 @@ mod tests {
         let image = raw::ImageMemoryBarrier::default().src_access_mask(A::TRANSFER_WRITE).dst_access_mask(A::SHADER_READ);
         let (src, dst, _, _) = s.masks(&[image], true);
         assert!(src.contains(S::TRANSFER) && dst.contains(S::FRAGMENT_SHADER));
+    }
+
+    #[test]
+    fn a_legacy_barrier_waits_for_the_work_of_its_states_only() {
+        let any = A::MEMORY_READ | A::MEMORY_WRITE;
+        // A render target read by pixel shading next.
+        let mut l = Legacy::default();
+        let (sa, da) = l.add_transition(0x4, 0x80, true);
+        assert_eq!(l.masks(), (S::COLOR_ATTACHMENT_OUTPUT, S::FRAGMENT_SHADER, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE, A::SHADER_READ));
+        assert_eq!((sa, da), (A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE, A::SHADER_READ));
+        // A UAV barrier: shader work against shader work, no copies, no targets.
+        let mut u = Legacy::default();
+        u.add_uav(true);
+        let (src, dst, sa, da) = u.masks();
+        assert_eq!((src, dst), (shaders(true), shaders(true)));
+        assert_eq!((sa, da), (A::SHADER_READ | A::SHADER_WRITE, A::SHADER_READ | A::SHADER_WRITE));
+        assert!(!src.intersects(S::TRANSFER | S::COLOR_ATTACHMENT_OUTPUT));
+        // COMMON (promotion and decay), an unknown state and an aliasing barrier: everything.
+        assert_eq!(state_scope(0, true), (S::ALL_COMMANDS, any));
+        assert_eq!(state_scope(0x400000, true), (S::ALL_COMMANDS, any), "ray tracing structures: every stage");
+        assert_eq!(state_scope(0x8 | 0x100, true), (S::ALL_COMMANDS, any), "a known state beside one not recorded here");
+        let mut a = Legacy::default();
+        a.add_all();
+        assert_eq!(a.masks(), (S::ALL_COMMANDS, S::ALL_COMMANDS, any, any));
+        // Copies, indirect arguments, depth, the reads of generic read (0xAC3).
+        assert_eq!(state_scope(0x400, true), (S::TRANSFER, A::TRANSFER_WRITE));
+        assert_eq!(state_scope(0x200, true), (S::DRAW_INDIRECT, A::INDIRECT_COMMAND_READ));
+        assert_eq!(state_scope(0x10, true).0, S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS);
+        let (gs, ga) = state_scope(0xAC3, true);
+        assert!(gs.contains(S::VERTEX_INPUT | S::TRANSFER | S::DRAW_INDIRECT | S::COMPUTE_SHADER | S::FRAGMENT_SHADER));
+        assert!(!ga.intersects(A::SHADER_WRITE | A::TRANSFER_WRITE | A::MEMORY_WRITE), "generic read writes nothing");
+        assert!(!state_scope(0x40, false).0.intersects(S::MESH_SHADER_EXT | S::TASK_SHADER_EXT | S::FRAGMENT_SHADER));
+        // Nothing added (a split transition's first half alone): nothing to record.
+        assert!(Legacy::default().is_empty());
     }
 
     #[test]

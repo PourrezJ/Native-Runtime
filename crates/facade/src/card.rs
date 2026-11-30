@@ -572,7 +572,7 @@ impl Buffer {
         };
         let bound = fits.map_err(|e| Error::new(E_INVALIDARG, e)).and_then(|()| unsafe { card.device.bind_buffer_memory(buffer, memory.memory, offset) }.map_err(|e| failed(format!("vk: a buffer's place in memory: {e:?}"))));
         if let Err(e) = bound {
-            unsafe { card.device.destroy_buffer(buffer, None) };
+            unsafe { card.destroy_buffer(buffer) };
             return Err(e);
         }
         let gpu = card.address(buffer);
@@ -594,7 +594,7 @@ impl Buffer {
         let sparse = match Sparse::new(crate::tiles::Tiling::of_buffer(needs.size), needs).and_then(|s| s.zeroed(card, buffer)) {
             Ok(s) => s,
             Err(e) => {
-                unsafe { card.device.destroy_buffer(buffer, None) };
+                unsafe { card.destroy_buffer(buffer) };
                 return Err(e);
             }
         };
@@ -614,7 +614,7 @@ impl Buffer {
     pub(crate) fn committed(card: &Arc<vk::Card>, place: vk::Place, width: u64) -> Result<Buffer> {
         // What the card needs for such a buffer, asked of one that is then let go.
         let (probe, needs) = card.buffer(width, vk::Import::No).map_err(failed)?;
-        unsafe { card.device.destroy_buffer(probe, None) };
+        unsafe { card.destroy_buffer(probe) };
         Self::placed(&HeapMemory::made(card, place, needs.size, true)?, 0, width)
     }
 
@@ -658,7 +658,7 @@ impl Drop for Buffer {
         // Its views go with it (`crate::views`), then the buffer, before its memory can (the
         // field after it holds the memory).
         crate::views::forget_buffer(&self.card, self.buffer);
-        unsafe { self.card.device.destroy_buffer(self.buffer, None) };
+        unsafe { self.card.destroy_buffer(self.buffer) };
     }
 }
 
@@ -794,7 +794,7 @@ pub(crate) fn address_of(buffer: raw::Buffer) -> Option<u64> {
 /// Direct3D's own 64 KiB line, which is what Direct3D itself answers for a buffer.
 pub(crate) fn buffer_needs(card: &vk::Card, width: u64) -> Result<(u64, u64)> {
     let (probe, needs) = card.buffer(width, vk::Import::No).map_err(failed)?;
-    unsafe { card.device.destroy_buffer(probe, None) };
+    unsafe { card.destroy_buffer(probe) };
     Ok((needs.size.max(width).next_multiple_of(LINE), needs.alignment.max(LINE)))
 }
 
@@ -940,6 +940,7 @@ impl Texture {
             create = create.push_next(&mut list);
         }
         let image = unsafe { card.device.create_image(&create, None) }.map_err(|e| failed(format!("vk: a picture: {e:?}")))?;
+        vk::census::made(vk::census::Kind::Image, 1);
         if sparse {
             // A sparse picture is a card address range of its own, made now.
             card.address_made();
@@ -959,6 +960,7 @@ impl Texture {
         let (image, ..) = Self::picture(card, desc, castable)?;
         let needs = unsafe { card.device.get_image_memory_requirements(image) };
         unsafe { card.device.destroy_image(image, None) };
+        vk::census::gone(vk::census::Kind::Image, 1);
         let many = desc.SampleDesc.Count > 1;
         let line = match desc.Alignment {
             0 => if many { 0x40_0000 } else { LINE },
@@ -991,6 +993,7 @@ impl Texture {
         let bound = fits.map_err(|e| Error::new(E_INVALIDARG, e)).and_then(|()| unsafe { card.device.bind_image_memory(image, memory.memory, offset) }.map_err(|e| failed(format!("vk: a picture's place in memory: {e:?}"))));
         if let Err(e) = bound {
             unsafe { card.device.destroy_image(image, None) };
+            vk::census::gone(vk::census::Kind::Image, 1);
             return Err(e);
         }
         placed_check(memory, offset, needs.size, image, desc);
@@ -1040,6 +1043,7 @@ impl Texture {
             Ok(s) => s,
             Err(e) => {
                 unsafe { card.device.destroy_image(image, None) };
+                vk::census::gone(vk::census::Kind::Image, 1);
                 return Err(e);
             }
         };
@@ -1058,6 +1062,7 @@ impl Texture {
         let (probe, ..) = Self::picture(card, desc, castable)?;
         let needs = unsafe { card.device.get_image_memory_requirements(probe) };
         unsafe { card.device.destroy_image(probe, None) };
+        vk::census::gone(vk::census::Kind::Image, 1);
         Self::placed(&HeapMemory::made(card, place, needs.size, false)?, 0, desc, castable)
     }
 
@@ -1122,5 +1127,6 @@ impl Drop for Texture {
             placed_gone(self.image);
         }
         unsafe { self.card.device.destroy_image(self.image, None) };
+        vk::census::gone(vk::census::Kind::Image, 1);
     }
 }

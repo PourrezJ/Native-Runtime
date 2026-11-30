@@ -61,11 +61,13 @@ struct Scope {
     area: (raw::Extent2D, u32),
 }
 
-/// The rendering scope begun, if one is, ended.
-pub(super) fn end_rendering(card: &vk::Card, r: &mut Recording) {
-    if r.applied.scope.take().is_some() {
+/// The rendering scope begun, if one is, ended: whether one was.
+pub(super) fn end_rendering(card: &vk::Card, r: &mut Recording) -> bool {
+    let begun = r.applied.scope.take().is_some();
+    if begun {
         unsafe { card.device.cmd_end_rendering(r.cb) };
     }
+    begun
 }
 
 /// The sets of the heaps a list has bound (SetDescriptorHeaps): the view heap's picture set,
@@ -154,7 +156,10 @@ fn ensure_rendering(card: &vk::Card, r: &mut Recording) -> std::result::Result<(
             return Ok(());
         }
     }
-    end_rendering(card, r);
+    if end_rendering(card, r) {
+        crate::census::hit(&crate::census::ENDED_TARGETS);
+    }
+    crate::census::hit(&crate::census::SCOPES);
     let mut colours = Vec::new();
     let mut infos = Vec::new();
     let (mut area, mut layers, mut samples) = (None::<raw::Extent2D>, u32::MAX, None);
@@ -305,6 +310,7 @@ unsafe fn bind(card: &vk::Card, r: &mut Recording, compute: bool, p: &Pipeline) 
     let (bindings, at) = if compute { (&bound.compute, &mut applied.compute) } else { (&bound.graphics, &mut applied.graphics) };
     let d = &card.device;
     if at.pipeline != p.raw {
+        crate::census::hit(&crate::census::PIPELINES);
         unsafe { d.cmd_bind_pipeline(*cb, point, p.raw) };
         at.pipeline = p.raw;
     }
@@ -312,12 +318,14 @@ unsafe fn bind(card: &vk::Card, r: &mut Recording, compute: bool, p: &Pipeline) 
     let sets = [views, samplers, p.layout.statics, view_buffers];
     let layout_changed = at.layout != p.layout.layout;
     if layout_changed || at.sets != sets {
+        crate::census::hit(&crate::census::SETS);
         unsafe { d.cmd_bind_descriptor_sets(*cb, point, p.layout.layout, crate::pipelines::VIEWS, &sets, &[]) };
         at.sets = sets;
     }
     if layout_changed || at.pushed.as_ref() != Some(&bindings.args) {
         let a = allocator.as_ref().ok_or("a list with no allocator")?;
         let pool = pool_of(a).map_err(|e| e.message())?;
+        crate::census::hit(&crate::census::PUSHES);
         unsafe { push(card, *cb, point, p, &bindings.args, pool) }?;
         at.pushed = Some(bindings.args.clone());
     }
@@ -531,6 +539,13 @@ impl List {
             }
             let (d, cb) = (&card.device, r.cb);
             let crumb = crate::crumbs::begin(card, cb, reserved, args, || format!("{} with {:?}: root args {:?}", call_name(&call), pipeline.0.name(), r.bound.graphics.args));
+            match call {
+                Draw::Indirect { max, .. } => {
+                    crate::census::hit(&crate::census::INDIRECT);
+                    crate::census::add(&crate::census::INDIRECT_MAX, max as u64);
+                }
+                _ => crate::census::hit(&crate::census::DRAWS),
+            }
             unsafe {
                 match call {
                     Draw::Plain { vertices, instances, first_vertex, first_instance } => d.cmd_draw(cb, vertices, instances, first_vertex, first_instance),
@@ -566,7 +581,10 @@ impl List {
             return;
         }
         let card = &self.card;
-        end_rendering(card, &mut r);
+        if end_rendering(card, &mut r) {
+            crate::census::hit(&crate::census::ENDED_DISPATCH);
+        }
+        crate::census::hit(&crate::census::DISPATCHES);
         let made = (|| -> std::result::Result<(), String> {
             let pipeline = r.bound.pipeline.clone().ok_or("no pipeline set")?;
             let p = pipeline.made();

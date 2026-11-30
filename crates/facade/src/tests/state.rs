@@ -240,6 +240,52 @@ fn a_command_signature_is_checked_as_direct3d_checks_it_and_kept() {
     }
 }
 
+/// The queries a recording uses are reset by its prologue, each time the list is executed; a
+/// query used twice in one recording is reset again before its second use.
+#[test]
+fn a_lists_queries_are_reset_before_it_each_run_and_one_used_twice_is_reset_between() {
+    unsafe {
+        let dev = device();
+        let card = dev.card().clone();
+        if card.facts().timestamp_bits == 0 {
+            return println!("skipped: {}'s queue keeps no timestamps", card.name());
+        }
+        let mut rig = Rig::new(&dev);
+        let mut stamps: Option<ID3D12QueryHeap> = None;
+        dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 8, NodeMask: 0 }, &mut stamps).unwrap();
+        let stamps = stamps.unwrap();
+        let back = committed(&dev, D3D12_HEAP_TYPE_READBACK, 64);
+        let (a, b) = (committed(&dev, D3D12_HEAP_TYPE_DEFAULT, 16 << 20), committed(&dev, D3D12_HEAP_TYPE_DEFAULT, 16 << 20));
+        // Query 2 written, resolved, written again after work and resolved again; query 3 once.
+        rig.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+        rig.list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 2, 1, &back, 0);
+        rig.list.CopyBufferRegion(&b, 0, &a, 0, 16 << 20);
+        rig.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+        rig.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+        rig.list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 2, 2, &back, 8);
+        rig.list.Close().unwrap();
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).unwrap();
+        let got = |n: usize| std::slice::from_raw_parts(p as *const u64, n).to_vec();
+        // The same closed list run twice: each run's values are its own (the prologue reset the
+        // queries again), later than the run before's.
+        let mut last = 0u64;
+        for run in 0..2 {
+            std::ptr::write_bytes(p as *mut u8, 0xee, 64);
+            rig.queue.ExecuteCommandLists(&[Some(rig.list.cast().unwrap())]);
+            rig.signalled += 1;
+            rig.queue.Signal(&rig.fence, rig.signalled).unwrap();
+            rig.fence.SetEventOnCompletion(rig.signalled, rig.event).unwrap();
+            assert_eq!(WaitForSingleObject(rig.event, 30_000), WAIT_OBJECT_0);
+            dev.GetDeviceRemovedReason().unwrap();
+            let v = got(3);
+            assert!(v.iter().all(|&t| t != 0xeeee_eeee_eeee_eeee), "run {run}: every query resolved: {v:#x?}");
+            assert!(v[0] > last && v[1] >= v[0] && v[2] >= v[1], "run {run}: the second write of query 2 is its own, after the first: {v:#x?} (last run {last:#x})");
+            last = v[2];
+        }
+    }
+}
+
 #[test]
 fn timestamps_grow_across_the_cards_work_and_an_occlusion_query_counts_nothing_drawn() {
     unsafe {

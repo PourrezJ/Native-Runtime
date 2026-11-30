@@ -108,6 +108,7 @@ macro_rules! values {
 }
 
 mod card;
+mod census;
 pub mod core;
 mod crumbs;
 mod descriptors;

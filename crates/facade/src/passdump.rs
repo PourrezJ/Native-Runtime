@@ -200,7 +200,7 @@ fn free_chunks(card: &vk::Card) {
     for c in std::mem::take(&mut *locked(&CHUNKS)) {
         unsafe {
             card.unmap(c.memory);
-            card.device.destroy_buffer(c.buffer, None);
+            card.destroy_buffer(c.buffer);
             card.free(c.memory, c.ty, c.size);
         }
     }

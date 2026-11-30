@@ -184,7 +184,7 @@ fn set_layout(card: &vk::Card, kinds: Option<&[raw::DescriptorType]>, most: u32)
     if kinds.is_some() {
         info = info.push_next(&mut mutable);
     }
-    unsafe { card.device.create_descriptor_set_layout(&info, None) }.map_err(|e| format!("vk: a descriptor heap's set layout ({most} {}): {e:?}", if kinds.is_none() { "samplers" } else { "views" }))
+    unsafe { card.device.create_descriptor_set_layout(&info, None) }.inspect(|_| vk::census::made(vk::census::Kind::SetLayout, 1)).map_err(|e| format!("vk: a descriptor heap's set layout ({most} {}): {e:?}", if kinds.is_none() { "samplers" } else { "views" }))
 }
 
 /// A shader-visible heap's Vulkan sets: its pool, the set its slots' pictures are in (for a
@@ -293,7 +293,7 @@ impl HeapSet {
             info = info.push_next(&mut mutable);
         }
         let d = &card.device;
-        let pool = unsafe { d.create_descriptor_pool(&info, None) }.map_err(|e| format!("vk: a descriptor heap's pool of {count}: {e:?}"))?;
+        let pool = unsafe { d.create_descriptor_pool(&info, None) }.inspect(|_| vk::census::made(vk::census::Kind::DescriptorPool, 1)).map_err(|e| format!("vk: a descriptor heap's pool of {count}: {e:?}"))?;
         let layouts: Vec<raw::DescriptorSetLayout> = std::iter::once(layout).chain(buffers).collect();
         let counts = vec![count; layouts.len()];
         let mut variable = raw::DescriptorSetVariableDescriptorCountAllocateInfo::default().descriptor_counts(&counts);
@@ -301,6 +301,7 @@ impl HeapSet {
             Ok(s) => s,
             Err(e) => {
                 unsafe { d.destroy_descriptor_pool(pool, None) };
+                vk::census::gone(vk::census::Kind::DescriptorPool, 1);
                 return Err(format!("vk: a descriptor heap's set of {count}: {e:?}"));
             }
         };
@@ -867,6 +868,7 @@ impl Drop for HeapSet {
             HELD_N.fetch_sub(before - h.writes.len(), std::sync::atomic::Ordering::AcqRel);
         }
         unsafe { self.card.device.destroy_descriptor_pool(self.pool, None) };
+        vk::census::gone(vk::census::Kind::DescriptorPool, 1);
     }
 }
 
@@ -1183,6 +1185,7 @@ pub(crate) fn forget_image(card: &vk::Card, image: raw::Image) {
         for v in views.into_values() {
             destroyed(v.as_raw());
             unsafe { card.device.destroy_image_view(v, None) };
+            vk::census::gone(vk::census::Kind::ImageView, 1);
         }
     }
 }
@@ -1196,6 +1199,7 @@ pub(crate) fn forget_buffer(card: &vk::Card, buffer: raw::Buffer) {
         for v in views.into_values() {
             destroyed(v.as_raw());
             unsafe { card.device.destroy_buffer_view(v, None) };
+            vk::census::gone(vk::census::Kind::BufferView, 1);
         }
     }
 }
@@ -1288,6 +1292,7 @@ pub(crate) fn image_view(t: &crate::card::Texture, a: ViewAsk) -> Result<(raw::I
         .subresource_range(raw::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: a.level, level_count: levels, base_array_layer: a.layer, layer_count: layers })
         .push_next(&mut usage);
     let v = unsafe { card.device.create_image_view(&info, None) }.map_err(|e| format!("vk: a picture's view ({:?} as {format:?}, {:?}): {e:?}", t.format(), a.ty))?;
+    vk::census::made(vk::census::Kind::ImageView, 1);
     views.insert(key, v);
     Ok((v, format))
 }
@@ -1307,6 +1312,7 @@ fn texel_view(res: &ID3D12Resource, format: DXGI_FORMAT, first: u64, count: u32,
         return Ok(*v);
     }
     let v = unsafe { card.device.create_buffer_view(&raw::BufferViewCreateInfo::default().buffer(buffer).format(info.vk).offset(offset).range(range), None) }.map_err(|e| format!("vk: a buffer's view as {:?}: {e:?}", info.vk))?;
+    vk::census::made(vk::census::Kind::BufferView, 1);
     views.insert(key, v);
     Ok(v)
 }
@@ -1414,6 +1420,7 @@ pub(crate) fn sampler(a: &SamplerAsk) -> Result<raw::Sampler, String> {
         info = info.push_next(&mut minmax);
     }
     let s = unsafe { card.device.create_sampler(&info, None) }.map_err(|e| format!("vk: a sampler: {e:?}"))?;
+    vk::census::made(vk::census::Kind::Sampler, 1);
     made.push((*a, s));
     Ok(s)
 }

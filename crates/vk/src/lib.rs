@@ -178,6 +178,33 @@ pub struct Enabled {
     /// VK_FORMAT_A8_UNORM_KHR (Direct3D's A8_UNORM, whose one channel is alpha when sampled,
     /// written, blended and cleared).
     pub maintenance5: bool,
+    /// VK_KHR_maintenance8: among its additions, copies between a depth (or stencil) plane and
+    /// a colour picture of a matching one-channel format (`depth_colour_copyable`), which
+    /// Direct3D makes within a format family (D32_FLOAT and R32_FLOAT, D16_UNORM and R16_FLOAT).
+    pub maintenance8: bool,
+}
+
+/// VkPhysicalDeviceMaintenance8FeaturesKHR, which the bindings of this crate's `ash` predate.
+#[repr(C)]
+struct Maintenance8Features {
+    s_type: vk::StructureType,
+    p_next: *mut c_void,
+    maintenance8: vk::Bool32,
+}
+const MAINTENANCE8_FEATURES: vk::StructureType = vk::StructureType::from_raw(1_000_574_000);
+const MAINTENANCE8_NAME: &CStr = c"VK_KHR_maintenance8";
+
+/// Whether a depth plane of `depth` and a colour picture of `colour` may be copied one into the
+/// other bit for bit with VK_KHR_maintenance8 (the specification's list of compatible
+/// depth-stencil and colour formats: 32-bit depth and the 32-bit one-channel formats, 16-bit
+/// depth and the 16-bit ones).
+pub fn depth_colour_copyable(depth: vk::Format, colour: vk::Format) -> bool {
+    use vk::Format as F;
+    match depth {
+        F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT | F::X8_D24_UNORM_PACK32 | F::D24_UNORM_S8_UINT => matches!(colour, F::R32_SFLOAT | F::R32_SINT | F::R32_UINT),
+        F::D16_UNORM | F::D16_UNORM_S8_UINT => matches!(colour, F::R16_SFLOAT | F::R16_UNORM | F::R16_SNORM | F::R16_UINT | F::R16_SINT),
+        _ => false,
+    }
 }
 
 /// What the card is and can do, read once when it is opened: Vulkan's own properties and
@@ -475,11 +502,16 @@ impl Card {
         let mut int64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
         let m5_named = v13 && has(ash::khr::maintenance5::NAME);
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+        let m8_named = v13 && has(MAINTENANCE8_NAME);
+        let mut m8 = Maintenance8Features { s_type: MAINTENANCE8_FEATURES, p_next: std::ptr::null_mut(), maintenance8: vk::FALSE };
         let fault_named = has(ash::ext::device_fault::NAME);
         let marker_named = has(ash::amd::buffer_marker::NAME);
         let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
         let report_named = utils_named && has(ash::ext::device_address_binding_report::NAME);
         let mut report = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default();
+        // The driver's memory report (`census`), asked only with ONYX_VK_MEMORY_REPORT=1.
+        let memory_report_named = census::report_asked() && has(ash::ext::device_memory_report::NAME);
+        let mut memory_report = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default();
         let mut placed_has = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default();
         let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
         let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
@@ -526,6 +558,9 @@ impl Card {
             if report_named {
                 f = f.push_next(&mut report);
             }
+            if memory_report_named {
+                f = f.push_next(&mut memory_report);
+            }
             if v13 {
                 f = f.push_next(&mut f13);
             }
@@ -544,7 +579,15 @@ impl Card {
             if query_named {
                 f = f.push_next(&mut query);
             }
+            if m8_named {
+                m8.p_next = f.p_next;
+                f.p_next = &mut m8 as *mut Maintenance8Features as *mut c_void;
+            }
             unsafe { instance.get_physical_device_features2(physical, &mut f) };
+            if m8_named {
+                f.p_next = m8.p_next;
+                m8.p_next = std::ptr::null_mut();
+            }
             f.features
         };
         let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
@@ -657,6 +700,8 @@ impl Card {
         let mut on_m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
         let mut on_fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
         let mut on_report = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default().report_address_binding(true);
+        let mut on_memory_report = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default().device_memory_report(true);
+        let mut memory_report_info = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(census::reported));
         // The settle queue (`settle_addresses`): a compute family's queue, or a second queue of the
         // one family, where the card has one.
         let settle_at = families.iter().enumerate().position(|(k, f)| k as u32 != family && f.queue_flags.contains(vk::QueueFlags::COMPUTE) && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS)).map(|k| (k as u32, 0u32)).or((families[family as usize].queue_count > 1).then_some((family, 1)));
@@ -758,6 +803,13 @@ impl Card {
         } else {
             None
         };
+        // VK_EXT_device_memory_report (ONYX_VK_MEMORY_REPORT=1): each piece of device memory the
+        // driver allocates and frees, its own too, told to `census`.
+        if memory_report_named && on(memory_report.device_memory_report) {
+            names.push(ash::ext::device_memory_report::NAME.as_ptr());
+            info = info.push_next(&mut on_memory_report).push_next(&mut memory_report_info);
+            eprintln!("vk: ONYX_VK_MEMORY_REPORT=1: the driver's memory report is on");
+        }
         if conservative_named {
             names.push(ash::ext::conservative_rasterization::NAME.as_ptr());
             enabled.conservative = true;
@@ -786,6 +838,14 @@ impl Card {
         if calibrated_named {
             names.push(ash::ext::calibrated_timestamps::NAME.as_ptr());
         }
+        // VK_KHR_maintenance8 (`Enabled::maintenance8`), linked by hand (`Maintenance8Features`).
+        let mut on_m8 = Maintenance8Features { s_type: MAINTENANCE8_FEATURES, p_next: std::ptr::null_mut(), maintenance8: vk::TRUE };
+        if m8_named && on(m8.maintenance8) {
+            names.push(MAINTENANCE8_NAME.as_ptr());
+            on_m8.p_next = info.p_next as *mut c_void;
+            info.p_next = &on_m8 as *const Maintenance8Features as *const c_void;
+            enabled.maintenance8 = true;
+        }
         let info = info.enabled_extension_names(&names);
         let device = said("the device", unsafe { instance.create_device(physical, &info, None) })?;
         let queue = unsafe { device.get_device_queue(family, 0) };
@@ -807,11 +867,14 @@ impl Card {
         if core.sparse_binding == vk::TRUE && f12.timeline_semaphore == vk::TRUE && families[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING) {
             let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             let made = unsafe { card.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) };
-            card.order = made.ok().map(|s| (s, std::sync::Mutex::new(0)));
+            card.order = made.ok().map(|s| {
+                census::made(census::Kind::Semaphore, 1);
+                (s, std::sync::Mutex::new(0))
+            });
         }
         // The memory types a buffer of ours may live in: asked once, of a buffer of one page.
         let (probe, needs) = card.buffer(4096, Import::No)?;
-        unsafe { card.device.destroy_buffer(probe, None) };
+        unsafe { card.destroy_buffer(probe) };
         card.buffer_types = needs.memory_type_bits;
         // Diagnostic: ONYX_ADDRESS_SETTLE=0 makes no settle (the fault they prevent comes back).
         let off = std::env::var("ONYX_ADDRESS_SETTLE").as_deref() == Ok("0");
@@ -872,7 +935,9 @@ impl Card {
             let d = &self.device;
             let queue = d.get_device_queue(family, index);
             let pool = said("the settle queue's pool", d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family), None))?;
+            census::made(census::Kind::CommandPool, 1);
             let cb = said("the settle queue's list", d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)))?[0];
+            census::made(census::Kind::CommandBuffer, 1);
             let (buffer, needs) = self.buffer(256, Import::No)?;
             let ty = self.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("vk: no card memory for the settle queue's buffer")?;
             let memory = self.allocate_type(ty, needs.size)?;
@@ -1000,6 +1065,7 @@ impl Card {
     pub fn allocate(&self, requirements: vk::MemoryRequirements, size: u64, flags: vk::MemoryPropertyFlags) -> Res<vk::DeviceMemory> {
         let ty = self.memory_type(requirements.memory_type_bits, flags).ok_or_else(|| format!("vk: no memory type with {flags:?} for this resource"))?;
         let m = said("memory", unsafe { self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(size.max(requirements.size)).memory_type_index(ty), None) })?;
+        census::made(census::Kind::Memory, 1);
         self.address_made();
         Ok(m)
     }
@@ -1078,6 +1144,7 @@ impl Card {
             info = info.push_next(&mut addressed);
         }
         let m = said("memory", unsafe { self.device.allocate_memory(&info, None) })?;
+        census::made(census::Kind::Memory, 1);
         self.address_made();
         self.in_use[self.memory.memory_types[ty as usize].heap_index as usize].fetch_add(size, Ordering::Relaxed);
         Ok(m)
@@ -1089,6 +1156,7 @@ impl Card {
     /// Nothing may use `memory` any more: no buffer bound to it is used again, no mapping read.
     pub unsafe fn free(&self, memory: vk::DeviceMemory, ty: u32, size: u64) {
         unsafe { self.device.free_memory(memory, None) };
+        census::gone(census::Kind::Memory, 1);
         self.in_use[self.memory.memory_types[ty as usize].heap_index as usize].fetch_sub(size, Ordering::Relaxed);
     }
 
@@ -1113,6 +1181,7 @@ impl Card {
             info = info.push_next(&mut external);
         }
         let b = said("a buffer", unsafe { self.device.create_buffer(&info, None) })?;
+        census::made(census::Kind::Buffer, 1);
         Ok((b, unsafe { self.device.get_buffer_memory_requirements(b) }))
     }
 
@@ -1156,8 +1225,17 @@ impl Card {
         let (over, _) = self.buffer(size, Import::No)?;
         let d = &self.device;
         let r = said("a buffer's place in memory", unsafe { d.bind_buffer_memory(over, memory, 0) }).and_then(|()| self.run(|list| unsafe { d.cmd_fill_buffer(list, over, 0, vk::WHOLE_SIZE, 0) }));
-        unsafe { d.destroy_buffer(over, None) };
+        unsafe { self.destroy_buffer(over) };
         r
+    }
+
+    /// A buffer of `buffer`'s (or `sparse_buffer`'s) destroyed, and counted gone (`census`).
+    ///
+    /// # Safety
+    /// Nothing may use `buffer` any more.
+    pub unsafe fn destroy_buffer(&self, buffer: vk::Buffer) {
+        unsafe { self.device.destroy_buffer(buffer, None) };
+        census::gone(census::Kind::Buffer, 1);
     }
 
     /// The line the address and size of processor memory given to the card sit on
@@ -1195,6 +1273,7 @@ impl Card {
             info = info.push_next(&mut addressed);
         }
         let m = unsafe { self.device.allocate_memory(&info, None) }.map_err(|e| format!("vk: the card refused {size:#x} bytes of processor memory at {at:p}: {e:?}"))?;
+        census::made(census::Kind::Memory, 1);
         self.address_made();
         self.in_use[self.memory.memory_types[ty as usize].heap_index as usize].fetch_add(size, Ordering::Relaxed);
         Ok((m, ty))
@@ -1221,7 +1300,7 @@ impl Card {
         let mut found = vk::MemoryFdPropertiesKHR::default();
         said("a dma-buf's memory types", unsafe { x.get_memory_fd_properties(kind, fd.as_raw_fd(), &mut found) })?;
         let (probe, needs) = self.buffer(size.min(1 << 20), Import::DmaBuf)?;
-        unsafe { self.device.destroy_buffer(probe, None) };
+        unsafe { self.destroy_buffer(probe) };
         let allowed = found.memory_type_bits & needs.memory_type_bits;
         let ty = (0..self.memory.memory_type_count).find(|i| allowed & (1 << i) != 0).ok_or_else(|| format!("vk: no memory type takes this dma-buf (the driver allows {:#x}, buffers {:#x})", found.memory_type_bits, needs.memory_type_bits))?;
         let raw = fd.into_raw_fd();
@@ -1233,6 +1312,7 @@ impl Card {
         }
         match unsafe { self.device.allocate_memory(&info, None) } {
             Ok(m) => {
+                census::made(census::Kind::Memory, 1);
                 self.address_made();
                 self.in_use[self.memory.memory_types[ty as usize].heap_index as usize].fetch_add(size, Ordering::Relaxed);
                 Ok((m, ty))
@@ -1332,7 +1412,18 @@ impl Card {
     /// A timeline semaphore at `initial` (a Direct3D fence's card side).
     pub fn timeline(&self, initial: u64) -> Res<vk::Semaphore> {
         let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(initial);
-        said("a timeline semaphore", unsafe { self.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) })
+        let s = said("a timeline semaphore", unsafe { self.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) })?;
+        census::made(census::Kind::Semaphore, 1);
+        Ok(s)
+    }
+
+    /// A semaphore of `timeline`'s destroyed, and counted gone (`census`).
+    ///
+    /// # Safety
+    /// Nothing given to the card may still wait for or signal it.
+    pub unsafe fn destroy_semaphore(&self, semaphore: vk::Semaphore) {
+        unsafe { self.device.destroy_semaphore(semaphore, None) };
+        census::gone(census::Kind::Semaphore, 1);
     }
 
     /// A timeline semaphore raised to `value` from the processor.
@@ -1365,6 +1456,7 @@ impl Card {
         }
         let info = vk::BufferCreateInfo::default().size(size).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
         let b = said("a sparse buffer", unsafe { self.device.create_buffer(&info, None) })?;
+        census::made(census::Kind::Buffer, 1);
         self.address_made();
         Ok((b, unsafe { self.device.get_buffer_memory_requirements(b) }))
     }
@@ -1638,6 +1730,7 @@ pub fn udmabuf(memfd: i32, offset: u64, size: u64) -> Res<std::os::fd::OwnedFd> 
 }
 
 pub mod bindings;
+pub mod census;
 
 #[cfg(test)]
 mod tests;
