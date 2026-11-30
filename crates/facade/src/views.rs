@@ -16,7 +16,10 @@
 //! - **A descriptor is written into the set when its slot is written**: CreateShaderResourceView,
 //!   CreateUnorderedAccessView, CreateConstantBufferView and CreateSampler at a slot of a
 //!   shader-visible heap, and CopyDescriptorsSimple into one (`crate::descriptors` calls
-//!   `HeapSet::write` with the slot's new record). A heap that is not shader-visible has no
+//!   `HeapSet::write` with the slot's new record). A descriptor of a resource whose card address
+//!   range is not yet in the card's address map is held until it is, and written before the next
+//!   submission in any case (`HeapSet::write_after`): its writer does not wait for the card.
+//!   A heap that is not shader-visible has no
 //!   set: its records are copied out of it, and the copy makes the Vulkan descriptor from the
 //!   record (`descriptor`), as the program will read it.
 //! - **The Vulkan objects a descriptor needs** (a picture's view, a typed buffer's view, a
@@ -89,7 +92,7 @@ impl Tally {
                             let (ours_local, ours_other) = s.card.allocated();
                             format!("; card memory used {} of {} MiB, processor memory given {} of {} MiB (of which allocated or imported by us: {} and {} MiB; pinned processor memory {} MiB, processor-memory heaps {} MiB, allocators' upload blocks {} MiB, allocators {}, their resets {})", of(true, |x| x.usage), of(true, |x| x.budget), of(false, |x| x.usage), of(false, |x| x.budget), ours_local >> 20, ours_other >> 20, crate::card::pinned_bytes() >> 20, crate::card::SYSTEM_HEAPS.load(r) >> 20, crate::work::UPLOAD_CHUNKS.load(r) >> 20, crate::work::ALLOCATORS.load(r), crate::work::RESETS.load(r))
                         });
-                        eprintln!("facade: pipelines made {}, refused {}; draws and dispatches recorded {}, left out {}; heap descriptors written {}, not made {}; resources let go while the card had work given before (kept until it was done) {kept}; shown slots of resources that went made null {nulled}; empty records given the null descriptor {empty}; queue waits on the card {waits}; address map settles before a heap write {settles} ({settle_us} us in all, the longest {settle_max} us){memory}", now[0], now[1], now[2], now[3], now[4], now[5]);
+                        eprintln!("facade: pipelines made {}, refused {}; draws and dispatches recorded {}, left out {}; heap descriptors written {}, not made {}; resources let go while the card had work given before (kept until it was done) {kept}; shown slots of resources that went made null {nulled}; empty records given the null descriptor {empty}; queue waits on the card {waits}; address map settles waited for {settles} ({settle_us} us in all, the longest {settle_max} us); slot writes held for the address map {} (processor signals raised behind them {}; the processor's waits for them: at a submission {}, {} us; at a processor's signal {}, {} us; settles seen done after their submission, under 0.25/1/4/16/64 ms and over: {:?}){memory}", now[0], now[1], now[2], now[3], now[4], now[5], HELD_EVER.load(r), SIGNALS_HELD.load(r), FLUSH_WAITS[0].load(r), FLUSH_WAIT_US[0].load(r), FLUSH_WAITS[1].load(r), FLUSH_WAIT_US[1].load(r), vk::SETTLE_LATENCY.each_ref().map(|a| a.load(r)));
                         last = now;
                     }
                 }
@@ -322,22 +325,26 @@ impl HeapSet {
         }
     }
 
-    /// Before a descriptor of `slot`'s resource is written into a shader-visible slot: the card
-    /// address range the resource is in (a reserved resource's own, its memory's) in the card's
-    /// address map. Work already given to the card may read the slot (the game writes slots the
-    /// frame on the card reads, as the console allows), and a range is put in the map on the
-    /// card's own time, after work given before it was made has begun: such work reading the
-    /// range before then faults, and on the Radeon its waves never return (the queue is reset
-    /// two seconds later and the device is lost).
-    pub(crate) fn settle_for(&self, slot: &Slot) {
+    /// What a descriptor of `slot`'s resource written into a shader-visible slot waits for: the
+    /// card's count of address ranges made (`vk::Card::addresses_made`) up to which the address
+    /// map must hold ranges before the descriptor is in the set; 0 when it is known to hold the
+    /// resource's already. Work already given to the card may read the slot (the game writes
+    /// slots the frame on the card reads, as the console allows), and a range is put in the map
+    /// on the card's own time, after work given before it was made has begun: such work reading
+    /// the range before then faults, and on the Radeon its waves never return (the queue is
+    /// reset two seconds later and the device is lost). So such a write is held (`write_after`)
+    /// until the map holds the range, not written at once.
+    pub(crate) fn needs(&self, slot: &Slot) -> u64 {
         let card = &self.card;
         if card.addresses_settled() {
-            return;
+            return 0;
         }
-        let Some(r) = crate::descriptors::resource(slot.resource()) else { return };
+        let Some(r) = crate::descriptors::resource(slot.resource()) else { return 0 };
         let made = r.texture().map(|t| t.address_made()).or_else(|| r.buffer().map(|b| b.address_made())).unwrap_or(0);
-        if let Err(e) = card.settle_addresses_to(made) {
-            once("a heap write's settle of the card's address map", || e);
+        if card.settled_to(made) {
+            0
+        } else {
+            made
         }
     }
 
@@ -350,10 +357,7 @@ impl HeapSet {
             return None;
         }
         let d = match descriptor(slot) {
-            Ok(Some(d)) => {
-                self.settle_for(slot);
-                d
-            }
+            Ok(Some(d)) => d,
             // An empty record (zero bytes: the console's null descriptor) or one that makes no
             // descriptor: the slot reads zeros through any kind, never what it held before.
             Ok(None) => {
@@ -373,15 +377,56 @@ impl HeapSet {
                 return None;
             }
         };
-        self.write_made(index, d, WRITTEN_MADE).then_some(d)
+        let needs = self.needs(slot);
+        self.write_after(index, d, WRITTEN_MADE, needs).then_some(d)
     }
 
-    /// Slot `index` given the descriptor `d` (made from a record now or before; its handles
+    /// `write_after` with nothing to wait for (a descriptor whose resource's range the map
+    /// holds, or a null one).
+    pub(crate) fn write_made(&self, index: u32, d: Descriptor, how: u8) -> bool {
+        self.write_after(index, d, how, 0)
+    }
+
+    /// Slot `index` given the descriptor `d` (`apply`), once the card's address map holds the
+    /// ranges made up to `needs` (`needs`; 0: at once). A write that must wait is held, in the
+    /// order of the writes (`Held`): every later write of the same slot is held behind it, so a
+    /// slot ends with its last write; the held writes are made as soon as the map holds their
+    /// ranges (a thread of ours waits for that), and in any case before the next submission to
+    /// the card and before the processor signals a fence (`flush_held`), which are the only
+    /// ways work on the card can be told to read what the processor wrote. So the writer never
+    /// waits for the card's map. False when it is not written (of the wrong kind of heap, said).
+    pub(crate) fn write_after(&self, index: u32, d: Descriptor, how: u8, needs: u64) -> bool {
+        if index >= self.count {
+            return false;
+        }
+        if self.samplers != matches!(d, Descriptor::Sampler(_)) {
+            once("a descriptor of the wrong kind of heap", || format!("{d:?} into a {} heap", if self.samplers { "sampler" } else { "view" }));
+            return false;
+        }
+        if needs == 0 && HELD_N.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return self.apply(index, d, how);
+        }
+        let key = (self as *const HeapSet as usize, index);
+        let mut h = held();
+        let needs = if needs != 0 && self.card.settled_to(needs) { 0 } else { needs };
+        if needs == 0 && !h.slots.contains_key(&key) {
+            return self.apply(index, d, how);
+        }
+        h.writes.push_back(Held { set: key.0, index, d, how, needs, signal: None });
+        *h.slots.entry(key).or_insert(0) += 1;
+        HELD_N.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        HELD_EVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        drop(h);
+        applier().notify_one();
+        true
+    }
+
+    /// Slot `index` given the descriptor `d` now (made from a record now or before; its handles
     /// live), in the set of its kind; in the other set the null descriptor, when the slot held
     /// something else of that set's kind before (one write, two or three descriptors, in one
     /// update). False when it is not written (of the wrong kind of heap, said). `how`: one of
     /// `WRITTEN_*`, for the diagnostic's log.
-    pub(crate) fn write_made(&self, index: u32, d: Descriptor, how: u8) -> bool {
+    fn apply(&self, index: u32, d: Descriptor, how: u8) -> bool {
         if index >= self.count {
             return false;
         }
@@ -444,8 +489,186 @@ impl HeapSet {
     }
 }
 
+/// A slot write held until the card's address map holds its resource's range
+/// (`HeapSet::write_after`): the set (its address; a set going takes its writes out first), the
+/// slot, the descriptor, how it was made, and the count of ranges made it waits for.
+struct Held {
+    set: usize,
+    index: u32,
+    d: Descriptor,
+    how: u8,
+    needs: u64,
+    /// Not a write: a fence's timeline raised to its value from the processor once every write
+    /// held before it is made (`signal_after_held`; `set` is 0).
+    signal: Option<(raw::Semaphore, u64)>,
+}
+
+/// The held writes in the order they were made, and per (set, slot) how many of them there are.
+#[derive(Default)]
+struct HeldWrites {
+    writes: std::collections::VecDeque<Held>,
+    slots: HashMap<(usize, u32), u32>,
+}
+
+/// Held writes now (read without the lock: none held lets a write go at once).
+static HELD_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Writes ever held, and the processor's waits for held writes at a submission or a signal
+/// (`flush_held`) that found their ranges not yet in the map: the count and microseconds.
+pub(crate) static HELD_EVER: AtomicU64 = AtomicU64::new(0);
+/// Index 0: at a submission; 1: at a processor signal.
+pub(crate) static FLUSH_WAITS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+pub(crate) static FLUSH_WAIT_US: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn held_writes() -> &'static (Mutex<HeldWrites>, std::sync::Condvar) {
+    static H: OnceLock<(Mutex<HeldWrites>, std::sync::Condvar)> = OnceLock::new();
+    H.get_or_init(Default::default)
+}
+
+fn held() -> std::sync::MutexGuard<'static, HeldWrites> {
+    held_writes().0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The condition the applier thread waits on, the thread started at the first ask: it waits
+/// for the card's map to hold the first held write's range, then makes every held write whose
+/// range it holds, in order.
+fn applier() -> &'static std::sync::Condvar {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("facade: held slot writes".into()).spawn(|| {
+            let Ok(card) = crate::card::shared() else { return };
+            loop {
+                let first = {
+                    let mut h = held();
+                    while h.writes.is_empty() {
+                        h = held_writes().1.wait(h).unwrap_or_else(|e| e.into_inner());
+                    }
+                    h.writes.front().map_or(0, |w| w.needs)
+                };
+                if let Err(e) = card.settle_addresses_to(first) {
+                    // The card takes no more work: what is held is let go (null) rather than kept.
+                    once("a held slot write's settle of the card's address map", || e);
+                    let mut h = held();
+                    HELD_N.fetch_sub(h.writes.len(), std::sync::atomic::Ordering::AcqRel);
+                    h.writes.clear();
+                    h.slots.clear();
+                    continue;
+                }
+                apply_settled(&card, &mut held());
+            }
+        });
+    });
+    &held_writes().1
+}
+
+/// The held writes from the first on whose ranges the map holds (`settled_to`), made, in order,
+/// up to the first that must wait.
+fn apply_settled(card: &vk::Card, h: &mut HeldWrites) {
+    while let Some(w) = h.writes.front() {
+        if !card.settled_to(w.needs) {
+            break;
+        }
+        let w = h.writes.pop_front().unwrap();
+        if let Some((semaphore, value)) = w.signal {
+            if let Err(e) = card.signal_timeline(semaphore, value) {
+                once("a fence's raise held behind slot writes", || e);
+            }
+            HELD_N.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            continue;
+        }
+        let key = (w.set, w.index);
+        if let Some(n) = h.slots.get_mut(&key) {
+            *n -= 1;
+            if *n == 0 {
+                h.slots.remove(&key);
+            }
+        }
+        // SAFETY: a set takes its held writes out under this lock before it goes (`Drop`).
+        let set = unsafe { &*(w.set as *const HeapSet) };
+        set.apply(w.index, w.d, w.how);
+        HELD_N.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Every write held so far made now, the processor waiting for the card's map to hold their
+/// ranges if it does not yet: before work is given to the card and before the processor
+/// signals a fence, since either may let work on the card read the slots (the writes came
+/// before it). With none held, nothing.
+pub(crate) fn flush_held(at_signal: bool) {
+    if HELD_N.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let Ok(card) = crate::card::shared() else { return };
+    let most = held().writes.iter().map(|w| w.needs).max().unwrap_or(0);
+    if !card.settled_to(most) {
+        let t = std::time::Instant::now();
+        if let Err(e) = card.settle_addresses_to(most) {
+            once("a held slot write's settle of the card's address map", || e);
+        }
+        FLUSH_WAITS[at_signal as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        FLUSH_WAIT_US[at_signal as usize].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    // Writes held after `most` was read came after the caller's point: they may stay held.
+    apply_settled(&card, &mut held());
+}
+
+/// A processor's signal of a fence (`crate::work::Fence::signal_now`) while slot writes are
+/// held: its timeline raised to `value` once they are made (work on the card waiting for it may
+/// read them), the signaller not waiting. False when none is held: the caller raises it itself.
+pub(crate) fn signal_after_held(semaphore: raw::Semaphore, value: u64) -> bool {
+    if HELD_N.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    let mut h = held();
+    if h.writes.is_empty() {
+        return false;
+    }
+    h.writes.push_back(Held { set: 0, index: 0, d: Descriptor::Null(raw::DescriptorType::SAMPLED_IMAGE), how: 0, needs: 0, signal: Some((semaphore, value)) });
+    HELD_N.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    SIGNALS_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    drop(h);
+    applier().notify_one();
+    true
+}
+
+/// Processor signals whose card side waited for held slot writes (`signal_after_held`).
+pub(crate) static SIGNALS_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// Held writes of descriptors naming views or a buffer about to be destroyed (`forget_image`,
+/// `forget_buffer`) made null instead: the handles must not reach a set once destroyed, and a
+/// slot showing a resource that went reads zeros (`crate::descriptors`'s rule at a release).
+fn unhold(images: &[u64], texels: &[u64], buffer: Option<raw::Buffer>) {
+    use raw::Handle;
+    if HELD_N.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    for w in held().writes.iter_mut() {
+        let gone = match w.d {
+            Descriptor::Image(_, v) => images.contains(&v.as_raw()),
+            Descriptor::Texel(_, v) => texels.contains(&v.as_raw()),
+            Descriptor::Buffer(_, b, _, _) => Some(b) == buffer,
+            _ => false,
+        };
+        if gone {
+            let ty = match w.d {
+                Descriptor::Image(t, _) | Descriptor::Texel(t, _) | Descriptor::Buffer(t, ..) => t,
+                _ => raw::DescriptorType::SAMPLED_IMAGE,
+            };
+            w.d = Descriptor::Null(ty);
+            w.needs = 0;
+        }
+    }
+}
+
 impl Drop for HeapSet {
     fn drop(&mut self) {
+        if HELD_N.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            let me = self as *const HeapSet as usize;
+            let mut h = held();
+            let before = h.writes.len();
+            h.writes.retain(|w| w.set != me);
+            h.slots.retain(|k, _| k.0 != me);
+            HELD_N.fetch_sub(before - h.writes.len(), std::sync::atomic::Ordering::AcqRel);
+        }
         unsafe { self.card.device.destroy_descriptor_pool(self.pool, None) };
     }
 }
@@ -757,7 +980,9 @@ pub(crate) fn destroyed_at(view: u64) -> Option<u64> {
 /// The picture is going: its views go first.
 pub(crate) fn forget_image(card: &vk::Card, image: raw::Image) {
     use raw::Handle;
-    if let Some(views) = image_views().lock().unwrap_or_else(|e| e.into_inner()).remove(&image.as_raw()) {
+    let views = image_views().lock().unwrap_or_else(|e| e.into_inner()).remove(&image.as_raw());
+    if let Some(views) = views {
+        unhold(&views.values().map(|v| v.as_raw()).collect::<Vec<_>>(), &[], None);
         for v in views.into_values() {
             destroyed(v.as_raw());
             unsafe { card.device.destroy_image_view(v, None) };
@@ -768,7 +993,9 @@ pub(crate) fn forget_image(card: &vk::Card, image: raw::Image) {
 /// The buffer is going: its typed views go first.
 pub(crate) fn forget_buffer(card: &vk::Card, buffer: raw::Buffer) {
     use raw::Handle;
-    if let Some(views) = buffer_views().lock().unwrap_or_else(|e| e.into_inner()).remove(&buffer.as_raw()) {
+    let views = buffer_views().lock().unwrap_or_else(|e| e.into_inner()).remove(&buffer.as_raw());
+    unhold(&[], &views.as_ref().map_or(Vec::new(), |v| v.values().map(|v| v.as_raw()).collect()), Some(buffer));
+    if let Some(views) = views {
         for v in views.into_values() {
             destroyed(v.as_raw());
             unsafe { card.device.destroy_buffer_view(v, None) };
@@ -992,4 +1219,59 @@ pub(crate) fn sampler(a: &SamplerAsk) -> Result<raw::Sampler, String> {
     let s = unsafe { card.device.create_sampler(&info, None) }.map_err(|e| format!("vk: a sampler: {e:?}"))?;
     made.push((*a, s));
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A slot write that waits for the card's address map (`write_after` with a count of ranges
+    /// not yet settled) does not hold its writer; a later write of the same slot with nothing to
+    /// wait for goes behind it, so the slot ends with the later one; a slot with no held write is
+    /// written at once; and `flush_held` (at every submission and processor signal) leaves
+    /// nothing of the set held, each slot with its last write.
+    #[test]
+    fn a_write_waiting_for_the_address_map_is_held_its_slots_later_writes_go_behind_it_and_a_flush_makes_them() {
+        let Ok(s) = shared() else { return println!("skipped: no card with the views' layouts") };
+        let card = s.card.clone();
+        if card.settled_to(u64::MAX) {
+            return println!("skipped: {} has no settle queue (writes never wait)", card.name());
+        }
+        let set = HeapSet::new(false, 8).unwrap();
+        let (buffer, needs_memory) = card.buffer(256, vk::Import::No).unwrap();
+        let ty = card.memory_type(needs_memory.memory_type_bits, raw::MemoryPropertyFlags::DEVICE_LOCAL).unwrap();
+        let memory = card.allocate_type(ty, needs_memory.size).unwrap();
+        unsafe { card.device.bind_buffer_memory(buffer, memory, 0) }.unwrap();
+        let buf = Descriptor::Buffer(raw::DescriptorType::STORAGE_BUFFER, buffer, 0, 256);
+        let null = Descriptor::Null(raw::DescriptorType::STORAGE_BUFFER);
+        let kind = |i: usize| set.writing.lock().unwrap()[i];
+        // A range made now, which no settle has been waited for yet.
+        card.address_made();
+        let needs = card.addresses_made();
+        assert!(set.write_after(3, buf, WRITTEN_MADE, needs));
+        assert!(set.write_after(3, null, WRITTEN_MADE, 0), "a later write of a held slot is taken");
+        assert!(set.write_after(5, buf, WRITTEN_MADE, needs));
+        assert!(set.write_after(4, buf, WRITTEN_MADE, 0));
+        assert_eq!(kind(4), KIND_BUFFER, "a slot with no held write is written at once");
+        // A processor's signal meanwhile: raised behind the held writes, or by its caller when
+        // none is held any more.
+        let timeline = card.timeline(0).unwrap();
+        let behind = signal_after_held(timeline, 5);
+        if !behind {
+            card.signal_timeline(timeline, 5).unwrap();
+        }
+        flush_held(false);
+        assert_eq!(card.timeline_value(timeline).unwrap(), 5, "the fence's card side has its value after the flush (raised behind the writes: {behind})");
+        unsafe { card.device.destroy_semaphore(timeline, None) };
+        assert!(card.settled_to(needs), "the flush waited for the map to hold the range");
+        let me = &set as *const HeapSet as usize;
+        assert!(held().writes.iter().all(|w| w.set != me), "nothing of the set is held after a flush");
+        assert_eq!(kind(5), KIND_BUFFER, "the held write is in the set");
+        assert_eq!(kind(3), KIND_NULL, "the slot ends with its last write, made after the held one");
+        drop(set);
+        unsafe {
+            card.device.destroy_buffer(buffer, None);
+            card.free(memory, ty, needs_memory.size);
+        }
+    }
 }

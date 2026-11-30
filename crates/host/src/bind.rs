@@ -922,6 +922,10 @@ pub(crate) fn run(tables: &[Exports]) -> ! {
     #[cfg(not(windows))]
     {
         win::fault::install();
+        // Diag: ONYX_SAMPLE=<from>-<to> samples every thread's wall time (win::sampler).
+        if let Some(run) = std::env::var_os("ONYX_RUN") {
+            win::sampler::start(crate::paths::logs_dir().join(run));
+        }
         log!("host: on Linux a fault ends the run with a short report (the place and the callers found on the stack); the run's full crash report is not written yet");
     }
     crate::timer::start();

@@ -577,3 +577,65 @@ fn the_driver_reports_the_card_addresses_it_binds_where_it_can() {
 fn card_requirements(card: &Card, b: vk::Buffer) -> vk::MemoryRequirements {
     unsafe { card.device.get_buffer_memory_requirements(b) }
 }
+
+/// Why a settle (`Card::settle_addresses_to`) can take as long as the card's work in flight: a
+/// new card address range enters the card's address map at once while the card runs long work,
+/// but when memory was freed just before, only once all the work given before the free has
+/// finished (the range taken out waits for it, and every range made after waits in line). Measured on the RX
+/// 6950 XT (RADV): 0.06 ms against 694 ms, 30 ms into a 720 ms submission. Slow (seconds) and of
+/// the driver, not of this crate: run alone, `-- --ignored`.
+#[test]
+#[ignore = "a measurement of the driver (seconds of card work): cargo test -p vk --offline --lib a_new_range_waits_for_the_work -- --ignored --nocapture"]
+fn a_new_range_waits_for_the_work_given_before_a_free_and_only_then() {
+    let card = Card::open().unwrap();
+    if card.settle.is_none() {
+        return println!("skipped: {} has no settle queue", card.name);
+    }
+    let d = &card.device;
+    let size = 256u64 << 20;
+    let (big, req) = buffer(&card, size, vk::BufferUsageFlags::TRANSFER_DST);
+    let ty = card.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap();
+    let mem = card.allocate_type(ty, req.size).unwrap();
+    unsafe { d.bind_buffer_memory(big, mem, 0) }.unwrap();
+    let pool = unsafe { d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(card.family), None) }.unwrap();
+    let cb = unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)) }.unwrap()[0];
+    unsafe { d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()) }.unwrap();
+    for k in 0..1500u32 {
+        unsafe { d.cmd_fill_buffer(cb, big, 0, vk::WHOLE_SIZE, k) };
+    }
+    unsafe { d.end_command_buffer(cb) }.unwrap();
+    let mut took = Vec::new();
+    for free_first in [false, true] {
+        let small = card.allocate_type(ty, 1 << 20).unwrap();
+        card.settle_addresses().unwrap();
+        let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }.unwrap();
+        let t0 = std::time::Instant::now();
+        card.submit(&[cb], &[], &[], fence).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        if free_first {
+            unsafe { card.free(small, ty, 1 << 20) };
+        }
+        let fresh = card.allocate_type(ty, 1 << 20).unwrap();
+        let t = std::time::Instant::now();
+        card.settle_addresses().unwrap();
+        let settle = t.elapsed();
+        unsafe { d.wait_for_fences(&[fence], true, u64::MAX) }.unwrap();
+        let ran = t0.elapsed();
+        println!("on {}: memory freed first {free_first}: the new range settled in {settle:?}; the work ran {ran:?}, the range made {:?} in", card.name, t - t0);
+        took.push((settle, ran - (t - t0)));
+        unsafe {
+            d.destroy_fence(fence, None);
+            card.free(fresh, ty, 1 << 20);
+            if !free_first {
+                card.free(small, ty, 1 << 20);
+            }
+        }
+    }
+    unsafe {
+        d.destroy_command_pool(pool, None);
+        d.destroy_buffer(big, None);
+        card.free(mem, ty, req.size);
+    }
+    assert!(took[0].0 * 10 < took[0].1, "with nothing freed, a new range settles long before the work ends: {:?}", took[0]);
+    assert!(took[1].0 * 10 > took[1].1 * 8, "with memory freed first, it settles only about when the work ends: {:?}", took[1]);
+}

@@ -334,8 +334,7 @@ pub(crate) fn copy(count: u32, to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_
             let slot = unsafe { &*(to.ptr as *const Slot).add(i) };
             if let Some(d) = dst.made(d0 + i).get() {
                 if let Some(_held) = alive(slot) {
-                    set.settle_for(slot);
-                    if set.write_made(d0 as u32 + i as u32, d, crate::views::WRITTEN_KEPT) {
+                    if set.write_after(d0 as u32 + i as u32, d, crate::views::WRITTEN_KEPT, set.needs(slot)) {
                         show(slot, dst.base, (d0 + i) as u32);
                     }
                     continue;

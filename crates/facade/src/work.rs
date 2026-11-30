@@ -415,6 +415,9 @@ impl Engine {
 
     /// One of `submit` (binary semaphores) and `submit_timeline` (timeline ones): not both.
     fn submit_any(&self, lists: &[raw::CommandBuffer], wait: &[(raw::Semaphore, raw::PipelineStageFlags)], signal: &[raw::Semaphore], tw: &[(raw::Semaphore, u64)], ts: &[(raw::Semaphore, u64)], fence: raw::Fence) {
+        // Slot writes made before this submission and held for the card's address map are in
+        // the sets first (`crate::views::flush_held`): the work may read them.
+        crate::views::flush_held(false);
         crate::passdump::submitted(lists);
         crate::crumbs::submitted(lists);
         let timeline = !tw.is_empty() || !ts.is_empty();
@@ -576,6 +579,8 @@ struct Timeline {
 
 impl Drop for Timeline {
     fn drop(&mut self) {
+        // A raise of it still held behind slot writes is made first (`signal_now`).
+        crate::views::flush_held(true);
         // Destroyed once the card is past what was given it before (a wait may still name it).
         struct Gone(Arc<vk::Card>, raw::Semaphore);
         impl Drop for Gone {
@@ -629,12 +634,16 @@ impl Fence {
     }
 
     /// ID3D12Fence::Signal: the fence gets `value` from the processor, on the card's side too.
+    /// Work on the card waiting for the value may read slots written before the signal: while
+    /// slot writes are held for the card's address map (`crate::views::signal_after_held`), the
+    /// card's side is raised once they are in the sets, by the thread that makes them, and the
+    /// caller does not wait for them. The processor's side has the value at once.
     pub(crate) fn signal_now(&self, value: u64) {
         {
             let mut s = locked(&self.state);
             match &self.timeline {
                 Some(t) if !s.fell && value > s.promised => {
-                    if t.card.signal_timeline(t.semaphore, value).is_err() {
+                    if !crate::views::signal_after_held(t.semaphore, value) && t.card.signal_timeline(t.semaphore, value).is_err() {
                         s.fell = true;
                     }
                     s.promised = value;

@@ -26,6 +26,7 @@ pub mod modules;
 mod owed;
 pub mod pool;
 pub mod process;
+pub mod sampler;
 mod suspend;
 mod sync;
 pub mod system;

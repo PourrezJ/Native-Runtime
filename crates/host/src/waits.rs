@@ -131,7 +131,15 @@ fn hold<R>(call: usize, objects: &[usize], timeout: u32, f: impl FnOnce() -> R, 
         s.timeout.store(timeout, Relaxed);
         s.reported.store(false, Relaxed);
         s.start.store(now_ms(), Relaxed);
+        let t = Instant::now();
         let r = f();
+        if totals_on() {
+            let us = t.elapsed().as_micros() as u64;
+            let mut g = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+            let e = g.get_or_insert_with(HashMap::new).entry((s.tid, objects.first().copied().unwrap_or(0))).or_insert((0, 0));
+            e.0 += us;
+            e.1 += 1;
+        }
         let t0 = s.start.swap(0, Relaxed);
         if s.reported.load(Relaxed) {
             crate::log!("wait over: {:.1} s, present {}: thread {} after {:.1} s: {}", crate::meter::since_launch(), crate::meter::presents(), s.tid, (now_ms() - t0) as f64 / 1000.0, done(&r));
@@ -175,6 +183,34 @@ pub(crate) fn sleep(ms: u32, f: impl FnOnce()) {
     let e = g.get_or_insert_with(HashMap::new).entry(at).or_insert((0, 0));
     e.0 += took;
     e.1 += 1;
+}
+
+/// Diag `ONYX_WAIT_TOTALS=1`: the time each thread waited on each object (its first, for a wait
+/// on several), logged every ten seconds, the largest first (`totals`): which object a thread of
+/// the game's frame waits for, and how long.
+fn totals_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ONYX_WAIT_TOTALS").as_deref() == Ok("1"))
+}
+static TOTALS: Mutex<Option<HashMap<(u32, usize), (u64, u64)>>> = Mutex::new(None);
+
+/// The last ten seconds' waits by thread and object: each thread's four longest, of threads that
+/// waited less than nine seconds in all (the others are idle).
+fn totals() -> Vec<String> {
+    let t = TOTALS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let mut per: HashMap<u32, u64> = HashMap::new();
+    for ((tid, _), (us, _)) in &t {
+        *per.entry(*tid).or_insert(0) += us;
+    }
+    let mut v: Vec<_> = t.into_iter().filter(|((tid, _), _)| per[tid] < 9_000_000).collect();
+    v.sort_by(|a, b| (a.0 .0, b.1 .0).cmp(&(b.0 .0, a.1 .0)));
+    let mut kept: HashMap<u32, usize> = HashMap::new();
+    v.retain(|((tid, _), _)| {
+        let k = kept.entry(*tid).or_insert(0);
+        *k += 1;
+        *k <= 4
+    });
+    v.into_iter().map(|((tid, o), (us, n))| format!("waits: {:.1} s, present {}: thread {tid} waited {} ms in 10 s ({n} waits) on {}", crate::meter::since_launch(), crate::meter::presents(), us / 1000, if o == 0 { "nothing (a sleep)".into() } else { named(o) })).collect()
 }
 
 /// This second's sleeps by caller: (microseconds, calls).
@@ -253,6 +289,11 @@ fn watcher() {
                     crate::log!("{l}");
                 }
                 tick += 1;
+                if tick % 40 == 0 && totals_on() {
+                    for l in totals() {
+                        crate::log!("{l}");
+                    }
+                }
                 if tick % 4 == 0 {
                     let slept = SLEPT.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
                     for l in polls(slept) {

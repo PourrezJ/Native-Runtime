@@ -105,6 +105,10 @@ pub struct Card {
 pub static SETTLES: AtomicU64 = AtomicU64::new(0);
 pub static SETTLE_US: AtomicU64 = AtomicU64::new(0);
 pub static SETTLE_MAX_US: AtomicU64 = AtomicU64::new(0);
+/// Of the settles a wait found not yet done: how long after its submission each was seen done,
+/// in buckets of under 0.25, 1, 4, 16 and 64 ms and longer (`SETTLE_BUCKETS`).
+pub static SETTLE_LATENCY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub const SETTLE_BUCKETS: [f64; 5] = [0.25, 1.0, 4.0, 16.0, 64.0];
 
 /// `Card::settle`'s queue, its one command buffer (a fill of four bytes of its own buffer, made
 /// for submissions that overlap), and a timeline semaphore each submission raises to its number;
@@ -124,8 +128,8 @@ struct Settle {
 struct SettleState {
     /// The last settle's number (0: none yet).
     last: u64,
-    /// Settles submitted and not known done: (number, ranges made when submitted).
-    pending: std::collections::VecDeque<(u64, u64)>,
+    /// Settles submitted and not known done: (number, ranges made when submitted, when).
+    pending: std::collections::VecDeque<(u64, u64, std::time::Instant)>,
 }
 
 /// What the device was made with, for draws and dispatches: each is on only where the card
@@ -901,6 +905,13 @@ impl Card {
         self.made.load(Ordering::SeqCst)
     }
 
+    /// Whether every range made at or before `made` (`addresses_made`) is known to be in the
+    /// card's address map (a settle covering it was waited for); always, with no settle queue
+    /// (`settle_addresses_to` then waits for nothing).
+    pub fn settled_to(&self, made: u64) -> bool {
+        self.settle.is_none() || self.settled.load(Ordering::SeqCst) >= made
+    }
+
     /// Whether every range made is in the card's address map.
     pub fn addresses_settled(&self) -> bool {
         self.settled.load(Ordering::SeqCst) >= self.made.load(Ordering::SeqCst)
@@ -910,7 +921,7 @@ impl Card {
     /// else a new one. Its number.
     fn settle_submitted(&self, s: &Settle, st: &mut SettleState) -> Res<u64> {
         let made = self.made.load(Ordering::SeqCst);
-        if let Some(&(n, m)) = st.pending.back() {
+        if let Some(&(n, m, _)) = st.pending.back() {
             if m >= made {
                 return Ok(n);
             }
@@ -921,7 +932,7 @@ impl Card {
         let batch = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&s.cb)).signal_semaphores(&sem).push_next(&mut values);
         said("the settle submission", unsafe { self.device.queue_submit(s.queue, &[batch], vk::Fence::null()) })?;
         st.last = n;
-        st.pending.push_back((n, made));
+        st.pending.push_back((n, made, std::time::Instant::now()));
         Ok(n)
     }
 
@@ -939,13 +950,13 @@ impl Card {
         }
         let Some(s) = &self.settle else { return Ok(()) };
         let t = std::time::Instant::now();
-        let (n, covers) = {
+        let (n, covers, submitted) = {
             let mut st = s.lock.lock().unwrap_or_else(|e| e.into_inner());
             match st.pending.iter().find(|p| p.1 >= made).copied() {
                 Some(p) => p,
                 None => {
                     let n = self.settle_submitted(s, &mut st)?;
-                    (n, *st.pending.back().map(|p| &p.1).unwrap_or(&made))
+                    st.pending.back().copied().unwrap_or((n, made, t))
                 }
             }
         };
@@ -960,6 +971,10 @@ impl Card {
             }
         }
         SETTLES.fetch_add(1, Ordering::Relaxed);
+        if t.elapsed() > std::time::Duration::from_micros(20) {
+            let ms = submitted.elapsed().as_secs_f64() * 1e3;
+            SETTLE_LATENCY[SETTLE_BUCKETS.iter().position(|&b| ms < b).unwrap_or(5)].fetch_add(1, Ordering::Relaxed);
+        }
         let us = t.elapsed().as_micros() as u64;
         SETTLE_US.fetch_add(us, Ordering::Relaxed);
         SETTLE_MAX_US.fetch_max(us, Ordering::Relaxed);
