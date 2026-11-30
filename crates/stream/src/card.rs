@@ -1208,6 +1208,7 @@ impl D3dCard {
             ((base + at) as usize, len as usize, r.clone())
         }).collect();
         mem::set_outer_homes_filled(&homes, window_filled);
+        mem::set_window_describer(crate::wire::describe_window);
         let words = (size / tile).div_ceil(64) as usize;
         let filled = new_filled(base, size, words);
         self.window = Some(Window { spans: spans.iter().map(|&(at, len)| (at / tile, len / tile)).collect(), parts, runs: HashMap::new(), gens: HashMap::new(), filled });

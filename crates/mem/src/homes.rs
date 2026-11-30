@@ -138,6 +138,49 @@ struct Opened {
 
 static OPENED_HEAPS: Mutex<Option<Opened>> = Mutex::new(None);
 static UNFILLED: host::Counter = host::Counter::new("mem: binds into the streaming window over tiles with no bytes yet (they read zeros)");
+static UNFILLED_CHECKED: host::Counter = host::Counter::new("mem: of those, checked: the processor's bytes there read (1 in 64)");
+static UNFILLED_HELD: host::Counter = host::Counter::new("mem: of those checked, the processor holds bytes that are not zero (the card reads zeros where the game wrote)");
+
+/// A bind over a window tile with no card bytes: 1 in 64 are checked against the processor's
+/// bytes at that address (where its view is mapped and readable), the first 16 that hold
+/// non-zero bytes are named.
+fn unfilled(va: usize) {
+    if UNFILLED.hit() % 64 == 0 {
+        unfilled_held(va);
+    }
+}
+
+static UNFILLED_VIEWS: host::Counter = host::Counter::new("mem: buffer homes asked in the streaming window over tiles with no bytes yet (views: they read zeros)");
+
+/// `unfilled` for a buffer view's home.
+fn unfilled_view(va: usize) {
+    if UNFILLED_VIEWS.hit() % 64 == 0 {
+        unfilled_held(va);
+    }
+}
+
+fn unfilled_held(va: usize) {
+    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_READONLY, PAGE_READWRITE};
+    let mut m = MEMORY_BASIC_INFORMATION::default();
+    if unsafe { VirtualQuery(Some(va as _), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 || m.State != MEM_COMMIT || m.Protect.0 & (PAGE_READONLY.0 | PAGE_READWRITE.0) == 0 {
+        return;
+    }
+    UNFILLED_CHECKED.hit();
+    let end = (m.BaseAddress as usize + m.RegionSize).min((va & !0xfff) + 0x1000);
+    let bytes = unsafe { std::slice::from_raw_parts(va as *const u8, end - va) };
+    if bytes.iter().any(|&b| b != 0) && UNFILLED_HELD.hit() <= 64 {
+        let said = DESCRIBER.get().map_or(String::new(), |f| f(va as u64));
+        host::log!("mem: a bind at {va:#x} reads a window tile with no card bytes, where the processor holds {:02x?}: {said}", &bytes[..bytes.len().min(16)]);
+    }
+}
+
+static DESCRIBER: std::sync::OnceLock<fn(u64) -> String> = std::sync::OnceLock::new();
+
+/// Diag: `stream`'s description of a window address's tile, said with a bind over a tile with no
+/// card bytes where the processor holds some.
+pub fn set_window_describer(f: fn(u64) -> String) {
+    let _ = DESCRIBER.set(f);
+}
 static NO_HOME: host::Counter = host::Counter::new("mem: GPU addresses with no home");
 static BEFORE_CARD: host::Counter = host::Counter::new("mem: card-only commit looked up before its card resource was made (answered none)");
 static NO_DEVICE: host::Counter = host::Counter::new("mem: GPU homes asked before the device");
@@ -455,7 +498,7 @@ pub fn gpu_at(game: u64, access: Access, bytes: u64) -> Option<(u64, u64)> {
     }
     if let Some((b, e)) = OUTER.read().iter().find(|(b, e)| va >= *b && va < b + e.len) {
         if e.filled.is_some_and(|f| !f(va as u64)) {
-            UNFILLED.hit();
+            unfilled(va);
         }
         if e.gpu != 0 {
             return Some(e.gpu_at(*b, va, bytes));
@@ -485,7 +528,12 @@ pub fn buffer_home(game: u64, access: Access) -> Option<GpuHome> {
     if let Some((h, _)) = inner.as_ref().filter(|(h, _)| h.is_buffer()) {
         return Some(h.clone());
     }
-    if let Some(h) = OUTER.read().iter().find(|(b, e)| va >= *b && va < b + e.len).map(|(b, e)| e.at(*b, va)).filter(GpuHome::is_buffer) {
+    if let Some(h) = OUTER.read().iter().find(|(b, e)| va >= *b && va < b + e.len).map(|(b, e)| {
+        if e.filled.is_some_and(|f| !f(va as u64)) {
+            unfilled_view(va);
+        }
+        e.at(*b, va)
+    }).filter(GpuHome::is_buffer) {
         return Some(h);
     }
     match inner {
@@ -520,7 +568,7 @@ fn find(va: usize, access: Access) -> Option<GpuHome> {
     }
     if let Some((b, e)) = OUTER.read().iter().find(|(b, e)| va >= *b && va < b + e.len) {
         if e.filled.is_some_and(|f| !f(va as u64)) {
-            UNFILLED.hit();
+            unfilled(va);
         }
         return Some(e.at(*b, va));
     }

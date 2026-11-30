@@ -430,6 +430,19 @@ pub fn start() {
     });
 }
 
+/// Diag (mem's check of binds over window tiles with no card bytes): the pool's state of the
+/// tile under `va`, or why it is not said (the wire lock is not waited for).
+pub(crate) fn describe_window(va: u64) -> String {
+    let Ok(g) = LIVE.try_lock() else { return "the wire lock is held".into() };
+    match g.as_ref() {
+        Some(l) => match l.card.as_ref() {
+            Some(c) => l.pool.describe_tile(va, c),
+            None => l.pool.describe_tile(va, &NoCard),
+        },
+        None => "no pool yet".into(),
+    }
+}
+
 /// The pool exists from the first event on, when both windows and the pages do.
 fn live(g: &mut Option<Live>) -> Option<&mut Live> {
     if g.is_none() {

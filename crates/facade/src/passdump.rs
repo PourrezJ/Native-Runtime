@@ -225,12 +225,13 @@ static ARGS: Mutex<Vec<Args>> = Mutex::new(Vec::new());
 const RECORDS: u32 = 4096;
 
 /// ExecuteIndirect (`kind`: Direct3D's argument type; `at`: the arguments' buffer, offset and
-/// the buffer's width): the count and the first records copied, before the call, to processor
-/// memory, and said in events with the pipeline.
-pub(crate) fn indirect(card: &vk::Card, cb: raw::CommandBuffer, d: &mut ListDump, pipeline: Option<&ID3D12PipelineState>, kind: i32, at: (raw::Buffer, u64, u64), max: u32, stride: u32, count: Option<(raw::Buffer, u64)>) {
+/// the buffer's width; `gpu`: the card addresses of the first record and of the count): the count
+/// and the first records copied, before the call, to processor memory, and said in events with
+/// the pipeline.
+pub(crate) fn indirect(card: &vk::Card, cb: raw::CommandBuffer, d: &mut ListDump, pipeline: Option<&ID3D12PipelineState>, kind: i32, at: (raw::Buffer, u64, u64), max: u32, stride: u32, count: Option<(raw::Buffer, u64)>, gpu: (u64, Option<u64>)) {
     d.flush(cb);
     let name = pipeline.map_or(String::new(), |p| p.0.name());
-    let label = format!("kind {kind} max {max} stride {stride} count buffer {}\t{name}", count.is_some());
+    let label = format!("kind {kind} max {max} stride {stride} count buffer {} args at {:#x}{}\t{name}", count.is_some(), gpu.0, gpu.1.map_or(String::new(), |c| format!(" count at {c:#x}")));
     let r = (|| -> std::result::Result<Args, String> {
         let (buffer_in, offset, width) = at;
         let records = max.min(RECORDS).min((width.saturating_sub(offset) / stride.max(1) as u64) as u32);

@@ -615,6 +615,7 @@ impl List {
             return left_out("an ExecuteIndirect", format!("a command signature of {} arguments: only one draw or dispatch is written over Vulkan", signature.arguments.len()));
         };
         let Some(b) = arguments.buffer() else { return left_out("an ExecuteIndirect", "an argument buffer with no buffer on the card".into()) };
+        let count_at = count.and_then(|(c, o)| c.buffer().map(|c| c.gpu() + o));
         let count = match count {
             Some((c, o)) => match c.buffer() {
                 Some(cb) => Some((cb.raw(), o)),
@@ -627,7 +628,8 @@ impl List {
         }
         if crate::passdump::armed() {
             let width = unsafe { arguments.GetDesc() }.Width;
-            self.dumped(|card, cb, d, p| crate::passdump::indirect(card, cb, d, p, a.Type.0, (b.raw(), offset, width), max, signature.stride, count));
+            let gpu = (b.gpu() + offset, count_at);
+            self.dumped(|card, cb, d, p| crate::passdump::indirect(card, cb, d, p, a.Type.0, (b.raw(), offset, width), max, signature.stride, count, gpu));
         }
         match a.Type.0 {
             0 | 1 | 10 => {
