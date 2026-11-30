@@ -955,22 +955,28 @@ impl Drop for Queue {
 
 // ---- Allocators and lists. ----
 
+/// An allocator's lists now recording, and (diag `ONYX_CARD_CENSUS`) its takes since its Reset.
+#[derive(Default)]
 struct Pool {
-    pool: raw::CommandPool,
-    /// Buffers not taken since the last Reset, in the order they are given out (`recycled`),
-    /// each with the Resets in a row it was not taken.
-    free: std::collections::VecDeque<(raw::CommandBuffer, u32)>,
-    /// Buffers taken since the last Reset, in the order they were taken.
-    used: Vec<raw::CommandBuffer>,
-    /// Lists recording into one of its buffers now.
+    /// Lists recording with it now.
     recording: u32,
+    /// Diag: buffers taken with it since its last Reset, when one was last taken, when it was last
+    /// Reset, and whether one was taken since.
+    taken: u64,
+    taken_at: Option<std::time::Instant>,
+    reset_at: Option<std::time::Instant>,
+    taken_since_reset: bool,
 }
 
-/// A command allocator: a Vulkan command pool and its command buffers, and the memory its
-/// lists write the root's constants into (`Upload`).
+/// A command allocator: what frees the command buffers its lists recorded into (`epoch`; the
+/// buffers are the lists', `Buffers`), and the memory its lists write the root's constants into
+/// (`Upload`).
 pub(crate) struct Allocator {
     card: Arc<vk::Card>,
     pool: Mutex<Pool>,
+    /// Its Resets (and its end) so far: a command buffer recorded with it is free once this has
+    /// moved past its value at the take (`Buffers`), the card being done with it by then.
+    epoch: Arc<AtomicU64>,
     upload: Mutex<Upload>,
     /// The tickets of the ExecuteCommandLists calls that gave the card a command buffer of its
     /// pool since its last Reset (`Engine::ticket`).
@@ -1019,43 +1025,144 @@ struct Chunk {
 /// took, is let go.
 const IDLE: u32 = 8;
 
-/// Resets in a row after which a command buffer no list took is let go. Far more than `IDLE`:
-/// a list the game records only some frames takes a buffer again within a few Resets, and a
-/// buffer let go and made again costs the driver its streams' card memory both ways (let go
-/// after 8 Resets the world's frame was 71 ms, kept 57 ms: runs m-nokeep, m-keep). Only the
-/// buffers of a peak that does not come back are worth their memory. At 512 the world settles
-/// at some 30,000 buffers and 3.2 GB of the driver's card memory, flat from second 200 to 480
-/// (run m-final2); at 8 it held 7,500 and 1.1 GB.
-const IDLE_BUFFER: u32 = 512;
+/// A list's takes in a row after which a free command buffer of its own that it did not take is
+/// let go (`Buffers`).
+const IDLE_TAKES: u32 = 64;
 
-/// Command buffers given back to their pools for having been idle `IDLE_BUFFER` Resets.
+/// Command buffers let go for having been free `IDLE_TAKES` takes of their list.
 pub(crate) static BUFFERS_GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
 
-/// An allocator's command buffers after its Reset: those its lists took since the last one
-/// first, in the order they were taken, then those not taken, each one Reset more idle; those
-/// idle for `IDLE_BUFFER` Resets come back apart (to be freed).
+/// A list's command buffers: the pool of its own they come from, those taken and not yet free,
+/// oldest first, each with what frees it (its allocator's `epoch` and the value it had at the
+/// take), and those free, each with the list's takes in a row it was not taken.
 ///
-/// Why: the driver keeps with each command buffer, in card memory, the largest command stream
-/// and upload block any recording into it ever needed (Mesa's RADV frees only the smaller ones
-/// at a reset; a stream starts at 80 KiB). Kept for ever, the buffers of the game's allocators
-/// only grew in number (29,000 at 275 s, about 110 KiB of the driver's card memory each, all of
-/// it growing some 4 MB a second: run k-census); freed once idle, some 7,000 are alive and the
-/// driver's memory stays at 1.0 to 1.1 GB (runs k-full, k-narrow). The order: a game records its
-/// lists with an allocator in the same order every frame, so given out in the order they were
-/// taken the k-th list of a frame records into the buffer the k-th list of the frame before used,
-/// and each buffer holds what its own list needs, not the largest list of its allocator.
-fn recycled<T>(used: Vec<T>, free: std::collections::VecDeque<(T, u32)>) -> (std::collections::VecDeque<(T, u32)>, Vec<T>) {
+/// Why a pool a list and not an allocator: the driver keeps with each command buffer, in card
+/// memory, the largest command stream and upload block any recording into it needed (Mesa's
+/// RADV frees neither at a reset: a stream starts at 80 KiB, an upload block at 16 KiB). Direct3D
+/// frees a recording at its allocator's Reset, and this game Resets an allocator just before it
+/// uses it again, some frames later (99 of its 103 Resets a frame came over 100 ms after the
+/// allocator's last recording, run v-cen0), from a ring of 1,300 to 1,900 that its threads take in
+/// turn. With the buffers an allocator's, each held the most any of its uses had needed: about
+/// 30,000 buffers and 3.2 GB of the driver's card memory for some 440 recordings a frame (run
+/// m-final2); let go after 8 idle Resets, they were made again at once (14 ms a frame, runs
+/// m-nokeep, m-keep), as an allocator's uses differ (one list, or a list cut in dozens of parts).
+/// A list takes one buffer a recording (and one for its prologue), every time, so its own buffers
+/// are as many as its recordings not yet freed by their allocators' Resets, and a buffer comes
+/// free for the list's next recording without being made again. A pool a list is also what
+/// Vulkan's rule allows: a pool's buffers are recorded by one thread at a time, and Direct3D asks
+/// the same of a list.
+struct Buffers {
+    pool: raw::CommandPool,
+    held: std::collections::VecDeque<(raw::CommandBuffer, Arc<AtomicU64>, u64)>,
+    free: Vec<(raw::CommandBuffer, u32)>,
+}
+
+/// `held`'s buffers whose allocator was Reset (or let go) since their take join `free`, and every
+/// free one is one take more idle; those idle `IDLE_TAKES` takes come back apart (to be let go).
+/// The last free one is the next taken: the most recently used.
+fn freed<T>(held: &mut std::collections::VecDeque<(T, Arc<AtomicU64>, u64)>, free: &mut Vec<(T, u32)>) -> Vec<T> {
     let mut gone = Vec::new();
-    let mut kept: std::collections::VecDeque<(T, u32)> = used.into_iter().map(|b| (b, 0)).collect();
-    for (b, idle) in free {
-        if idle + 1 >= IDLE_BUFFER {
+    for (b, idle) in std::mem::take(free) {
+        if idle + 1 >= IDLE_TAKES {
             gone.push(b);
         } else {
-            kept.push_back((b, idle + 1));
+            free.push((b, idle + 1));
         }
     }
-    (kept, gone)
+    let mut kept = std::collections::VecDeque::with_capacity(held.len());
+    for (b, epoch, at) in held.drain(..) {
+        if epoch.load(Ordering::Acquire) != at {
+            free.push((b, 0));
+        } else {
+            kept.push_back((b, epoch, at));
+        }
+    }
+    *held = kept;
+    gone
 }
+
+impl Buffers {
+    fn new(card: &vk::Card) -> Result<Buffers> {
+        // Each buffer is reset on its own when begun again (`take`).
+        let info = raw::CommandPoolCreateInfo::default().queue_family_index(card.family).flags(raw::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        let pool = unsafe { card.device.create_command_pool(&info, None) }.map_err(|e| crate::card::failed(format!("vk: a command pool: {e:?}")))?;
+        vk::census::made(vk::census::Kind::CommandPool, 1);
+        Ok(Buffers { pool, held: Default::default(), free: Vec::new() })
+    }
+
+    /// A command buffer, begun (for simultaneous use: Direct3D runs a closed list as often as it
+    /// is given, again before the card is done with it too), freed by `allocator`'s next Reset.
+    fn take(&mut self, card: &vk::Card, allocator: &Allocator) -> Result<raw::CommandBuffer> {
+        let d = &card.device;
+        let gone = freed(&mut self.held, &mut self.free);
+        if !gone.is_empty() {
+            // Given back to the pool, and the pool's hold on them ended (Mesa's pools keep a
+            // freed buffer, its streams with it, for reuse until trimmed).
+            unsafe {
+                d.free_command_buffers(self.pool, &gone);
+                d.trim_command_pool(self.pool, raw::CommandPoolTrimFlags::empty());
+            }
+            vk::census::gone(vk::census::Kind::CommandBuffer, gone.len() as u64);
+            BUFFERS_GIVEN_BACK.fetch_add(gone.len() as u64, Ordering::Relaxed);
+        }
+        let cb = match self.free.pop() {
+            Some((cb, _)) => cb,
+            None => {
+                let cb = unsafe { d.allocate_command_buffers(&raw::CommandBufferAllocateInfo::default().command_pool(self.pool).level(raw::CommandBufferLevel::PRIMARY).command_buffer_count(1)) }.map_err(|e| crate::card::failed(format!("vk: a command buffer: {e:?}")))?[0];
+                vk::census::made(vk::census::Kind::CommandBuffer, 1);
+                crate::census::hit(&crate::census::MADE);
+                cb
+            }
+        };
+        if let Err(e) = unsafe { d.begin_command_buffer(cb, &raw::CommandBufferBeginInfo::default().flags(raw::CommandBufferUsageFlags::SIMULTANEOUS_USE)) } {
+            self.free.push((cb, 0));
+            return Err(crate::card::failed(format!("vk: begin: {e:?}")));
+        }
+        self.held.push_back((cb, allocator.epoch.clone(), allocator.epoch.load(Ordering::Acquire)));
+        allocator.taken(self.held.len() + self.free.len());
+        Ok(cb)
+    }
+
+    /// A list's prologue (`Recording::prologue`): a command buffer with the resets of `queries`,
+    /// a range for each run of one pool's indices, recorded and ended.
+    fn prologue(&mut self, card: &vk::Card, allocator: &Allocator, queries: &[(raw::QueryPool, u32)]) -> Result<raw::CommandBuffer> {
+        let cb = self.take(card, allocator)?;
+        let d = &card.device;
+        let mut q = queries.to_vec();
+        q.sort_by_key(|&(p, i)| (raw::Handle::as_raw(p), i));
+        let mut k = 0;
+        while k < q.len() {
+            let (pool, first) = q[k];
+            let mut n = 1;
+            while k + (n as usize) < q.len() && q[k + n as usize] == (pool, first + n) {
+                n += 1;
+            }
+            unsafe { d.cmd_reset_query_pool(cb, pool, first, n) };
+            k += n as usize;
+        }
+        unsafe { d.end_command_buffer(cb) }.map_err(|e| crate::card::failed(format!("vk: end: {e:?}")))?;
+        Ok(cb)
+    }
+
+    /// The pool and its buffers let go once the card is done with what was given it so far (a
+    /// list let go may have been given to a queue just before).
+    fn end(self, card: &Arc<vk::Card>) {
+        struct Gone(Arc<vk::Card>, raw::CommandPool, u64);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                unsafe { self.0.device.destroy_command_pool(self.1, None) };
+                vk::census::gone(vk::census::Kind::CommandPool, 1);
+                vk::census::gone(vk::census::Kind::CommandBuffer, self.2);
+            }
+        }
+        let gone = Gone(card.clone(), self.pool, (self.held.len() + self.free.len()) as u64);
+        match engine() {
+            Ok(e) => e.after_card(Box::new(gone)),
+            Err(_) => drop(gone),
+        }
+    }
+}
+
 unsafe impl Send for Chunk {}
 
 const CHUNK: u64 = 1 << 20;
@@ -1072,10 +1179,8 @@ const UPLOAD_LINE: u64 = 256;
 impl Allocator {
     pub(crate) fn new() -> Result<Allocator> {
         let card = engine()?.card.clone();
-        let pool = unsafe { card.device.create_command_pool(&raw::CommandPoolCreateInfo::default().queue_family_index(card.family), None) }.map_err(|e| crate::card::failed(format!("vk: a command pool: {e:?}")))?;
-        vk::census::made(vk::census::Kind::CommandPool, 1);
         ALLOCATORS.fetch_add(1, Ordering::Relaxed);
-        Ok(Allocator { card, pool: Mutex::new(Pool { pool, free: Default::default(), used: Vec::new(), recording: 0 }), upload: Mutex::new(Upload::default()), tickets: Default::default(), held: Default::default() })
+        Ok(Allocator { card, pool: Mutex::new(Pool::default()), epoch: Default::default(), upload: Mutex::new(Upload::default()), tickets: Default::default(), held: Default::default() })
     }
 
     /// `bytes` written into the allocator's upload memory: the buffer and offset where they are.
@@ -1144,11 +1249,11 @@ impl Allocator {
         }
     }
 
-    /// Reset: every command buffer of the pool is empty and free again. E_FAIL while a list
-    /// is recording into one, as Direct3D refuses it. A reset while the card still runs lists
-    /// recorded with the allocator (Direct3D's COMMAND_ALLOCATOR_SYNC error: the caller has
-    /// not waited for its fence) waits for the card first, and is said and counted, since
-    /// Vulkan forbids resetting a pool whose command buffers are pending (their memory goes).
+    /// Reset: every command buffer its lists recorded into is free again (`epoch`). E_FAIL while
+    /// a list is recording with it, as Direct3D refuses it. A reset while the card still runs
+    /// lists recorded with the allocator (Direct3D's COMMAND_ALLOCATOR_SYNC error: the caller has
+    /// not waited for its fence) waits for the card first, and is said and counted, since Vulkan
+    /// forbids recording again into a command buffer that is pending.
     pub(crate) fn reset(&self) -> Result<()> {
         let mut p = locked(&self.pool);
         if p.recording != 0 {
@@ -1156,23 +1261,25 @@ impl Allocator {
         }
         self.settle("ID3D12CommandAllocator::Reset");
         RESETS.fetch_add(1, Ordering::Relaxed);
-        // The card is done with every list of it: what they named may go.
+        if crate::census::on() {
+            use crate::census as c;
+            c::hit(&c::RESETS);
+            c::add(&c::RESET_TAKEN, p.taken);
+            if p.taken == 0 {
+                c::hit(&c::RESET_EMPTY);
+            }
+            if p.taken_at.is_some_and(|t| t.elapsed() > std::time::Duration::from_millis(100)) {
+                c::hit(&c::RESET_LATE);
+            }
+            p.reset_at = Some(std::time::Instant::now());
+            p.taken_since_reset = false;
+            p.taken = 0;
+        }
+        // The card is done with every list of it: what they named may go, and the command
+        // buffers they recorded into are free for their lists.
         let held = std::mem::take(&mut *locked(&self.held));
         drop(held);
-        unsafe { self.card.device.reset_command_pool(p.pool, raw::CommandPoolResetFlags::empty()) }.map_err(|e| crate::card::failed(format!("vk: a command pool's reset: {e:?}")))?;
-        let (used, free) = (std::mem::take(&mut p.used), std::mem::take(&mut p.free));
-        let (free, gone) = recycled(used, free);
-        p.free = free;
-        if !gone.is_empty() {
-            // Given back to the pool, and the pool's hold on them ended (Mesa's pools keep a
-            // freed buffer, its streams with it, for reuse until trimmed).
-            unsafe {
-                self.card.device.free_command_buffers(p.pool, &gone);
-                self.card.device.trim_command_pool(p.pool, raw::CommandPoolTrimFlags::empty());
-            }
-            vk::census::gone(vk::census::Kind::CommandBuffer, gone.len() as u64);
-            BUFFERS_GIVEN_BACK.fetch_add(gone.len() as u64, Ordering::Relaxed);
-        }
+        self.epoch.fetch_add(1, Ordering::Release);
         let mut u = locked(&self.upload);
         (u.current, u.used) = (0, 0);
         // The card is done with them (`settle` above): blocks larger than `CHUNK`, and those
@@ -1201,53 +1308,26 @@ impl Allocator {
         locked(&self.upload).chunks.iter().map(|c| c.size).sum()
     }
 
-    /// A list's prologue (`Recording::prologue`): a command buffer of the pool with the resets of
-    /// `queries`, a range for each run of one pool's indices, recorded and ended.
-    fn prologue(&self, queries: &[(raw::QueryPool, u32)]) -> Result<raw::CommandBuffer> {
-        let cb = self.take()?;
-        let d = &self.card.device;
-        let mut q = queries.to_vec();
-        q.sort_by_key(|&(p, i)| (raw::Handle::as_raw(p), i));
-        let mut k = 0;
-        while k < q.len() {
-            let (pool, first) = q[k];
-            let mut n = 1;
-            while k + (n as usize) < q.len() && q[k + n as usize] == (pool, first + n) {
-                n += 1;
+    /// Diag: one more buffer taken for a list recording with it (the list holding `holds`).
+    fn taken(&self, holds: usize) {
+        if crate::census::on() {
+            use crate::census as c;
+            let mut p = locked(&self.pool);
+            c::hit(&c::TAKEN);
+            c::add(&c::HOLDS, holds as u64);
+            p.taken += 1;
+            let now = std::time::Instant::now();
+            if !std::mem::replace(&mut p.taken_since_reset, true) && p.reset_at.is_some_and(|t| now - t > std::time::Duration::from_millis(100)) {
+                c::hit(&c::TAKEN_LATE);
             }
-            unsafe { d.cmd_reset_query_pool(cb, pool, first, n) };
-            k += n as usize;
+            p.taken_at = Some(now);
         }
-        unsafe { d.end_command_buffer(cb) }.map_err(|e| crate::card::failed(format!("vk: end: {e:?}")))?;
-        Ok(cb)
     }
 
-    /// A command buffer of the pool, begun (for simultaneous use: Direct3D runs a closed list as
-    /// often as it is given, again before the card is done with it too), and counted taken.
-    fn take(&self) -> Result<raw::CommandBuffer> {
-        let mut p = locked(&self.pool);
-        let d = &self.card.device;
-        let cb = match p.free.pop_front() {
-            Some((cb, _)) => cb,
-            None => {
-                let cb = unsafe { d.allocate_command_buffers(&raw::CommandBufferAllocateInfo::default().command_pool(p.pool).level(raw::CommandBufferLevel::PRIMARY).command_buffer_count(1)) }.map_err(|e| crate::card::failed(format!("vk: a command buffer: {e:?}")))?[0];
-                vk::census::made(vk::census::Kind::CommandBuffer, 1);
-                cb
-            }
-        };
-        if let Err(e) = unsafe { d.begin_command_buffer(cb, &raw::CommandBufferBeginInfo::default().flags(raw::CommandBufferUsageFlags::SIMULTANEOUS_USE)) } {
-            p.free.push_front((cb, 0));
-            return Err(crate::card::failed(format!("vk: begin: {e:?}")));
-        }
-        p.used.push(cb);
-        Ok(cb)
-    }
-
-    /// A command buffer of the pool, begun, for a list to record into.
-    fn begin(&self) -> Result<raw::CommandBuffer> {
-        let cb = self.take()?;
+    /// A list begins recording with it.
+    fn begin(&self) {
+        crate::census::hit(&crate::census::BEGUN);
         locked(&self.pool).recording += 1;
-        Ok(cb)
     }
 }
 
@@ -1278,10 +1358,8 @@ impl Drop for Allocator {
     fn drop(&mut self) {
         ALLOCATORS.fetch_sub(1, Ordering::Relaxed);
         self.settle("an allocator let go");
-        let p = self.pool.get_mut().unwrap_or_else(|e| e.into_inner());
-        unsafe { self.card.device.destroy_command_pool(p.pool, None) };
-        vk::census::gone(vk::census::Kind::CommandPool, 1);
-        vk::census::gone(vk::census::Kind::CommandBuffer, (p.free.len() + p.used.len()) as u64);
+        // The command buffers its lists recorded into are free for them.
+        self.epoch.fetch_add(1, Ordering::Release);
         for c in self.upload.get_mut().unwrap_or_else(|e| e.into_inner()).chunks.drain(..) {
             unsafe {
                 self.card.unmap(c.memory);
@@ -1311,9 +1389,11 @@ struct Recording {
     /// A command buffer the card runs right before `cb` each time the list is executed (null:
     /// none): the resets of the queries the recording uses, made at Close.
     prologue: raw::CommandBuffer,
+    /// The list's command buffers (`Buffers`); None only while it is let go.
+    buffers: Option<Buffers>,
 }
 
-/// A command list: what it records goes into a command buffer of its allocator.
+/// A command list: what it records goes into a command buffer of its own pool (`Buffers`).
 pub(crate) struct List {
     card: Arc<vk::Card>,
     state: Mutex<Recording>,
@@ -1443,9 +1523,18 @@ impl List {
     /// its pipeline.
     pub(crate) fn new(allocator: ID3D12CommandAllocator, initial: Option<ID3D12PipelineState>) -> Result<List> {
         let card = engine()?.card.clone();
-        let cb = pool_of(&allocator)?.begin()?;
-        let tickets = Some(pool_of(&allocator)?.tickets.clone());
-        Ok(List { card, state: Mutex::new(Recording { allocator: Some(allocator), tickets, cb, open: true, bound: State { pipeline: initial, ..Default::default() }, applied: Default::default(), dump: Default::default(), queries: Vec::new(), prologue: raw::CommandBuffer::null() }) })
+        let a = pool_of(&allocator)?;
+        let mut buffers = Buffers::new(&card)?;
+        let cb = match buffers.take(&card, a) {
+            Ok(cb) => cb,
+            Err(e) => {
+                buffers.end(&card);
+                return Err(e);
+            }
+        };
+        a.begin();
+        let tickets = Some(a.tickets.clone());
+        Ok(List { card, state: Mutex::new(Recording { allocator: Some(allocator), tickets, cb, open: true, bound: State { pipeline: initial, ..Default::default() }, applied: Default::default(), dump: Default::default(), queries: Vec::new(), prologue: raw::CommandBuffer::null(), buffers: Some(buffers) }) })
     }
 
     /// What the list's state calls have set (a copy). Read by this crate's tests until draws
@@ -1595,9 +1684,9 @@ impl List {
             crate::passdump::close(&self.card, cb, &mut r.dump);
         }
         if !r.queries.is_empty() {
-            let pool = r.allocator.as_ref().map(pool_of).transpose()?;
-            if let Some(pool) = pool {
-                r.prologue = pool.prologue(&r.queries)?;
+            let Recording { allocator, buffers, queries, prologue, .. } = &mut *r;
+            if let (Some(a), Some(b)) = (allocator.as_ref(), buffers.as_mut()) {
+                *prologue = b.prologue(&self.card, pool_of(a)?, queries)?;
             }
         }
         r.open = false;
@@ -1617,8 +1706,10 @@ impl List {
         if r.open {
             return Err(Error::new(E_FAIL, "ID3D12GraphicsCommandList::Reset: the list is still open"));
         }
-        r.cb = pool_of(&allocator)?.begin()?;
-        r.tickets = Some(pool_of(&allocator)?.tickets.clone());
+        let a = pool_of(&allocator)?;
+        r.cb = r.buffers.as_mut().ok_or_else(|| Error::new(E_FAIL, "a list let go"))?.take(&self.card, a)?;
+        a.begin();
+        r.tickets = Some(a.tickets.clone());
         r.allocator = Some(allocator);
         r.open = true;
         // A list starts its recording anew with nothing set, as Direct3D's does, but the pipeline given.
@@ -2118,6 +2209,9 @@ impl Drop for List {
                 locked(&p.pool).recording -= 1;
             }
         }
+        if let Some(b) = r.buffers.take() {
+            b.end(&self.card);
+        }
     }
 }
 
@@ -2188,23 +2282,37 @@ fn depth_stencil_range(texture: &crate::card::Texture, desc: Option<&D3D12_DEPTH
 mod batch_tests {
     use super::*;
 
-    /// After a Reset the buffers come back in the order they were taken (the k-th list of the
-    /// next frame takes what the k-th took), then the idle ones; one idle `IDLE_BUFFER` Resets is freed.
+    /// A list's command buffer comes free once the allocator it was recorded with is Reset (or let
+    /// go), not before; a free one the list does not take for `IDLE_TAKES` takes goes.
     #[test]
-    fn command_buffers_come_back_in_the_order_taken_and_idle_ones_go() {
-        let free: std::collections::VecDeque<(u32, u32)> = [(7, 0), (8, IDLE_BUFFER - 2), (9, IDLE_BUFFER - 1)].into_iter().collect();
-        let (kept, gone) = recycled(vec![3, 1, 2], free);
-        assert_eq!(kept.iter().copied().collect::<Vec<_>>(), vec![(3, 0), (1, 0), (2, 0), (7, 1), (8, IDLE_BUFFER - 1)]);
-        assert_eq!(gone, vec![9]);
-        // A steady frame: the same lists take the same buffers, Reset after Reset.
-        let mut free = kept;
-        for _ in 0..IDLE_BUFFER - 1 {
-            let taken: Vec<u32> = (0..3).map(|_| free.pop_front().unwrap().0).collect();
-            assert_eq!(taken, vec![3, 1, 2]);
-            free = recycled(taken, free).0;
+    fn a_lists_buffers_come_free_at_their_allocators_reset_and_idle_ones_go() {
+        let (a, b) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(5)));
+        let mut held: std::collections::VecDeque<(u32, Arc<AtomicU64>, u64)> = [(1, a.clone(), 0), (2, b.clone(), 5), (3, a.clone(), 0)].into_iter().collect();
+        let mut free = Vec::new();
+        assert!(freed(&mut held, &mut free).is_empty());
+        assert_eq!((held.len(), free.len()), (3, 0), "no allocator was Reset: nothing is free");
+        a.fetch_add(1, Ordering::Release);
+        assert!(freed(&mut held, &mut free).is_empty());
+        assert_eq!(held.iter().map(|h| h.0).collect::<Vec<_>>(), vec![2], "the other allocator's buffer is still held");
+        assert_eq!(free, vec![(1, 0), (3, 0)]);
+        // A list recorded every frame takes one buffer back each time: the last freed first.
+        let taken = free.pop().unwrap().0;
+        assert_eq!(taken, 3);
+        held.push_back((taken, a.clone(), 1));
+        // Buffer 1, never taken again, goes at its IDLE_TAKES-th take of the list; buffer 3 is
+        // taken again each time, its allocator Reset before each recording.
+        for k in 1..=IDLE_TAKES {
+            a.fetch_add(1, Ordering::Release);
+            let gone = freed(&mut held, &mut free);
+            assert_eq!(gone, if k == IDLE_TAKES { vec![1] } else { vec![] }, "take {k}");
+            let t = free.pop().unwrap().0;
+            assert_eq!(t, 3, "the buffer freed last is taken");
+            held.push_back((t, a.clone(), a.load(Ordering::Acquire)));
         }
-        // Buffers 8 and 7 went at their IDLE_BUFFER-th Reset untaken: the three taken are left.
-        assert_eq!(free.iter().map(|b| b.0).collect::<Vec<_>>(), vec![3, 1, 2]);
+        assert!(free.is_empty());
+        b.fetch_add(1, Ordering::Release);
+        assert!(freed(&mut held, &mut free).is_empty());
+        assert!(free.iter().any(|f| f.0 == 2), "a buffer comes free when its allocator is let go or Reset");
     }
 
     /// A queue's calls in a row go to the card as one submission: lists then signals; a wait,

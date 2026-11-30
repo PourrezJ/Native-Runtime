@@ -52,6 +52,15 @@ pub(crate) static COPIES: Counter = Counter("facade: copies");
 pub(crate) static CLEARS: Counter = Counter("facade: clears");
 pub(crate) static TIMESTAMPS: Counter = Counter("facade: timestamps written");
 pub(crate) static RESOLVES: Counter = Counter("facade: query resolves");
+pub(crate) static RESETS: Counter = Counter("facade: allocator Resets");
+pub(crate) static RESET_TAKEN: Counter = Counter("facade: command buffers taken since the allocator's Reset before (at each Reset)");
+pub(crate) static HOLDS: Counter = Counter("facade: command buffers the list holds (at each take)");
+pub(crate) static MADE: Counter = Counter("facade: command buffers made");
+pub(crate) static RESET_EMPTY: Counter = Counter("facade: allocator Resets with no buffer taken since the one before");
+pub(crate) static RESET_LATE: Counter = Counter("facade: allocator Resets over 100 ms after its last buffer was taken");
+pub(crate) static TAKEN: Counter = Counter("facade: command buffers taken (recordings, parts after a cut, prologues)");
+pub(crate) static BEGUN: Counter = Counter("facade: command buffers taken for a list's recording (the rest: prologues)");
+pub(crate) static TAKEN_LATE: Counter = Counter("facade: first buffers taken over 100 ms after their allocator's Reset");
 pub(crate) static OCCLUSION: Counter = Counter("facade: occlusion queries");
 
 /// Barriers by their (source stages, destination stages), counted while the census is on and

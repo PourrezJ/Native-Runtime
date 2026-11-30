@@ -2980,8 +2980,8 @@ impl ID3D12CommandQueue_Vtbl {
 
 interface!(ID3D12CommandAllocator, 0x6102dee4_af59_4b09_b999_b44d73f09b24, kinds: [CommandAllocator], bases: [ID3D12Object, ID3D12DeviceChild, ID3D12Pageable], parent: ID3D12Pageable, vtable: ID3D12CommandAllocator_Vtbl);
 impl ID3D12CommandAllocator {
-    /// Every command buffer of the allocator's Vulkan pool is empty and free to record again
-    /// (vkResetCommandPool). As Direct3D asks, the card must be done with what was recorded
+    /// Every command buffer its lists recorded into is free to record again (each list's own,
+    /// `work::Allocator::reset`). As Direct3D asks, the card must be done with what was recorded
     /// with the allocator; E_FAIL while a list is still recording with it.
     pub unsafe fn Reset(&self) -> crate::core::Result<()> {
         match &self.0.kind {
