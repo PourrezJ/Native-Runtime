@@ -720,6 +720,57 @@ fn an_access_to_a_protected_page_reaches_the_vectored_handler_which_continues_it
     }
 }
 
+/// Faults on several threads at once each reach the vectored handlers, even while another
+/// thread's fault is in a handler that takes its time (the mem crate's pool tiles: a tile comes
+/// back while its toucher waits). Runs y-f1 and y-f2 ended at such a moment: the list's
+/// try-lock failed for the second faulting thread.
+#[test]
+fn faults_on_several_threads_at_once_all_reach_the_handler() {
+    static BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static HANDLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    const THREADS: usize = 8;
+    unsafe extern "system" fn slow(p: *mut EXCEPTION_POINTERS) -> i32 {
+        unsafe {
+            let r = &*(*p).ExceptionRecord;
+            let (base, at) = (BASE.load(Ordering::Relaxed), r.ExceptionInformation[1]);
+            if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || at < base || at >= base + THREADS * PAGE {
+                return 0;
+            }
+            // Held a while, as a tile's return holds its toucher: the others fault meanwhile.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let mut old = PAGE_PROTECTION_FLAGS(0);
+            VirtualProtect((at & !(PAGE - 1)) as _, PAGE, PAGE_READWRITE, &mut old).unwrap();
+            HANDLED.fetch_add(1, Ordering::Relaxed);
+            -1
+        }
+    }
+    unsafe {
+        win::fault::install();
+        let r = VirtualAlloc(None, LINE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+        BASE.store(r, Ordering::Relaxed);
+        let mut old = PAGE_PROTECTION_FLAGS(0);
+        VirtualProtect(r as _, THREADS * PAGE, PAGE_NOACCESS, &mut old).unwrap();
+        AddVectoredExceptionHandler(1, Some(slow));
+        let go = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let ts: Vec<_> = (0..THREADS)
+            .map(|i| {
+                let go = go.clone();
+                std::thread::spawn(move || {
+                    win::fault::enter_thread();
+                    go.wait();
+                    std::ptr::write_volatile((r + i * PAGE) as *mut u64, i as u64 + 1);
+                })
+            })
+            .collect();
+        for t in ts {
+            t.join().unwrap();
+        }
+        assert_eq!(HANDLED.load(Ordering::Relaxed), THREADS);
+        assert!((0..THREADS).all(|i| *((r + i * PAGE) as *const u64) == i as u64 + 1));
+        VirtualFree(r as _, 0, MEM_RELEASE).unwrap();
+    }
+}
+
 /// A measurement (cardmem), run alone: `cargo test -p facade --offline card_read_rates --
 /// --ignored --nocapture`. How fast the card reads 256 MiB of its own memory, of system memory its
 /// driver allocated (an upload heap), and of the process's own memory given to it by file (a

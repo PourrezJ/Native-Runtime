@@ -3,7 +3,6 @@
 
 use crate::Win32::Foundation::NTSTATUS;
 use std::ffi::c_void;
-use std::sync::Mutex;
 
 newtypes! {
     CONTEXT_FLAGS(u32);
@@ -156,7 +155,9 @@ const _: () = assert!(std::mem::offset_of!(CONTEXT, EFlags) == 0x44 && std::mem:
 pub type PVECTORED_EXCEPTION_HANDLER = Option<unsafe extern "system" fn(exceptioninfo: *mut EXCEPTION_POINTERS) -> i32>;
 
 /// The handlers registered, in the order Windows would call them.
-static HANDLERS: Mutex<Vec<(usize, unsafe extern "system" fn(*mut EXCEPTION_POINTERS) -> i32)>> = Mutex::new(Vec::new());
+/// A read-write lock: faults on several threads at once each read the list (a mutex's try-lock
+/// failed for all but one of them, whose faults then ended the run: runs y-f1, y-f2).
+static HANDLERS: std::sync::RwLock<Vec<(usize, unsafe extern "system" fn(*mut EXCEPTION_POINTERS) -> i32)>> = std::sync::RwLock::new(Vec::new());
 static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
 /// The handler is put in the list (`first` non-zero: before the others, as on Windows) and a
@@ -172,7 +173,7 @@ pub unsafe fn AddVectoredExceptionHandler(first: u32, handler: PVECTORED_EXCEPTI
     };
     win::fault::set_access_hook(delivered);
     let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut list = HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = HANDLERS.write().unwrap_or_else(|e| e.into_inner());
     let at = if first != 0 { 0 } else { list.len() };
     list.insert(at, (token, handler));
     token as *mut c_void
@@ -181,9 +182,10 @@ pub unsafe fn AddVectoredExceptionHandler(first: u32, handler: PVECTORED_EXCEPTI
 /// An access violation at `at` (a write or a read) by the instruction at `rip`, handed to the
 /// handlers in order: true when one continues it (-1).
 fn delivered(at: usize, write: bool, rip: usize) -> bool {
-    // No lock: the faulting thread may hold the list's (a handler being added); it is then passed.
-    // Nothing allocated here either (the faulting code may be in the allocator): the first 16.
-    let Ok(list) = HANDLERS.try_lock() else { return false };
+    // No wait: the faulting thread may hold the list's lock to write (a handler being added); it
+    // is then passed. Other faulting threads read it at the same time. Nothing allocated here
+    // either (the faulting code may be in the allocator): the first 16.
+    let Ok(list) = HANDLERS.try_read() else { return false };
     let mut handlers = [None; 16];
     for (i, h) in list.iter().take(16).enumerate() {
         handlers[i] = Some(h.1);
@@ -200,7 +202,7 @@ fn delivered(at: usize, write: bool, rip: usize) -> bool {
 
 /// The handlers registered so far, first to be called first. Not a Windows function.
 pub fn vectored_handlers() -> Vec<unsafe extern "system" fn(*mut EXCEPTION_POINTERS) -> i32> {
-    HANDLERS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|h| h.1).collect()
+    HANDLERS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|h| h.1).collect()
 }
 
 /// NOT YET WORKING ON LINUX: no frame is captured. The answer is 0 frames and `backtrace` is
