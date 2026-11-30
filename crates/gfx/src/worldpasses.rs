@@ -139,7 +139,9 @@ impl World {
                 lo = lo.min(*s);
                 hi = hi.max(*e);
             }
-            let _ = writeln!(out, "{p}\tall\t\t\tframe:span\t\t\t{:.3}\t{:.3}\t{}\t\t\t", lo - zero, hi - lo, f.draws);
+            // Its cells: the frame's zero on the processor's counter (ms), so its rows can be put
+            // beside other samples of that clock (the card's shader clock, read by a sampler).
+            let _ = writeln!(out, "{p}\tall\t\t\tframe:span\t\t\t{:.3}\t{:.3}\t{}\t\t\tzero {zero:.3}", lo - zero, hi - lo, f.draws);
         }
         out
     }
