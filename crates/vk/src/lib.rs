@@ -81,6 +81,9 @@ pub struct Card {
     pub mesh: Option<ash::ext::mesh_shader::Device>,
     /// VK_EXT_device_fault's call, when it is on: what a lost device says of its loss.
     fault: Option<ash::ext::device_fault::Device>,
+    /// VK_AMD_buffer_marker's call, when the card has it: a value written into a buffer when
+    /// the card reaches a point of a command buffer (a diagnostic's breadcrumbs).
+    pub marker: Option<ash::amd::buffer_marker::Device>,
     /// The messenger the driver's address-binding reports come to (`bindings`), when on.
     messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     /// The card's limits (VkPhysicalDeviceLimits), as read when it was opened.
@@ -422,6 +425,7 @@ impl Card {
         let m5_named = v13 && has(ash::khr::maintenance5::NAME);
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
         let fault_named = has(ash::ext::device_fault::NAME);
+        let marker_named = has(ash::amd::buffer_marker::NAME);
         let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
         let report_named = utils_named && has(ash::ext::device_address_binding_report::NAME);
         let mut report = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default();
@@ -666,6 +670,10 @@ impl Card {
             names.push(ash::ext::device_fault::NAME.as_ptr());
             info = info.push_next(&mut on_fault);
         }
+        // VK_AMD_buffer_marker: no feature to turn on, only its call (`marker`).
+        if marker_named {
+            names.push(ash::amd::buffer_marker::NAME.as_ptr());
+        }
         // VK_EXT_device_address_binding_report: the driver says each card address range it
         // binds and unbinds, of every object (its own too), to the messenger made below.
         let report = report_named && on(report.report_address_binding);
@@ -723,8 +731,9 @@ impl Card {
         let push = (enabled.push_descriptors > 0).then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
         let mesh = enabled.mesh.then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
         let fault = fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
+        let marker = marker_named.then(|| ash::amd::buffer_marker::Device::new(&instance, &device));
         let limits = props.limits;
-        let mut card = Card { surface, swapchain, calibration, queue_lock: std::sync::Mutex::new(()), _entry: entry, instance, physical, device, queue, family, memory, name: cards[i].0.clone(), placed, placed_alignment, facts, host, dmabuf, budget, buffer_types: 0, in_use: Default::default(), enabled, push, mesh, fault, messenger, limits, order: None };
+        let mut card = Card { surface, swapchain, calibration, queue_lock: std::sync::Mutex::new(()), _entry: entry, instance, physical, device, queue, family, memory, name: cards[i].0.clone(), placed, placed_alignment, facts, host, dmabuf, budget, buffer_types: 0, in_use: Default::default(), enabled, push, mesh, fault, marker, messenger, limits, order: None };
         // Sparse binds are ordered by a timeline semaphore, where the card has both.
         if core.sparse_binding == vk::TRUE && f12.timeline_semaphore == vk::TRUE && families[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING) {
             let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);

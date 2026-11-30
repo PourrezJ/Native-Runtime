@@ -57,6 +57,8 @@ struct Scope {
     colours: Vec<Option<raw::Format>>,
     depth_format: Option<raw::Format>,
     samples: Option<u32>,
+    /// The render area's extent and layers.
+    area: (raw::Extent2D, u32),
 }
 
 /// The rendering scope begun, if one is, ended.
@@ -195,7 +197,7 @@ fn ensure_rendering(card: &vk::Card, r: &mut Recording) -> std::result::Result<(
         }
     }
     unsafe { card.device.cmd_begin_rendering(r.cb, &info) };
-    r.applied.scope = Some(Scope { targets: r.bound.targets.clone(), depth: r.bound.depth, colours, depth_format, samples });
+    r.applied.scope = Some(Scope { targets: r.bound.targets.clone(), depth: r.bound.depth, colours, depth_format, samples, area: (area, if layers == u32::MAX { 1 } else { layers }) });
     Ok(())
 }
 
@@ -442,6 +444,13 @@ fn traced() -> bool {
     *ON.get_or_init(|| std::env::var("ONYX_FACADE_TRACE").is_ok_and(|v| v == "draws")) && N.fetch_add(1, Ordering::Relaxed) < 400
 }
 
+/// `ONYX_FACADE_WATCH=<text>`: every draw of a pipeline whose name holds the text said as
+/// `ONYX_FACADE_TRACE=draws` says the first 400 (a diagnostic).
+fn watched(p: &ID3D12PipelineState) -> bool {
+    static W: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    W.get_or_init(|| std::env::var("ONYX_FACADE_WATCH").ok().filter(|w| !w.is_empty())).as_ref().is_some_and(|w| p.0.name().contains(w.as_str()))
+}
+
 fn call_name(c: &Draw) -> String {
     match c {
         Draw::Plain { vertices, instances, first_vertex, first_instance } => format!("draw {vertices}x{instances} from {first_vertex}/{first_instance}"),
@@ -488,14 +497,15 @@ impl List {
                 bind(card, &mut r, false, p)?;
                 dynamic(card, &mut r, p, matches!(call, Draw::Indexed { .. } | Draw::Indirect { kind: 1, .. }))?;
             }
-            if traced() {
+            if traced() || watched(&pipeline) {
                 let b = &r.bound;
                 let s = r.applied.scope.as_ref().expect("begun");
                 let vbs: Vec<String> = (0..VERTEX_SLOTS).filter(|i| p.slots & 1 << i != 0).map(|i| format!("{i}: {:?} at {:?}", b.vertex_buffers[i].map(|v| (v.BufferLocation, v.SizeInBytes, v.StrideInBytes)), b.vertex_buffers[i].and_then(|v| crate::card::buffer_at(v.BufferLocation).map(|x| (x, crate::card::bytes_at(v.BufferLocation, 24).map(|b| b.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>())))))).collect();
                 eprintln!("facade: vertex buffers {vbs:?} index {:?}", b.index_buffer.map(|v| (v.BufferLocation, v.SizeInBytes, v.Format.0, crate::card::buffer_at(v.BufferLocation))));
-                eprintln!("facade: draw {:?}: pipeline colours {:?} depth {:?} samples {}; targets {:?} depth {:?}; viewports {:?}; scissors {:?}; topology {:?}; args {:?}", call_name(&call), p.colours, p.depth, p.samples, s.colours, s.depth_format, b.viewports.iter().map(|v| (v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth)).collect::<Vec<_>>(), b.scissors.iter().map(|r| (r.left, r.top, r.right, r.bottom)).collect::<Vec<_>>(), b.topology.map(|t| t.0), b.graphics.args);
+                eprintln!("facade: draw {:?} with {:?}: area {:?}; pipeline colours {:?} depth {:?} samples {}; targets {:?} depth {:?}; viewports {:?}; scissors {:?}; topology {:?}; args {:?}", call_name(&call), pipeline.0.name(), s.area, p.colours, p.depth, p.samples, s.colours, s.depth_format, b.viewports.iter().map(|v| (v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth)).collect::<Vec<_>>(), b.scissors.iter().map(|r| (r.left, r.top, r.right, r.bottom)).collect::<Vec<_>>(), b.topology.map(|t| t.0), b.graphics.args);
             }
             let (d, cb) = (&card.device, r.cb);
+            let crumb = crate::crumbs::begin(card, cb, None, || format!("{} with {:?}: root args {:?}", call_name(&call), pipeline.0.name(), r.bound.graphics.args));
             unsafe {
                 match call {
                     Draw::Plain { vertices, instances, first_vertex, first_instance } => d.cmd_draw(cb, vertices, instances, first_vertex, first_instance),
@@ -511,6 +521,7 @@ impl List {
                     },
                 }
             }
+            crate::crumbs::end(card, cb, crumb);
             Ok(())
         })();
         match made {
@@ -538,12 +549,20 @@ impl List {
                 return Err("the compute root signature set is not the pipeline's".into());
             }
             unsafe { bind(card, &mut r, true, p) }?;
+            let crumb = crate::crumbs::begin(card, r.cb, indirect, || match indirect {
+                None => format!("dispatch {groups:?} with {:?}: root args {:?}", pipeline.0.name(), r.bound.compute.args),
+                Some((b, o)) => format!("indirect dispatch (arguments {b:?} at {o:#x}) with {:?}: root args {:?}", pipeline.0.name(), r.bound.compute.args),
+            });
+            if let Some(at) = indirect {
+                crate::crumbs::copy_args(card, r.cb, crumb, at);
+            }
             unsafe {
                 match indirect {
                     None => card.device.cmd_dispatch(r.cb, groups[0], groups[1], groups[2]),
                     Some((b, o)) => card.device.cmd_dispatch_indirect(r.cb, b, o),
                 }
             }
+            crate::crumbs::end(card, r.cb, crumb);
             Ok(())
         })();
         match made {

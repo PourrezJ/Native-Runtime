@@ -282,6 +282,66 @@ pub(crate) struct Sparse {
     types: u32,
     line: u64,
     held: Mutex<std::collections::HashMap<u32, Arc<HeapMemory>>>,
+    /// A buffer's: the zero tiles every tile of it that Direct3D has not mapped is bound to
+    /// (`zero_tiles`); None for a texture, whose unmapped tiles stay unbound.
+    zero: Option<Arc<HeapMemory>>,
+}
+
+/// Tiles in the card's run of zero tiles (`zero_tiles`): 4 MiB.
+const ZERO_TILES: u64 = 64;
+
+/// The card's run of zero tiles: memory that every unmapped tile of a reserved buffer is bound
+/// to, in place of no memory at all, so that a read there finds memory and reads zeros, as
+/// Direct3D's reads of an unmapped (NULL) tile do.
+///
+/// Why not leave such a tile unbound, as Vulkan's sparse residency allows: on an AMD card an
+/// unbound page of a sparse resource is a partially-resident (PRT) page, which the vector
+/// memory path reads as zeros but the scalar one does not: a scalar load there (a program's
+/// uniform read of a buffer, `s_buffer_load`) never returns, the waves stop, and the queue is
+/// reset after its timeout (the device lost, with no page fault said). Programs read buffers
+/// with scalar loads wherever the address is the same for every lane, and the game's streaming
+/// window (reserved buffers) is read before all of it has arrived: the device loss in the first
+/// world frames. The console reads such pages as memory too: its window is mapped memory.
+///
+/// Memory the processor reads (cached), so that what is written there can be seen (`zero_kept`):
+/// Direct3D drops writes to an unmapped tile, where here they land in these shared tiles, which
+/// later reads of any unmapped tile would see.
+fn zero_tiles(card: &Arc<vk::Card>, types: u32) -> Result<Arc<HeapMemory>> {
+    static Z: OnceLock<std::result::Result<Arc<HeapMemory>, String>> = OnceLock::new();
+    let z = Z
+        .get_or_init(|| {
+            let m = HeapMemory::made(card, vk::Place::SystemCached, ZERO_TILES * crate::tiles::TILE, true).map_err(|e| e.message())?;
+            let _ = m.address();
+            Ok(m)
+        })
+        .clone()
+        .map_err(|e| Error::new(E_OUTOFMEMORY, format!("the card's zero tiles: {e}")))?;
+    if types & (1 << z.ty) == 0 {
+        return Err(Error::new(E_INVALIDARG, format!("the card's zero tiles are of a memory type (number {}) a reserved buffer's tiles may not be in (they may be in {types:#x})", z.ty)));
+    }
+    Ok(z)
+}
+
+/// Writes that landed in the zero tiles (`zero_tiles`), looked for at most once a second and
+/// said at each new finding: Direct3D would have dropped them.
+fn zero_kept(z: &HeapMemory) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static FOUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    {
+        let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if l.is_some_and(|t| t.elapsed().as_secs() < 1) {
+            return;
+        }
+        *l = Some(std::time::Instant::now());
+    }
+    let Ok(at) = z.address() else { return };
+    let words = unsafe { std::slice::from_raw_parts(at as *const u64, (z.size / 8) as usize) };
+    if let Some(i) = words.iter().position(|&w| w != 0) {
+        let n = FOUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        eprintln!("facade: a write into an unmapped tile of a reserved buffer (found {n} times): the zero tiles hold {:#x} at byte {:#x}; Direct3D drops such writes, here later reads of unmapped tiles see them (they are zeroed again)", words[i], i * 8);
+        // Zeroed again, so later reads of unmapped tiles read zeros once more.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0, z.size as usize) };
+    }
 }
 
 /// The binds one UpdateTileMappings makes on one resource, ready for the queue's thread.
@@ -315,7 +375,16 @@ impl Sparse {
         if crate::tiles::TILE % needs.alignment.max(1) != 0 {
             return Err(Error::new(E_INVALIDARG, format!("the card's sparse memory line of {:#x} bytes is not a 64 KiB tile's", needs.alignment)));
         }
-        Ok(Sparse { tiling, types: needs.memory_type_bits, line: needs.alignment.max(1), held: Mutex::new(Default::default()) })
+        Ok(Sparse { tiling, types: needs.memory_type_bits, line: needs.alignment.max(1), held: Mutex::new(Default::default()), zero: None })
+    }
+
+    /// Every tile of a reserved buffer bound to the card's zero tiles (`zero_tiles`), as it is
+    /// made: what Direct3D reads at its tiles before any is mapped.
+    fn zeroed(mut self, card: &Arc<vk::Card>, buffer: raw::Buffer) -> Result<Sparse> {
+        self.zero = Some(zero_tiles(card, self.types)?);
+        let all: Vec<(u32, Option<(Arc<HeapMemory>, u64)>)> = (0..self.tiling.total).map(|t| (t, None)).collect();
+        self.binds(buffer, raw::Image::null(), raw::ImageAspectFlags::empty(), &all)?.run(card).map_err(failed)?;
+        Ok(self)
     }
 
     /// Tiles mapped: each tile to a heap's memory at a byte offset, or unmapped (None). The
@@ -338,7 +407,12 @@ impl Sparse {
                     }
                     (m.memory, *o)
                 }
-                None => (raw::DeviceMemory::null(), 0),
+                // Unmapped: a buffer's tile on the zero tiles (`zero_tiles`), by its place in
+                // the buffer; a texture's unbound.
+                None => match (&self.zero, place) {
+                    (Some(z), Place::Bytes { offset: at, .. }) => (z.memory, at / TILE % ZERO_TILES * TILE),
+                    _ => (raw::DeviceMemory::null(), 0),
+                },
             };
             match place {
                 Place::Bytes { offset: at, size } => match out.bytes.last_mut() {
@@ -356,6 +430,9 @@ impl Sparse {
                 }),
             }
         }
+        if let Some(z) = &self.zero {
+            zero_kept(z);
+        }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         for (t, to) in tiles {
             match to {
@@ -364,6 +441,33 @@ impl Sparse {
             };
         }
         Ok(out)
+    }
+
+    /// Of a buffer's bytes `[at, at + len)`, the runs on mapped tiles (as mapped now): where a
+    /// copy into the buffer may write. Direct3D drops a write into an unmapped tile; here such a
+    /// tile is bound to the shared zero tiles (`zero_tiles`), so the copy engine is given only
+    /// the mapped runs. A texture's (or a buffer with no zero tiles): the whole range.
+    pub(crate) fn mapped_runs(&self, at: u64, len: u64) -> Vec<(u64, u64)> {
+        use crate::tiles::TILE;
+        if self.zero.is_none() {
+            return vec![(at, len)];
+        }
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let end = at + len;
+        let mut x = at;
+        while x < end {
+            let t = x / TILE;
+            let stop = ((t + 1) * TILE).min(end);
+            if held.contains_key(&(t as u32)) {
+                match runs.last_mut() {
+                    Some(r) if r.0 + r.1 == x => r.1 += stop - x,
+                    _ => runs.push((x, stop - x)),
+                }
+            }
+            x = stop;
+        }
+        runs
     }
 
     /// How many tiles are mapped now.
@@ -409,7 +513,7 @@ impl Buffer {
             return Err(Error::not_yet("a reserved buffer on a card that binds no sparse memory"));
         }
         let (buffer, needs) = card.sparse_buffer(width).map_err(failed)?;
-        let sparse = match Sparse::new(crate::tiles::Tiling::of_buffer(needs.size), needs) {
+        let sparse = match Sparse::new(crate::tiles::Tiling::of_buffer(needs.size), needs).and_then(|s| s.zeroed(card, buffer)) {
             Ok(s) => s,
             Err(e) => {
                 unsafe { card.device.destroy_buffer(buffer, None) };
@@ -558,6 +662,12 @@ pub(crate) fn buffer_at(address: u64) -> Option<(raw::Buffer, u64, u64)> {
         }
     }
     None
+}
+
+/// The card address of a live buffer's first byte (a diagnostic's: every buffer is looked at).
+pub(crate) fn address_of(buffer: raw::Buffer) -> Option<u64> {
+    let a = addresses().read().unwrap_or_else(|e| e.into_inner());
+    a.iter().find(|(_, list)| list.iter().any(|b| b.1 == buffer)).map(|(&start, _)| start)
 }
 
 /// What the card needs to hold a buffer of `width` bytes: (bytes, line), each at least

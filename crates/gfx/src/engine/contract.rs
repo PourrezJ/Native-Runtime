@@ -106,6 +106,7 @@ impl Ctx<'_> {
 /// The check at one draw (before_draw's resolved root views: title parameter, our parameter,
 /// kind, title address, card address, bytes behind it).
 pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64, u64, u32)]) {
+    tables_said(st, layout);
     watch(st, layout);
     truth(st, layout);
     if !on() {
@@ -142,6 +143,44 @@ pub(crate) fn check(st: &ListState, layout: &Layout, views: &[(u8, u32, u8, u64,
         users(&c, st, views);
         roots(&c, st, b, views);
         entries(&c, st, b);
+    }
+}
+
+/// Diag `ONYX_TABLES_SAID=<key>[,<key>...]`: at every call of a named program, the first 12 entries
+/// of each table it reads, each with its game slot, the view's facts kind there (0 null, 1 buffer,
+/// 2 texture, 3 constant buffer; +0x100 unordered access), and the host slots the engine slot
+/// table sends its own and its raw-twin reads to.
+fn tables_said(st: &ListState, layout: &Layout) {
+    static KEYS: OnceLock<Vec<String>> = OnceLock::new();
+    let keys = KEYS.get_or_init(|| std::env::var("ONYX_TABLES_SAID").map(|v| v.split(',').map(|k| k.trim().to_ascii_lowercase()).filter(|k| !k.is_empty()).collect()).unwrap_or_default());
+    if keys.is_empty() {
+        return;
+    }
+    let Some(v) = crate::views::get() else { return };
+    static SEEN_KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    for b in &layout.binds {
+        if SEEN_KEYS.lock().unwrap().get_or_insert_with(HashSet::new).insert(b.key.clone()) {
+            host::log!("gfx: tables said: program {} first called (pipeline {})", b.key, st.program);
+        }
+    }
+    for b in layout.binds.iter().filter(|b| keys.iter().any(|k| *k == b.key)) {
+        let mut line = format!("gfx: tables of {} (pipeline {}, list {:#x}):", b.key, st.program, st.list);
+        for u in b.user.iter().filter(|u| u.kind == UserKind::Table) {
+            let Some(h) = get(&st.tables, u.param as u32) else {
+                line += &format!(" param {} unbound;", u.param);
+                continue;
+            };
+            line += &format!(" param {} at {h:#x}:", u.param);
+            for i in 0..12usize {
+                let game = h as usize + i * crate::views::RECORD;
+                let f = crate::views::facts(game);
+                let s = v.game_slot(game);
+                let (own, twin) = s.and_then(super::slot_entries).unwrap_or((u32::MAX, u32::MAX));
+                line += &format!(" [{i} s{} k{:#x} h{own} t{twin}]", s.map_or(-1, |s| s as i64), f[0]);
+            }
+            line += ";";
+        }
+        host::log!("{line}");
     }
 }
 

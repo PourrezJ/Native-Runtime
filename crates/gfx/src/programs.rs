@@ -359,7 +359,7 @@ pub(crate) fn create(dev: &ID3D12Device, p: Prepared) -> Result<ID3D12PipelineSt
     // From the warm-up, the pipeline library, or made (and stored).
     match crate::errors_expected(|| crate::pipelib::graphics(&mut s, |desc| unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(desc) })) {
         Ok(p) => {
-            name(&p, n);
+            name(&p, &format!("game pipeline {n}: {}", all.iter().map(|(st, d, _, _)| format!("{st} {}", hex(d))).collect::<Vec<_>>().join(", ")));
             LAST_ENGINE.set(engine);
             LAST_FADE.set(fade.map(|f| std::sync::Arc::new(crate::engine::Fade::new(&s, &keep, f))));
             LAST_VARIANTS.set(Some(std::sync::Arc::new(crate::engine::Variants::new(&s, &keep))));
@@ -434,12 +434,11 @@ pub(crate) fn last_number() -> u64 {
     LAST.get()
 }
 
-/// A real pipeline's name, for the debug layer and capture tools.
-fn name(p: &ID3D12PipelineState, n: u64) {
-    if cfg!(debug_assertions) {
-        let w: Vec<u16> = format!("game pipeline {n}").encode_utf16().chain([0]).collect();
-        let _ = unsafe { p.SetName(windows::core::PCWSTR(w.as_ptr())) };
-    }
+/// A real pipeline's name, for the debug layer, capture tools and a card loss's report (the
+/// facade's breadcrumbs): its number and its programs' container digests.
+fn name(p: &ID3D12PipelineState, name: &str) {
+    let w: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let _ = unsafe { p.SetName(windows::core::PCWSTR(w.as_ptr())) };
 }
 
 /// The pipeline descriptions the game asks for, one line per distinct one, in
@@ -576,6 +575,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
         });
         return match made {
             Ok((p, root, layout)) => {
+                name(&p, &format!("game pipeline {n}: CS {}", hex(&entry[0].1)));
                 if let Some(h) = shader::container::hash(cs) {
                     crate::cbwatch::made(p.as_raw() as usize, &hex(&h), &layout);
                 }

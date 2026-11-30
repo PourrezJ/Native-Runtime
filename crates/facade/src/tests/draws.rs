@@ -573,6 +573,71 @@ unsafe fn dispatch(indirect: bool) {
     }
 }
 
+/// A compute program (glslc -O, Vulkan 1.3) that reads a root SRV (t3 in space 1) at dword
+/// 16,389 (byte 0x10014: in the buffer's second 64 KiB tile) and at dword 5 (its first), both
+/// with the same address in every lane (the card's scalar loads), and writes each plus 1 and 2
+/// to a root UAV (u4):
+/// `layout(set = 1, binding = 3) restrict readonly buffer S { uint s[]; } src;
+/// layout(set = 1, binding = 4) restrict writeonly buffer U { uint u[]; } dst;
+/// void main() { dst.u[0] = src.s[16384u + 5u] + 1u; dst.u[1] = src.s[5u] + 2u; }`
+const TILE_READS: &[u32] = &[0x07230203, 0x00010600, 0x000d000b, 0x0000001f, 0x00000000, 0x00020011, 0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0007000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000a, 0x00000010, 0x00060010, 0x00000004, 0x00000011, 0x00000001, 0x00000001, 0x00000001, 0x00040047, 0x00000007, 0x00000006, 0x00000004, 0x00030047, 0x00000008, 0x00000002, 0x00040048, 0x00000008, 0x00000000, 0x00000013, 0x00040048, 0x00000008, 0x00000000, 0x00000019, 0x00050048, 0x00000008, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x0000000a, 0x00000013, 0x00030047, 0x0000000a, 0x00000019, 0x00040047, 0x0000000a, 0x00000021, 0x00000004, 0x00040047, 0x0000000a, 0x00000022, 0x00000001, 0x00040047, 0x0000000d, 0x00000006, 0x00000004, 0x00030047, 0x0000000e, 0x00000002, 0x00040048, 0x0000000e, 0x00000000, 0x00000013, 0x00040048, 0x0000000e, 0x00000000, 0x00000018, 0x00050048, 0x0000000e, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x00000010, 0x00000013, 0x00030047, 0x00000010, 0x00000018, 0x00040047, 0x00000010, 0x00000021, 0x00000003, 0x00040047, 0x00000010, 0x00000022, 0x00000001, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x0003001d, 0x00000007, 0x00000006, 0x0003001e, 0x00000008, 0x00000007, 0x00040020, 0x00000009, 0x0000000c, 0x00000008, 0x0004003b, 0x00000009, 0x0000000a, 0x0000000c, 0x00040015, 0x0000000b, 0x00000020, 0x00000001, 0x0004002b, 0x0000000b, 0x0000000c, 0x00000000, 0x0003001d, 0x0000000d, 0x00000006, 0x0003001e, 0x0000000e, 0x0000000d, 0x00040020, 0x0000000f, 0x0000000c, 0x0000000e, 0x0004003b, 0x0000000f, 0x00000010, 0x0000000c, 0x0004002b, 0x0000000b, 0x00000011, 0x00004005, 0x00040020, 0x00000012, 0x0000000c, 0x00000006, 0x0004002b, 0x00000006, 0x00000015, 0x00000001, 0x0004002b, 0x0000000b, 0x00000018, 0x00000001, 0x0004002b, 0x0000000b, 0x00000019, 0x00000005, 0x0004002b, 0x00000006, 0x0000001c, 0x00000002, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x00060041, 0x00000012, 0x00000013, 0x00000010, 0x0000000c, 0x00000011, 0x0004003d, 0x00000006, 0x00000014, 0x00000013, 0x00050080, 0x00000006, 0x00000016, 0x00000014, 0x00000015, 0x00060041, 0x00000012, 0x00000017, 0x0000000a, 0x0000000c, 0x0000000c, 0x0003003e, 0x00000017, 0x00000016, 0x00060041, 0x00000012, 0x0000001a, 0x00000010, 0x0000000c, 0x00000019, 0x0004003d, 0x00000006, 0x0000001b, 0x0000001a, 0x00050080, 0x00000006, 0x0000001d, 0x0000001b, 0x0000001c, 0x00060041, 0x00000012, 0x0000001e, 0x0000000a, 0x0000000c, 0x00000018, 0x0003003e, 0x0000001e, 0x0000001d, 0x000100fd, 0x00010038];
+
+/// A uniform read of a reserved buffer's unmapped tile reads zeros, as Direct3D's read of a NULL
+/// tile does, and the program goes on: on an AMD card a scalar load from an unbound (partially
+/// resident) page never returns, the queue is reset at its timeout and the device is lost (the
+/// game's first world frames). The buffer's first tile is mapped to a heap holding known words;
+/// its second is not.
+#[test]
+fn a_uniform_read_of_a_reserved_buffers_unmapped_tile_reads_zero_and_the_card_goes_on() {
+    unsafe {
+        let dev = device();
+        if !dev.card().sparse() {
+            return println!("skipped: {} binds no sparse memory", dev.card().name());
+        }
+        let mut rig = Rig::new(&dev);
+        const TILE: u64 = 0x1_0000;
+        let root = root(&dev, &[root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 3), root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 4)], &[]);
+        let cs: Vec<u8> = TILE_READS.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() };
+        let pipeline: ID3D12PipelineState = dev.CreateComputePipelineState(&desc).unwrap();
+        drop(ManuallyDrop::into_inner(desc.pRootSignature));
+        let mut r: Option<ID3D12Resource> = None;
+        dev.CreateReservedResource(&buffer_of(2 * TILE, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+        let reserved = r.unwrap();
+        // Tile 0 on a heap's tile 0, its words copied in from an upload buffer: word i is i + 100.
+        let mut heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: TILE, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS }, &mut heap).unwrap();
+        let heap = heap.unwrap();
+        let (start, size, offset, count) = (D3D12_TILED_RESOURCE_COORDINATE::default(), D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }, 0u32, 1u32);
+        rig.queue.UpdateTileMappings(&reserved, 1, Some(&start), Some(&size), &heap, 1, None, Some(&offset), Some(&count), D3D12_TILE_MAPPING_FLAG_NONE);
+        let words: Vec<u32> = (0..(TILE / 4) as u32).map(|i| i + 100).collect();
+        let up = uploaded(&dev, &words);
+        rig.list.CopyBufferRegion(&reserved, 0, &up, 0, TILE);
+        rig.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        let mut out: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buffer_of(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut out).unwrap();
+        let out = out.unwrap();
+        let list = &rig.list;
+        let v = list.vtable();
+        (v.SetComputeRootSignature)(list.as_raw(), root.as_raw());
+        list.SetPipelineState(&pipeline);
+        (v.SetComputeRootShaderResourceView)(list.as_raw(), 0, reserved.GetGPUVirtualAddress());
+        (v.SetComputeRootUnorderedAccessView)(list.as_raw(), 1, out.GetGPUVirtualAddress());
+        (v.Dispatch)(list.as_raw(), 1, 1, 1);
+        let back = committed(&dev, D3D12_HEAP_TYPE_READBACK, 256);
+        list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.CopyBufferRegion(&back, 0, &out, 0, 8);
+        let t = std::time::Instant::now();
+        rig.run();
+        let took = t.elapsed();
+        dev.GetDeviceRemovedReason().unwrap();
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).unwrap();
+        assert_eq!(std::slice::from_raw_parts(p as *const u32, 2), [1, 107], "on {}: the unmapped tile's word reads 0 (+1), the mapped one's 105 (+2); in {took:?}", dev.card().name());
+        assert!(took < std::time::Duration::from_secs(1), "the card ran the program at once (no queue reset): {took:?}");
+    }
+}
+
 /// What a pipeline refuses: DXIL programs (E_NOTIMPL, by name), a program whose resources the
 /// root signature does not give (E_NOTIMPL, with the place), no root signature (E_INVALIDARG).
 #[test]

@@ -147,6 +147,16 @@ fn depth_and_colour(a: &crate::card::Texture, b: &crate::card::Texture) -> bool 
 
 // ---- The engine: what all queues share. ----
 
+/// A buffer copy's regions into `dst` from `dst_offset` (from `src_offset` of the source),
+/// `bytes` long: the whole when `dst` is not reserved, else only the runs on its mapped tiles
+/// (`crate::card::Sparse::mapped_runs`: Direct3D drops a copy's bytes bound for an unmapped tile).
+fn into_mapped(dst: &crate::card::Buffer, dst_offset: u64, src_offset: u64, bytes: u64) -> Vec<raw::BufferCopy> {
+    match dst.sparse() {
+        None => vec![raw::BufferCopy { src_offset, dst_offset, size: bytes }],
+        Some(s) => s.mapped_runs(dst_offset, bytes).into_iter().map(|(at, n)| raw::BufferCopy { src_offset: src_offset + (at - dst_offset), dst_offset: at, size: n }).collect(),
+    }
+}
+
 /// A new texture's first move, from Vulkan's undefined layout to its first Direct3D one.
 struct First {
     image: raw::Image,
@@ -258,6 +268,9 @@ impl Engine {
                 None => format!("{why}; the card says nothing of why (no VK_EXT_device_fault)"),
             };
             eprintln!("facade: the card takes no more work: {why}");
+            for line in crate::crumbs::in_flight(&self.card, 48).unwrap_or_default() {
+                eprintln!("facade: in flight at the loss: {line}");
+            }
             *r = Some(why);
         }
     }
@@ -1084,11 +1097,16 @@ impl List {
 
     /// The open list's command buffer given to `record`, outside any rendering scope (one
     /// begun is ended first); a closed list records nothing.
+    #[track_caller]
     pub(crate) fn record(&self, record: impl FnOnce(&vk::Card, raw::CommandBuffer)) {
+        let at = std::panic::Location::caller();
         let mut r = locked(&self.state);
         if r.open {
             draw::end_rendering(&self.card, &mut r);
+            // (Breadcrumbs: copies, clears, barriers and queries are calls the card runs too.)
+            let crumb = crate::crumbs::begin(&self.card, r.cb, None, || format!("recorded at {}:{}", at.file(), at.line()));
             record(&self.card, r.cb);
+            crate::crumbs::end(&self.card, r.cb, crumb);
         }
     }
 
@@ -1163,7 +1181,11 @@ impl List {
         if bytes == 0 {
             return;
         }
-        self.record(|card, cb| unsafe { card.device.cmd_copy_buffer(cb, s.raw(), d.raw(), &[raw::BufferCopy { src_offset, dst_offset, size: bytes }]) });
+        let regions = into_mapped(d, dst_offset, src_offset, bytes);
+        if regions.is_empty() {
+            return;
+        }
+        self.record(|card, cb| unsafe { card.device.cmd_copy_buffer(cb, s.raw(), d.raw(), &regions) });
     }
 
     /// CopyTextureRegion: a box of one subresource to a place in another, between two
@@ -1229,7 +1251,10 @@ impl List {
         match ((dst.buffer(), src.buffer()), (dst.texture(), src.texture())) {
             ((Some(d), Some(s)), _) => {
                 let bytes = unsafe { dst.GetDesc() }.Width.min(unsafe { src.GetDesc() }.Width);
-                self.record(|card, cb| unsafe { card.device.cmd_copy_buffer(cb, s.raw(), d.raw(), &[raw::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]) });
+                let regions = into_mapped(d, 0, 0, bytes);
+                if !regions.is_empty() {
+                    self.record(|card, cb| unsafe { card.device.cmd_copy_buffer(cb, s.raw(), d.raw(), &regions) });
+                }
             }
             (_, (Some(d), Some(s))) => {
                 let ((levels, layers), aspects) = (s.counts(), s.aspects());

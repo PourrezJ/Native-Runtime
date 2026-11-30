@@ -104,6 +104,8 @@ pub(crate) struct Views {
     /// Per host slot: the present count when gfx last put a view in it + 1 (0: never). With `by`,
     /// which lap of the game's ring a table entry's view is from (the contract's unwritten line).
     when: Box<[AtomicU32]>,
+    /// The null raw view's host slot (`null_raw`).
+    null_raw: OnceLock<u32>,
     /// (lane I2) Host slots below the ring given back (a twin whose slot's view needs none now),
     /// each with the present it was given back at: taken again only `SPARE_AFTER` presents later,
     /// when no list in flight can still read it (X-715: the game reuses a ring chunk once the
@@ -175,6 +177,7 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         by: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
         twins: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
         when: (0..host_slots()).map(|_| AtomicU32::new(0)).collect(),
+        null_raw: OnceLock::new(),
         spare: Default::default(),
     };
     if VIEWS.set(v).is_err() {
@@ -459,11 +462,19 @@ impl Views {
         }
         let g = TWIN_SRC.lock().unwrap();
         let Some(t) = g.as_ref().and_then(|m| m.get(&game)) else {
-            // (lane I2) This view needs no twin (raw, structured: raw in its own slot, a texture,
-            // null): a twin the slot had is given back.
+            // (lane I2) This view needs no twin of its own (raw, structured: raw in its own slot,
+            // a texture, null): a twin the slot had is given back.
             if let Some(th) = self.twins[hs as usize].swap(0, AcqRel).checked_sub(1) {
                 TWINS_GIVEN_BACK.hit();
                 self.give_back(th);
+            }
+            // A texture has no raw form: its twin is the null raw view (xlate's contract,
+            // `raw_views`: "a null raw view of everything else"), never the texture's own
+            // descriptor, which a raw read would take for a buffer's (on an AMD card a texture's
+            // descriptor read as a buffer's is a wild address: the card faults or stops).
+            if twin_is_null(self.host_facts(hs)) {
+                TEXTURE_TWINS_NULL.hit();
+                return Some(self.null_raw(dev));
             }
             return None;
         };
@@ -496,6 +507,18 @@ impl Views {
         }
         TWINS_MADE.hit();
         Some(th)
+    }
+    /// The facts of the view in host slot `h` (zeros before any, or with no facts table).
+    fn host_facts(&self, h: u32) -> [u32; FACT_WORDS] {
+        match REMAINDERS.get() {
+            Some(r) if h < host_slots() => unsafe { *(r.facts_ptr as *const [u32; FACT_WORDS]).add(h as usize) },
+            _ => [0; FACT_WORDS],
+        }
+    }
+    /// The host slot of the null raw view every raw twin of a view with no raw form maps to
+    /// (made at the first ask, one for the run; the engine slot table's twin run starts there).
+    pub(crate) fn null_raw(&self, dev: &ID3D12Device) -> u32 {
+        *self.null_raw.get_or_init(|| self.null_slot(dev, true))
     }
     /// The facts of the raw twin behind game handle `game` (None: it has none; a raw read there
     /// reads the slot's own view).
@@ -552,6 +575,15 @@ impl TwinSrc {
 /// handle whose view is anything else (a raw or constant-buffer view, a texture, a null view) has
 /// no entry: its twin is its own view.
 static TWIN_SRC: std::sync::Mutex<Option<std::collections::HashMap<usize, TwinSrc>>> = std::sync::Mutex::new(None);
+static TEXTURE_TWINS_NULL: host::Counter = host::Counter::new("gfx: raw twins of texture views given the null raw view (a texture has no raw form)");
+
+/// Whether a view of these facts has no raw form, so that its raw twin is the null raw view: a
+/// texture (shader-resource or unordered-access, facts kind 2). A buffer of any form keeps its
+/// own descriptor or a raw twin of its bytes; a null view (kind 0) reads zeros either way.
+pub(crate) fn twin_is_null(f: [u32; FACT_WORDS]) -> bool {
+    f[0] & 0xff == 2
+}
+
 static TWINS_MADE: host::Counter = host::Counter::new("gfx: raw twins made for buffer views that are not raw (programs read them as raw bytes)");
 static TWIN_SLOTS: host::Counter = host::Counter::new("gfx: host slots given to raw twins");
 
@@ -1039,11 +1071,13 @@ pub unsafe extern "win64" fn copy_descriptor(dst: usize, src: usize) {
     unsafe { dev.CopyDescriptorsSimple(1, d, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     carry_twin(dst, src);
     truth::copied(dst, src);
-    v.publish(&dev, dst);
+    // What gfx keeps beside the view goes with it before it is shown: the twin `publish` gives
+    // reads the view's facts (a texture's twin is the null raw view).
     set_remainder(dst, remainder(src));
     set_facts(dst, facts(src));
     set_address(dst, address(src));
     carry_owner(dst, src);
+    v.publish(&dev, dst);
 }
 
 // --- Constant-buffer remainders (agreed with lane D) -------------------------------------------

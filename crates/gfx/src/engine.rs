@@ -1613,7 +1613,7 @@ fn slot_table() -> Option<&'static (ID3D12Resource, usize, u64)> {
             std::ptr::write_bytes(p as *mut u8, 0, REMAP);
             std::slice::from_raw_parts_mut((p as usize + REMAP) as *mut u32, ENTRIES).fill(null);
             if twin_run() {
-                std::slice::from_raw_parts_mut((p as usize + TWIN) as *mut u32, ENTRIES).fill(views.null_slot(&dev, true));
+                std::slice::from_raw_parts_mut((p as usize + TWIN) as *mut u32, ENTRIES).fill(views.null_raw(&dev));
             }
         }
         host::log!("gfx: the engine slot table: {} MiB, null view at host slot {null}, port 5 {}", bytes() >> 20, port_cbv());
