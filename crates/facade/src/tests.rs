@@ -1668,3 +1668,81 @@ fn a_card_fault_address_is_named_by_the_live_buffer_over_it_or_the_buffers_given
     assert_eq!(holder_in(0x7000, &live, &gone), "0x7000 is in no live buffer (nearest below: 0x1000..0x2000, the address 0x5000 bytes past its end; nearest above: from 0x8000, 0x1000 bytes above); of the last 1 buffers given back, none held it");
     assert_eq!(holder_in(0x10, &BTreeMap::new(), &VecDeque::new()), "0x10 is in no live buffer (nearest below: none; nearest above: none); of the last 0 buffers given back, none held it");
 }
+
+/// A measure, not a check (ignored; run alone with `--ignored --nocapture`): what a view made
+/// into a processor-only heap, and a one-slot copy of it into a shader-visible heap, cost on the
+/// processor, on one thread and on five at once (the game's render workers make and copy views
+/// all at once).
+#[test]
+#[ignore]
+fn what_a_view_and_a_copy_into_a_shader_visible_heap_cost() {
+    unsafe {
+        let dev = device();
+        let buffer = committed(&dev, D3D12_HEAP_TYPE_DEFAULT, 1 << 20);
+        let heap = |n: u32, flags| dev.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: n, Flags: flags, NodeMask: 0 }).unwrap();
+        let cpu = heap(1 << 16, D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
+        let visible = heap(1 << 20, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+        let step = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let (c0, v0) = (cpu.GetCPUDescriptorHandleForHeapStart().ptr, visible.GetCPUDescriptorHandleForHeapStart().ptr);
+        let raw = |first: u64| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: Common::DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: 64, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+        };
+        const N: usize = 20_000;
+        let t = std::time::Instant::now();
+        for i in 0..N {
+            dev.CreateShaderResourceView(Some(&buffer), Some(&raw((i % 4096) as u64 * 64)), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c0 + (i % 4096) * step });
+        }
+        let make = t.elapsed().as_nanos() as f64 / N as f64;
+        let t = std::time::Instant::now();
+        for i in 0..N {
+            dev.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v0 + i * step }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c0 + (i % 4096) * step }, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        let copy = t.elapsed().as_nanos() as f64 / N as f64;
+        let t = std::time::Instant::now();
+        for i in 0..N {
+            dev.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v0 + i * step }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c0 + (i % 4096) * step }, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        let again = t.elapsed().as_nanos() as f64 / N as f64;
+        eprintln!("the same copies again (each source's bytes kept, each slot shown before): {again:.0} ns");
+        // Five threads, each its own range of both heaps.
+        let t = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for k in 0..5usize {
+                let (dev, buffer) = (dev.clone(), buffer.clone());
+                s.spawn(move || {
+                    for i in 0..N {
+                        let c = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c0 + (k * 8192 + i % 8192) * step };
+                        dev.CreateShaderResourceView(Some(&buffer), Some(&raw((i % 4096) as u64 * 64)), c);
+                        dev.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v0 + (k * 200_000 + i) * step }, c, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    }
+                });
+            }
+        });
+        let both5 = t.elapsed().as_nanos() as f64 / N as f64;
+        eprintln!("one thread: a view made {make:.0} ns, a copy into the shader-visible heap {copy:.0} ns; five threads at once: a view made and copied {both5:.0} ns of wall time per pair on each");
+        // Its parts.
+        let crate::object::Kind::DescriptorHeap { slots, .. } = &visible.0.kind else { panic!() };
+        let set = slots.set().unwrap();
+        let number = buffer.number();
+        let t = std::time::Instant::now();
+        for _ in 0..N {
+            std::hint::black_box(crate::descriptors::resource(number));
+        }
+        let lookup = t.elapsed().as_nanos() as f64 / N as f64;
+        let d = crate::views::Descriptor::Buffer(vk::ash::vk::DescriptorType::STORAGE_BUFFER, buffer.buffer().unwrap().raw(), 0, 256);
+        let t = std::time::Instant::now();
+        for i in 0..N {
+            set.write_made((i % 4096) as u32, d, crate::views::WRITTEN_MADE);
+        }
+        let apply = t.elapsed().as_nanos() as f64 / N as f64;
+        let t = std::time::Instant::now();
+        for _ in 0..N {
+            std::hint::black_box(crate::views::descriptor(&crate::descriptors::read(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c0 }).unwrap()).unwrap());
+        }
+        let made = t.elapsed().as_nanos() as f64 / N as f64;
+        eprintln!("parts: a resource looked up by number {lookup:.0} ns, a Vulkan descriptor written into the set {apply:.0} ns, a raw view's descriptor made from its record {made:.0} ns");
+    }
+}

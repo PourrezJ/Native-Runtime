@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub mod archlog;
+pub mod fast;
+pub mod readmostly;
+pub use readmostly::ReadMostly;
 mod bind;
 pub mod contract;
 mod crash;

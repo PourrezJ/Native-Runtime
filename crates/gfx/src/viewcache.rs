@@ -8,7 +8,6 @@
 //! in the last 64 presents (views of per-frame data at addresses that do not come back), are
 //! let go and their slots reused: the cache holds about 64 presents' distinct views at most.
 
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use windows::core::Interface;
@@ -32,16 +31,24 @@ struct Entry {
     _counter: Option<ID3D12Resource>,
 }
 
+/// The entries in shards by key, each under a lock of its own: every game thread's view goes
+/// through here (one lock for all of them was where those threads queued). A shard's lock is held
+/// for the lookup only; slots are given out under `SLOTS`, at a miss.
+const SHARDS: usize = 64;
+static CACHE: [Mutex<Option<host::fast::FastMap<Key, Entry>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+
+/// The cache's slots: its heaps of `CHUNK` each, the next never used, the given back.
 #[derive(Default)]
-struct Cache {
-    map: HashMap<Key, Entry>,
-    heaps: Vec<(ID3D12DescriptorHeap, usize)>,
+struct Slots {
+    heaps: Vec<ID3D12DescriptorHeap>,
     next: u32,
     free: Vec<u32>,
-    incr: usize,
 }
-
-static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+static SLOTS: Mutex<Slots> = Mutex::new(Slots { heaps: Vec::new(), next: 0, free: Vec::new() });
+/// Each heap's first handle (0: not made), read with no lock at every copy.
+const MOST_HEAPS: usize = 256;
+static STARTS: [std::sync::atomic::AtomicUsize; MOST_HEAPS] = [const { std::sync::atomic::AtomicUsize::new(0) }; MOST_HEAPS];
+static INCR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn on() -> bool {
@@ -62,57 +69,84 @@ fn owned(p: *mut c_void) -> Option<ID3D12Resource> {
     unsafe { ID3D12Resource::from_raw_borrowed(&p) }.cloned()
 }
 
+fn shard(key: &Key) -> usize {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut h = host::fast::FastBuild::default().build_hasher();
+    key.hash(&mut h);
+    (h.finish() >> 20) as usize % SHARDS
+}
+
+/// Slot `slot`'s handle.
+fn handle(slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    let start = STARTS[(slot / CHUNK) as usize].load(std::sync::atomic::Ordering::Acquire);
+    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + (slot % CHUNK) as usize * INCR.load(std::sync::atomic::Ordering::Relaxed) }
+}
+
+/// A slot for a new entry: a given-back one, else the next, its heap made when it is the first of
+/// one. None when no heap can be made.
+fn take_slot(dev: &ID3D12Device) -> Option<u32> {
+    let mut g = SLOTS.lock().unwrap();
+    if let Some(s) = g.free.pop() {
+        return Some(s);
+    }
+    let s = g.next;
+    if s / CHUNK == g.heaps.len() as u32 {
+        if g.heaps.len() == MOST_HEAPS {
+            host::log!("gfx: the view cache holds {} views: no more are cached", MOST_HEAPS as u64 * CHUNK as u64);
+            return None;
+        }
+        let h: ID3D12DescriptorHeap = match unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: CHUNK, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 }) } {
+            Ok(h) => {
+                mem::ledger::descriptors("gfx: view cache heaps", &h);
+                h
+            }
+            Err(e) => {
+                host::log!("gfx: a view cache heap failed: {e}");
+                return None;
+            }
+        };
+        INCR.store(unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize, std::sync::atomic::Ordering::Relaxed);
+        STARTS[g.heaps.len()].store(unsafe { h.GetCPUDescriptorHandleForHeapStart() }.ptr, std::sync::atomic::Ordering::Release);
+        g.heaps.push(h);
+    }
+    g.next += 1;
+    Some(s)
+}
+
 /// The view at `key` copied to `dest`, made with `make` into the cache the first time.
 fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, dest: D3D12_CPU_DESCRIPTOR_HANDLE, make: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE)) {
     if !on() {
         return make(dest);
     }
-    // ponytail: one lock for every thread; shard by key if the probe shows it contended.
-    let mut g = CACHE.lock().unwrap();
-    let c = g.get_or_insert_with(|| Cache { incr: unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize, ..Default::default() });
     let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
-    let slot = match c.map.get_mut(&key) {
+    let _part = crate::part(211, "part the view cache (lookup, and the copy after)");
+    let mut g = CACHE[shard(&key)].lock().unwrap();
+    let map = g.get_or_insert_with(Default::default);
+    let slot = match map.get_mut(&key) {
         Some(e) => {
             HITS.hit();
             e.used = now;
             e.slot
         }
         None => {
-            let slot = match c.free.pop() {
-                Some(s) => s,
-                None => {
-                    let s = c.next;
-                    if s / CHUNK == c.heaps.len() as u32 {
-                        let h: ID3D12DescriptorHeap = match unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: CHUNK, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 }) } {
-                            Ok(h) => {
-                                mem::ledger::descriptors("gfx: view cache heaps", &h);
-                                h
-                            }
-                            Err(e) => {
-                                host::log!("gfx: a view cache heap failed: {e}");
-                                drop(g);
-                                return make(dest);
-                            }
-                        };
-                        let start = unsafe { h.GetCPUDescriptorHandleForHeapStart() }.ptr;
-                        c.heaps.push((h, start));
-                    }
-                    c.next += 1;
-                    s
-                }
+            // Made under the shard's lock: a second thread asking the same view waits for it
+            // rather than making it twice.
+            let Some(slot) = take_slot(dev) else {
+                drop(g);
+                return make(dest);
             };
-            make(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.heaps[(slot / CHUNK) as usize].1 + (slot % CHUNK) as usize * c.incr });
+            make(handle(slot));
             MADE.hit();
-            c.map.insert(key, Entry { slot, used: now, _res: owned(res), _counter: owned(counter) });
+            map.insert(key, Entry { slot, used: now, _res: owned(res), _counter: owned(counter) });
             slot
         }
     };
-    let from = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.heaps[(slot / CHUNK) as usize].1 + (slot % CHUNK) as usize * c.incr };
     // The copy outside the lock (on Linux a copy into a shader-visible heap writes the Vulkan
     // descriptor: every thread's views queued behind it). The entry stays: it was used at this
     // present, and its resources are the caller's too, so `frame_done` lets go of neither.
     drop(g);
-    unsafe { dev.CopyDescriptorsSimple(1, dest, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    let _part = crate::part(210, "part a cached view's copy to its place (the device's)");
+    unsafe { dev.CopyDescriptorsSimple(1, dest, handle(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
 }
 
 pub(crate) static OTHER_FAMILY: host::Counter = host::Counter::new("gfx: views in a format of another family than their texture (made null: the texture at the address is not the one the view describes)");
@@ -436,8 +470,6 @@ pub(crate) fn frame_done() {
     if now % 64 != 0 {
         return;
     }
-    let mut g = CACHE.lock().unwrap();
-    let Some(c) = g.as_mut() else { return };
     let refs = |r: &Option<ID3D12Resource>| {
         r.as_ref().map_or(2, |r| unsafe {
             let v = Interface::vtable(r);
@@ -446,13 +478,17 @@ pub(crate) fn frame_done() {
         })
     };
     let mut gone = Vec::new();
-    c.map.retain(|_, e| {
-        let keep = now - e.used <= 64 && refs(&e._res) > 1 && refs(&e._counter) > 1;
-        if !keep {
-            gone.push(e.slot);
-        }
-        keep
-    });
+    for shard in &CACHE {
+        let mut g = shard.lock().unwrap();
+        let Some(map) = g.as_mut() else { continue };
+        map.retain(|_, e| {
+            let keep = now - e.used <= 64 && refs(&e._res) > 1 && refs(&e._counter) > 1;
+            if !keep {
+                gone.push(e.slot);
+            }
+            keep
+        });
+    }
     FREED.add(gone.len() as u64);
-    c.free.extend(gone);
+    SLOTS.lock().unwrap().free.extend(gone);
 }

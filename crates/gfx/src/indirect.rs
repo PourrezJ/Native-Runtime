@@ -128,6 +128,7 @@ pub(crate) unsafe extern "win64" fn execute(this: *mut c_void, sig: *mut c_void,
         let (v, r) = crate::pc::<crate::List>(this);
         crate::argcensus::before(this, shape, a, a_off); // lane I2 (diag)
         crate::rangewatch::record(a, a_off, !shape.draws()); // lane I2 (diag)
+        let _part = crate::part(215, "part the driver's ExecuteIndirect");
         (v.ExecuteIndirect)(r, crate::real_of(sig), max, a, a_off, c, c_off);
     }
 }

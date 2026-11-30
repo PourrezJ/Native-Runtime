@@ -571,7 +571,7 @@ impl Buffer {
         }
         let gpu = card.address(buffer);
         if gpu != 0 {
-            addresses().write().unwrap_or_else(|e| e.into_inner()).entry(gpu).or_default().push((gpu + width, buffer, Arc::downgrade(memory), offset));
+            addresses().write().entry(gpu).or_default().push((gpu + width, buffer, Arc::downgrade(memory), offset));
             made_by(buffer, width);
         }
         Ok(Buffer { card: card.clone(), memory: Some(memory.clone()), offset, buffer, gpu, sparse: None, made: memory.made })
@@ -594,7 +594,7 @@ impl Buffer {
         };
         let gpu = card.address(buffer);
         if gpu != 0 {
-            addresses().write().unwrap_or_else(|e| e.into_inner()).entry(gpu).or_default().push((gpu + width, buffer, std::sync::Weak::new(), 0));
+            addresses().write().entry(gpu).or_default().push((gpu + width, buffer, std::sync::Weak::new(), 0));
         }
         Ok(Buffer { card: card.clone(), memory: None, offset: 0, buffer, gpu, sparse: Some(sparse), made: card.addresses_made() })
     }
@@ -638,7 +638,7 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         if self.gpu != 0 {
-            let mut a = addresses().write().unwrap_or_else(|e| e.into_inner());
+            let mut a = addresses().write();
             if let Some(list) = a.get_mut(&self.gpu) {
                 if let Some(b) = list.iter().find(|b| b.1 == self.buffer) {
                     gone(self.gpu, b.0, self.buffer);
@@ -660,9 +660,10 @@ impl Drop for Buffer {
 /// buffer). Buffers placed over the same bytes share an address, so a start may hold several.
 /// Each with its memory and its offset there (for `bytes_at`).
 pub(crate) type Placed = (u64, raw::Buffer, std::sync::Weak<HeapMemory>, u64);
-fn addresses() -> &'static std::sync::RwLock<std::collections::BTreeMap<u64, Vec<Placed>>> {
-    static A: OnceLock<std::sync::RwLock<std::collections::BTreeMap<u64, Vec<Placed>>>> = OnceLock::new();
-    A.get_or_init(Default::default)
+fn addresses() -> &'static host::ReadMostly<std::collections::BTreeMap<u64, Vec<Placed>>> {
+    // Read at every root view, vertex and index buffer of every list, on many threads at once.
+    static A: host::ReadMostly<std::collections::BTreeMap<u64, Vec<Placed>>> = host::ReadMostly::new(std::collections::BTreeMap::new());
+    &A
 }
 
 /// The card address ranges of the buffers given back most recently (at most `GONE` of them),
@@ -708,7 +709,7 @@ fn made_by(buffer: raw::Buffer, width: u64) {
 /// What holds a card address, in words, for a fault report: the live buffers over it, else
 /// the nearest live buffers on either side and the buffers given back most recently that held it.
 pub(crate) fn holder_of(address: u64) -> String {
-    let a = addresses().read().unwrap_or_else(|e| e.into_inner());
+    let a = addresses().read();
     let g = gone_list().lock().unwrap_or_else(|e| e.into_inner());
     holder_in(address, &a, &g)
 }
@@ -738,7 +739,7 @@ pub(crate) fn holder_in(address: u64, a: &std::collections::BTreeMap<u64, Vec<Pl
 /// Diagnostics (`ONYX_FACADE_TRACE`): up to `n` bytes at a card address as the processor sees
 /// them, where the buffer's memory has a processor mapping already (none is made for this).
 pub(crate) fn bytes_at(address: u64, n: usize) -> Option<Vec<u8>> {
-    let a = addresses().read().unwrap_or_else(|e| e.into_inner());
+    let a = addresses().read();
     let (&start, list) = a.range(..=address).next_back()?;
     let (end, _, memory, offset) = list.iter().find(|b| b.0 > address)?;
     let memory = memory.upgrade()?;
@@ -761,7 +762,7 @@ pub(crate) fn bytes_at(address: u64, n: usize) -> Option<Vec<u8>> {
 /// overlap (placed over the same memory), the one that starts last before the address and
 /// still holds it.
 pub(crate) fn buffer_at(address: u64) -> Option<(raw::Buffer, u64, u64)> {
-    let a = addresses().read().unwrap_or_else(|e| e.into_inner());
+    let a = addresses().read();
     for (&start, list) in a.range(..=address).rev().take(64) {
         if let Some((end, b, _, _)) = list.iter().filter(|b| b.0 > address).max_by_key(|b| b.0) {
             return Some((*b, address - start, end - address));
@@ -773,13 +774,13 @@ pub(crate) fn buffer_at(address: u64) -> Option<(raw::Buffer, u64, u64)> {
 /// Diagnostics (a loss's census): every live buffer's card range, by its handle.
 pub(crate) fn buffer_ranges() -> std::collections::HashMap<u64, (u64, u64)> {
     use raw::Handle;
-    let a = addresses().read().unwrap_or_else(|e| e.into_inner());
+    let a = addresses().read();
     a.iter().flat_map(|(&start, list)| list.iter().map(move |b| (b.1.as_raw(), (start, b.0)))).collect()
 }
 
 /// The card address of a live buffer's first byte (a diagnostic's: every buffer is looked at).
 pub(crate) fn address_of(buffer: raw::Buffer) -> Option<u64> {
-    let a = addresses().read().unwrap_or_else(|e| e.into_inner());
+    let a = addresses().read();
     a.iter().find(|(_, list)| list.iter().any(|b| b.1 == buffer)).map(|(&start, _)| start)
 }
 

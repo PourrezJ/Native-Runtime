@@ -1011,6 +1011,8 @@ const OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("CreateSemaphoreW", || crate::waits::create_semaphore_w as *const () as usize),
     ("CreateSemaphoreExW", || crate::waits::create_semaphore_ex_w as *const () as usize),
     ("CreateMutexA", || crate::waits::create_mutex_a as *const () as usize),
+    ("SetEvent", || crate::waits::set_event as *const () as usize),
+    ("ReleaseSemaphore", || crate::waits::release_semaphore as *const () as usize),
     ("VirtualFree", || virtual_free as *const () as usize),
     ("LoadLibraryExW", || load_library_ex_w as *const () as usize),
     ("LoadLibraryExA", || load_library_ex_a as *const () as usize),
@@ -1032,10 +1034,39 @@ const OVERRIDES: &[(&str, fn() -> usize)] = &[
     ("_CxxThrowException", || cxx_throw as *const () as usize),
     ("DisableThreadLibraryCalls", || disable_thread_library_calls as *const () as usize),
     ("SetUnhandledExceptionFilter", || crate::crash::set_unhandled_exception_filter as *const () as usize),
+    ("RtlPcToFileHeader", || rtl_pc_to_file_header as *const () as usize),
 ];
+
+/// RtlPcToFileHeader: the base of the image holding `pc`, also written to `base`; null when none
+/// does. The images host maps are found here (Windows' own lookup knows only those it loaded);
+/// on Windows an address in none of them is then asked of Windows.
+unsafe extern "win64" fn rtl_pc_to_file_header(pc: usize, base: *mut usize) -> usize {
+    let holds = |m: &Module| (pc >= m.img.base && pc < m.img.base + m.img.size).then_some(m.img.base);
+    // Never waits: the binder may hold its lock while an image's start notice runs.
+    let found = match HOST.try_lock() {
+        Ok(g) => g.as_ref().and_then(|h| h.mods.iter().find_map(|m| holds(m))),
+        Err(_) => live().find_map(holds),
+    };
+    #[cfg(windows)]
+    let found = found.or_else(|| {
+        let mut b = 0;
+        RtlPcToFileHeader(pc, &mut b);
+        (b != 0).then_some(b)
+    });
+    let at = found.unwrap_or(0);
+    if !base.is_null() {
+        *base = at;
+    }
+    at
+}
 
 /// `module+offset` for an address inside an image we mapped. Never waits: a crash may come
 /// while the binder holds its lock.
+/// The game exe's image range (0, 0 before it is mapped), read with no lock.
+pub(crate) fn exe_range() -> (usize, usize) {
+    live().find(|m| m.name.ends_with(".exe")).map_or((0, 0), |m| (m.img.base, m.img.base + m.img.size))
+}
+
 /// The base of a mapped module by its file name (any case).
 pub(crate) fn module_base(name: &str) -> Option<usize> {
     let n = name.to_ascii_lowercase();
@@ -1069,7 +1100,8 @@ unsafe extern "win64" fn disable_thread_library_calls(m: usize) -> i32 {
 extern "system-unwind" {
     fn RaiseException(code: u32, flags: u32, n: u32, args: *const usize);
 }
-#[cfg_attr(windows, link(name = "kernel32", kind = "raw-dylib"))]
+#[cfg(windows)]
+#[link(name = "kernel32", kind = "raw-dylib")]
 extern "win64" {
     fn RtlPcToFileHeader(pc: usize, base: *mut usize) -> usize;
 }
@@ -1082,7 +1114,7 @@ unsafe extern "system-unwind" fn cxx_throw(object: usize, info: usize) {
     if info != 0 {
         base = host().as_ref().and_then(|h| h.mods.iter().find(|m| info >= m.img.base && info < m.img.base + m.img.size).map(|m| m.img.base)).unwrap_or(0);
         if base == 0 {
-            RtlPcToFileHeader(info, &mut base);
+            rtl_pc_to_file_header(info, &mut base);
         }
     }
     // Magic of the 2005 throw format, or of a pure-managed throw (attribute bit 8).

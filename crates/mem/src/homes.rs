@@ -116,9 +116,9 @@ impl Entry {
 }
 
 /// Registered by higher crates (`set_home`): va -> home. They do not overlap one another.
-static INNER: RwLock<BTreeMap<usize, Entry>> = RwLock::new(BTreeMap::new());
+static INNER: host::ReadMostly<BTreeMap<usize, Entry>> = host::ReadMostly::new(BTreeMap::new());
 /// Enclosing homes (`set_outer_home`), few: (va, home).
-static OUTER: RwLock<Vec<(usize, Entry)>> = RwLock::new(Vec::new());
+static OUTER: host::ReadMostly<Vec<(usize, Entry)>> = host::ReadMostly::new(Vec::new());
 /// Texture homes by their exact base, beside INNER. The console's GFX10 layout places a
 /// texture's smallest levels at its base and level 0 last, and the game packs its partially
 /// resident textures so that one texture's larger levels run over the next ones' bases (lanes1:
@@ -126,7 +126,7 @@ static OUTER: RwLock<Vec<(usize, Entry)>> = RwLock::new(Vec::new());
 /// there). INNER keeps one home per range, so each texture made took its neighbours' homes; a
 /// lookup at a texture's own base answers with that texture here, whichever took the range.
 /// Removed by a release at that base (`clear_home`), by a buffer home set over it, or by an unmap.
-static TEXTURE_BASES: RwLock<BTreeMap<usize, Entry>> = RwLock::new(BTreeMap::new());
+static TEXTURE_BASES: host::ReadMostly<BTreeMap<usize, Entry>> = host::ReadMostly::new(BTreeMap::new());
 
 #[derive(Default)]
 struct Opened {
@@ -254,8 +254,8 @@ fn changed(ranges: &[(usize, usize)]) {
 /// The ranges of every registered and enclosing home that is a buffer (textures have no address
 /// a program reads through), for naming them ahead.
 pub fn buffer_homes() -> Vec<(usize, usize)> {
-    let mut v: Vec<(usize, usize)> = INNER.read().unwrap().iter().filter(|(_, e)| e.gpu != 0).map(|(&b, e)| (b, e.len)).collect();
-    v.extend(OUTER.read().unwrap().iter().filter(|(_, e)| e.gpu != 0).map(|(b, e)| (*b, e.len)));
+    let mut v: Vec<(usize, usize)> = INNER.read().iter().filter(|(_, e)| e.gpu != 0).map(|(&b, e)| (b, e.len)).collect();
+    v.extend(OUTER.read().iter().filter(|(_, e)| e.gpu != 0).map(|(b, e)| (*b, e.len)));
     v
 }
 
@@ -266,7 +266,7 @@ pub fn set_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
     let mut gone = Vec::new();
     {
         let texture = unsafe { resource.GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
-        let mut t = TEXTURE_BASES.write().unwrap();
+        let mut t = TEXTURE_BASES.write();
         if texture && offset == 0 {
             gone.extend(t.insert(va, Entry::new(va, len, resource, 0)).map(|x| (va, x)));
         } else {
@@ -276,7 +276,7 @@ pub fn set_home(va: usize, len: usize, resource: &ID3D12Resource, offset: u64) {
         }
     }
     {
-        let mut g = INNER.write().unwrap();
+        let mut g = INNER.write();
         let over: Vec<usize> = g.range(..va + len).rev().take_while(|(&b, x)| b + x.len > va || b >= va).filter(|(&b, x)| b + x.len > va).map(|(&b, _)| b).collect();
         gone.extend(over.into_iter().filter_map(|b| g.remove(&b).map(|x| (b, x))));
         gone.extend(g.insert(va, e).map(|x| (va, x)));
@@ -307,7 +307,7 @@ pub fn set_outer_home_filled(va: usize, len: usize, resource: &ID3D12Resource, o
 /// other. A lookup at an address in two takes the first listed.
 pub fn set_outer_homes_filled(parts: &[(usize, usize, ID3D12Resource)], filled: fn(u64) -> bool) {
     let gone: Vec<(usize, Entry)> = {
-        let mut g = OUTER.write().unwrap();
+        let mut g = OUTER.write();
         let (keep, gone) = std::mem::take(&mut *g).into_iter().partition(|(b, x)| parts.iter().all(|(va, len, _)| b + x.len <= *va || *b >= va + len));
         *g = keep;
         g.extend(parts.iter().map(|(va, len, r)| (*va, Entry { filled: Some(filled), ..Entry::on_card(*len, r, 0) })));
@@ -322,7 +322,7 @@ pub fn set_outer_homes_filled(parts: &[(usize, usize, ID3D12Resource)], filled: 
 fn set_outer(va: usize, e: Entry) {
     let len = e.len;
     let gone: Vec<(usize, Entry)> = {
-        let mut g = OUTER.write().unwrap();
+        let mut g = OUTER.write();
         let (keep, gone) = std::mem::take(&mut *g).into_iter().partition(|(b, x)| b + x.len <= va || *b >= va + len);
         *g = keep;
         g.push((va, e));
@@ -339,11 +339,11 @@ fn set_outer(va: usize, e: Entry) {
 /// window's home with it (`clear_outer_home` removes one).
 pub fn clear_home(va: usize, len: usize) {
     let gone: Vec<(usize, Entry)> = {
-        let mut g = INNER.write().unwrap();
+        let mut g = INNER.write();
         let keys: Vec<usize> = g.range(va..va.saturating_add(len)).map(|(&b, _)| b).collect();
         let mut gone: Vec<(usize, Entry)> = keys.into_iter().filter_map(|b| g.remove(&b).map(|e| (b, e))).collect();
         // Only the texture released at `va`: the textures whose bases its range runs over stay.
-        gone.extend(TEXTURE_BASES.write().unwrap().remove(&va).map(|e| (va, e)));
+        gone.extend(TEXTURE_BASES.write().remove(&va).map(|e| (va, e)));
         gone
     };
     let ranges: Vec<(usize, usize)> = gone.iter().map(|(b, e)| (*b, e.len)).collect();
@@ -354,7 +354,7 @@ pub fn clear_home(va: usize, len: usize) {
 /// Forget the enclosing home that starts at `va`.
 pub fn clear_outer_home(va: usize) {
     let gone: Vec<(usize, Entry)> = {
-        let mut g = OUTER.write().unwrap();
+        let mut g = OUTER.write();
         let (keep, gone) = std::mem::take(&mut *g).into_iter().partition(|(b, _)| *b != va);
         *g = keep;
         gone
@@ -370,16 +370,16 @@ pub fn clear_outer_home(va: usize) {
 pub(crate) fn forget_range(va: usize, len: usize) -> usize {
     let end = va.saturating_add(len);
     let inner: Vec<(usize, Entry)> = {
-        let mut g = INNER.write().unwrap();
+        let mut g = INNER.write();
         let keys: Vec<usize> = g.range(..end).filter(|(&b, e)| b + e.len > va).map(|(&b, _)| b).collect();
         let mut gone: Vec<(usize, Entry)> = keys.into_iter().filter_map(|b| g.remove(&b).map(|e| (b, e))).collect();
-        let mut t = TEXTURE_BASES.write().unwrap();
+        let mut t = TEXTURE_BASES.write();
         let tk: Vec<usize> = t.range(va..end).map(|(&k, _)| k).collect();
         gone.extend(tk.into_iter().filter_map(|k| t.remove(&k).map(|e| (k, e))));
         gone
     };
     let outer: Vec<(usize, Entry)> = {
-        let mut g = OUTER.write().unwrap();
+        let mut g = OUTER.write();
         let (gone, keep) = std::mem::take(&mut *g).into_iter().partition(|(b, _)| *b >= va && *b < end);
         *g = keep;
         gone
@@ -404,12 +404,12 @@ pub(crate) fn forget_range(va: usize, len: usize) -> usize {
 /// Whether any home lies over `[va, va+len)`.
 pub(crate) fn any_over(va: usize, len: usize) -> bool {
     let end = va.saturating_add(len);
-    INNER.read().unwrap().range(..end).any(|(&b, e)| b + e.len > va) || OUTER.read().unwrap().iter().any(|(b, e)| *b < end && b + e.len > va)
+    INNER.read().range(..end).any(|(&b, e)| b + e.len > va) || OUTER.read().iter().any(|(b, e)| *b < end && b + e.len > va)
 }
 
 /// Forget the registered home that starts exactly at `va`.
 pub(crate) fn clear_home_at(va: usize) {
-    let gone = INNER.write().unwrap().remove(&va);
+    let gone = INNER.write().remove(&va);
     let range = gone.as_ref().map(|e| (va, e.len));
     drop(gone);
     changed(range.as_slice());
@@ -445,7 +445,7 @@ pub fn home_for(game: u64, access: Access) -> Option<GpuHome> {
 pub fn gpu_at(game: u64, access: Access, bytes: u64) -> Option<(u64, u64)> {
     let va = game as usize;
     let mut texture = false;
-    if let Some((&b, e)) = INNER.read().unwrap().range(..=va).next_back() {
+    if let Some((&b, e)) = INNER.read().range(..=va).next_back() {
         if va < b + e.len {
             if e.gpu != 0 {
                 return Some(e.gpu_at(b, va, bytes));
@@ -453,7 +453,7 @@ pub fn gpu_at(game: u64, access: Access, bytes: u64) -> Option<(u64, u64)> {
             texture = true;
         }
     }
-    if let Some((b, e)) = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va < b + e.len) {
+    if let Some((b, e)) = OUTER.read().iter().find(|(b, e)| va >= *b && va < b + e.len) {
         if e.filled.is_some_and(|f| !f(va as u64)) {
             UNFILLED.hit();
         }
@@ -481,11 +481,11 @@ pub fn gpu_at(game: u64, access: Access, bytes: u64) -> Option<(u64, u64)> {
 /// card-only commit under a texture: its only home is the texture).
 pub fn buffer_home(game: u64, access: Access) -> Option<GpuHome> {
     let va = game as usize;
-    let inner = INNER.read().unwrap().range(..=va).next_back().filter(|(b, e)| va < *b + e.len).map(|(&b, e)| (e.at(b, va), b + e.len));
+    let inner = INNER.read().range(..=va).next_back().filter(|(b, e)| va < *b + e.len).map(|(&b, e)| (e.at(b, va), b + e.len));
     if let Some((h, _)) = inner.as_ref().filter(|(h, _)| h.is_buffer()) {
         return Some(h.clone());
     }
-    if let Some(h) = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va < b + e.len).map(|(b, e)| e.at(*b, va)).filter(GpuHome::is_buffer) {
+    if let Some(h) = OUTER.read().iter().find(|(b, e)| va >= *b && va < b + e.len).map(|(b, e)| e.at(*b, va)).filter(GpuHome::is_buffer) {
         return Some(h);
     }
     match inner {
@@ -510,15 +510,15 @@ fn at(r: &ID3D12Resource, offset: u64, contiguous: u64, pc: u8) -> GpuHome {
 }
 
 fn find(va: usize, access: Access) -> Option<GpuHome> {
-    if let Some(e) = TEXTURE_BASES.read().unwrap().get(&va) {
+    if let Some(e) = TEXTURE_BASES.read().get(&va) {
         return Some(e.at(va, va));
     }
-    if let Some((&b, e)) = INNER.read().unwrap().range(..=va).next_back() {
+    if let Some((&b, e)) = INNER.read().range(..=va).next_back() {
         if va < b + e.len {
             return Some(e.at(b, va));
         }
     }
-    if let Some((b, e)) = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va < b + e.len) {
+    if let Some((b, e)) = OUTER.read().iter().find(|(b, e)| va >= *b && va < b + e.len) {
         if e.filled.is_some_and(|f| !f(va as u64)) {
             UNFILLED.hit();
         }
@@ -586,7 +586,7 @@ static COVERING_OVER_INNER: host::Counter = host::Counter::new("mem: homes cover
 /// time (INNER, then OUTER, then the state's in `region_home`).
 /// Whether any registered home lies in `[va, va+len)`.
 pub(crate) fn any_inner(va: usize, len: usize) -> bool {
-    INNER.read().unwrap().range(..va + len).next_back().is_some_and(|(&b, e)| b + e.len > va)
+    INNER.read().range(..va + len).next_back().is_some_and(|(&b, e)| b + e.len > va)
 }
 
 pub fn home_covering(game: u64, len: u64, access: Access) -> Option<GpuHome> {
@@ -601,7 +601,7 @@ pub fn registered_covering(game: u64, len: u64) -> Option<GpuHome> {
 
 fn covering(game: u64, len: u64, access: Option<Access>) -> Option<GpuHome> {
     let va = game as usize;
-    let inner = INNER.read().unwrap().range(..=va).next_back().filter(|(b, e)| va < *b + e.len).map(|(&b, e)| e.at(b, va));
+    let inner = INNER.read().range(..=va).next_back().filter(|(b, e)| va < *b + e.len).map(|(&b, e)| e.at(b, va));
     if let Some(h) = &inner {
         // A texture's home is no buffer's: a buffer the game places in the rest of a texture's
         // allocation (gate4g: 0xd600 into a 128x72 R32 texture's home) is the memory under it.
@@ -613,7 +613,7 @@ fn covering(game: u64, len: u64, access: Option<Access>) -> Option<GpuHome> {
             return inner;
         }
     }
-    let outer = OUTER.read().unwrap().iter().find(|(b, e)| va >= *b && va as u64 + len <= (b + e.len) as u64).map(|(b, e)| e.at(*b, va)).filter(GpuHome::is_buffer);
+    let outer = OUTER.read().iter().find(|(b, e)| va >= *b && va as u64 + len <= (b + e.len) as u64).map(|(b, e)| e.at(*b, va)).filter(GpuHome::is_buffer);
     let found = outer.or_else(|| access.and_then(|a| region_home(va, a)).filter(|h| h.contiguous >= len));
     if found.is_some() && inner.is_some() && access.is_some() {
         COVERING_OVER_INNER.hit();
@@ -624,7 +624,7 @@ fn covering(game: u64, len: u64, access: Option<Access>) -> Option<GpuHome> {
 /// Homes made over `[va, va+len)`: registered ones overlapping it, and sections opened for the
 /// card that show there. A move onto the card checks this is 0 (they would go stale).
 pub(crate) fn homes_over(va: usize, len: usize) -> usize {
-    let set = INNER.read().unwrap().iter().filter(|(&b, e)| b < va + len && b + e.len > va).count() + OUTER.read().unwrap().iter().filter(|(b, e)| *b < va + len && b + e.len > va).count();
+    let set = INNER.read().iter().filter(|(&b, e)| b < va + len && b + e.len > va).count() + OUTER.read().iter().filter(|(b, e)| *b < va + len && b + e.len > va).count();
     let opened: Vec<usize> = OPENED_HEAPS.lock().unwrap().as_ref().map(|h| h.sections.keys().copied().collect()).unwrap_or_default();
     let s = crate::state();
     let secs = s.pages.views_in(va, va + len).iter().filter(|(v, _)| s.pages.view_at(*v).is_some_and(|(sec, ..)| opened.contains(&sec))).count();
@@ -738,7 +738,7 @@ mod tests {
         at(a + 0x20000);
         assert_eq!(UNFILLED.get(), before + 1);
         clear_outer_home(a);
-        assert!(OUTER.read().unwrap().iter().all(|(b, _)| *b != a));
+        assert!(OUTER.read().iter().all(|(b, _)| *b != a));
     }
 
     fn texture(dev: &ID3D12Device, w: u64) -> ID3D12Resource {
@@ -782,6 +782,6 @@ mod tests {
         assert_eq!(at(a + 0x8000).map(|x| x.0 == buf), Some(true), "a buffer placed over a texture's base takes it");
         assert_eq!(at(a + 0xc000).map(|x| x.0 == buf), Some(true), "every base inside it");
         forget_range(a, 1 << 20);
-        assert!(TEXTURE_BASES.read().unwrap().range(a..a + (1 << 20)).next().is_none(), "an unmap takes every base in it");
+        assert!(TEXTURE_BASES.read().range(a..a + (1 << 20)).next().is_none(), "an unmap takes every base in it");
     }
 }

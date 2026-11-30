@@ -26,6 +26,8 @@ extern "win64" {
     fn CreateMutexA(sa: usize, owner: i32, name: *const u8) -> isize;
     fn GetCurrentThreadId() -> u32;
     fn RtlCaptureStackBackTrace(skip: u32, n: u32, out: *mut usize, hash: *mut u32) -> u16;
+    fn SetEvent(h: isize) -> i32;
+    fn ReleaseSemaphore(h: isize, n: i32, previous: *mut i32) -> i32;
 }
 
 /// Over this, a wait is logged (milliseconds).
@@ -81,6 +83,16 @@ pub fn name(handle: usize, what: String) {
     NAMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(handle, what);
 }
 
+/// A note added to an object's name, once (an event the game made, set by a fence of ours).
+pub fn note(handle: usize, what: &str) {
+    let mut g = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let e = g.get_or_insert_with(HashMap::new).entry(handle).or_default();
+    if !e.contains(what) {
+        e.push_str(if e.is_empty() { "" } else { ", " });
+        e.push_str(what);
+    }
+}
+
 fn named(h: usize) -> String {
     let g = NAMES.lock().unwrap_or_else(|e| e.into_inner());
     match g.as_ref().and_then(|m| m.get(&h)) {
@@ -90,10 +102,28 @@ fn named(h: usize) -> String {
 }
 
 /// The first return address into an image host mapped (the game's code), above our frames.
+#[cfg(windows)]
 fn caller() -> usize {
     let mut a = [0usize; 8];
     let n = unsafe { RtlCaptureStackBackTrace(1, 8, a.as_mut_ptr(), std::ptr::null_mut()) } as usize;
     a[..n].iter().copied().find(|&x| crate::bind::mapped_place(x).is_some()).unwrap_or(a[0])
+}
+/// The first word above our frames that is an address in an image host mapped (the game's code):
+/// a scan of the stack (Linux has no walk of these frames yet), so a caller's own data that
+/// looks like a code address may be taken for it; for naming only.
+#[cfg(not(windows))]
+#[inline(never)]
+fn caller() -> usize {
+    let here = 0usize;
+    let at = &here as *const usize as usize;
+    let (lo, hi) = crate::bind::exe_range();
+    for k in 1..512 {
+        let w = unsafe { std::ptr::read_volatile((at + k * 8) as *const usize) };
+        if w >= lo && w < hi {
+            return w;
+        }
+    }
+    0
 }
 
 fn made(what: &str, h: isize, name: Option<String>) -> isize {
@@ -135,8 +165,9 @@ fn hold<R>(call: usize, objects: &[usize], timeout: u32, f: impl FnOnce() -> R, 
         let r = f();
         if totals_on() {
             let us = t.elapsed().as_micros() as u64;
+            let at = caller();
             let mut g = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
-            let e = g.get_or_insert_with(HashMap::new).entry((s.tid, objects.first().copied().unwrap_or(0))).or_insert((0, 0));
+            let e = g.get_or_insert_with(HashMap::new).entry((s.tid, objects.first().copied().unwrap_or(0))).or_insert((0, 0, at));
             e.0 += us;
             e.1 += 1;
         }
@@ -192,14 +223,53 @@ fn totals_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("ONYX_WAIT_TOTALS").as_deref() == Ok("1"))
 }
-static TOTALS: Mutex<Option<HashMap<(u32, usize), (u64, u64)>>> = Mutex::new(None);
+static TOTALS: Mutex<Option<HashMap<(u32, usize), (u64, u64, usize)>>> = Mutex::new(None);
+/// Diag `ONYX_WAIT_TOTALS=1`: who released each object (SetEvent, ReleaseSemaphore) in the last
+/// ten seconds: (thread, object) -> (count, the first caller seen).
+static SETTERS: Mutex<Option<HashMap<(u32, usize), (u64, usize)>>> = Mutex::new(None);
+
+/// Diag `ONYX_WAIT_TOTALS=1`: the processor's fence signals (a crate tells, `fence_signalled`):
+/// (thread, fence) -> (count, the first caller seen, the last value).
+static FENCES: Mutex<Option<HashMap<(u32, usize), (u64, usize, u64)>>> = Mutex::new(None);
+
+/// The calling thread signals `fence` to `value` from the processor (counted with ONYX_WAIT_TOTALS=1).
+pub fn fence_signalled(fence: usize, value: u64) {
+    if !totals_on() {
+        return;
+    }
+    let tid = unsafe { GetCurrentThreadId() };
+    let at = caller();
+    let mut g = FENCES.lock().unwrap_or_else(|e| e.into_inner());
+    let e = g.get_or_insert_with(HashMap::new).entry((tid, fence)).or_insert((0, at, 0));
+    e.0 += 1;
+    e.2 = value;
+}
+
+/// A release of `h` by the calling thread, counted (ONYX_WAIT_TOTALS=1).
+fn set_by(h: isize) {
+    if !totals_on() {
+        return;
+    }
+    let tid = unsafe { GetCurrentThreadId() };
+    let at = caller();
+    let mut g = SETTERS.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(HashMap::new).entry((tid, h as usize)).or_insert((0, at)).0 += 1;
+}
+pub(crate) unsafe extern "win64" fn set_event(h: isize) -> i32 {
+    set_by(h);
+    SetEvent(h)
+}
+pub(crate) unsafe extern "win64" fn release_semaphore(h: isize, n: i32, previous: *mut i32) -> i32 {
+    set_by(h);
+    ReleaseSemaphore(h, n, previous)
+}
 
 /// The last ten seconds' waits by thread and object: each thread's four longest, of threads that
 /// waited less than nine seconds in all (the others are idle).
 fn totals() -> Vec<String> {
     let t = TOTALS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let mut per: HashMap<u32, u64> = HashMap::new();
-    for ((tid, _), (us, _)) in &t {
+    for ((tid, _), (us, _, _)) in &t {
         *per.entry(*tid).or_insert(0) += us;
     }
     let mut v: Vec<_> = t.into_iter().filter(|((tid, _), _)| per[tid] < 9_000_000).collect();
@@ -210,7 +280,19 @@ fn totals() -> Vec<String> {
         *k += 1;
         *k <= 4
     });
-    v.into_iter().map(|((tid, o), (us, n))| format!("waits: {:.1} s, present {}: thread {tid} waited {} ms in 10 s ({n} waits) on {}", crate::meter::since_launch(), crate::meter::presents(), us / 1000, if o == 0 { "nothing (a sleep)".into() } else { named(o) })).collect()
+    let place = |a: usize| crate::bind::mapped_place(a).unwrap_or_else(|| format!("{a:#x}"));
+    let mut out: Vec<String> = v.iter().map(|((tid, o), (us, n, at))| format!("waits: {:.1} s, present {}: thread {tid} waited {} ms in 10 s ({n} waits, from {}) on {}", crate::meter::since_launch(), crate::meter::presents(), us / 1000, place(*at), if *o == 0 { "nothing (a sleep)".into() } else { named(*o) })).collect();
+    // Who released the objects waited on longest.
+    let waited: std::collections::HashSet<usize> = v.iter().map(|((_, o), _)| *o).collect();
+    let set = SETTERS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let mut s: Vec<_> = set.into_iter().filter(|((_, o), _)| waited.contains(o)).collect();
+    s.sort_by_key(|((tid, o), _)| (*o, *tid));
+    out.extend(s.into_iter().map(|((tid, o), (n, at))| format!("waits: {:.1} s: {o:#x} released {n} times in 10 s by thread {tid} from {}", crate::meter::since_launch(), place(at))));
+    let f = FENCES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let mut f: Vec<_> = f.into_iter().collect();
+    f.sort_by_key(|((tid, o), _)| (*o, *tid));
+    out.extend(f.into_iter().map(|((tid, o), (n, at, v))| format!("waits: {:.1} s: fence {o:#x} signalled {n} times in 10 s by the processor on thread {tid} from {} (last value {v})", crate::meter::since_launch(), place(at))));
+    out
 }
 
 /// This second's sleeps by caller: (microseconds, calls).

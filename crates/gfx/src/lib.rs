@@ -1793,7 +1793,7 @@ unsafe extern "win64" fn dev_create_heap(this: *mut c_void, desc: *const D3D12_D
         if start == 0 {
             host::stop!("gfx: no memory for a descriptor heap's game handles", return E_OUTOFMEMORY);
         }
-        HEAPS.write().unwrap().push(Range { start, end: start + bytes, step, real, real_start });
+        add_heap(Range { start, end: start + bytes, step, real, real_start });
         let hr = unsafe { give(Kind::Heap, r.clone(), out, "a descriptor heap") };
         if hr.is_ok() {
             pre(unsafe { *out }).shadow.store(start, Relaxed);
@@ -1923,16 +1923,46 @@ struct Range {
     step: usize,
     real: usize,
 }
-/// Added at a heap's creation, read at every handle the game passes (many threads at once).
-static HEAPS: std::sync::RwLock<Vec<Range>> = std::sync::RwLock::new(Vec::new());
+/// Added at a heap's creation (never taken out: a heap's game handles are memory of its own, kept),
+/// read at every handle the game passes, by many threads at once: an append-only list read with
+/// no lock (a lock's count of readers was a line every thread wrote at each handle). Past
+/// `MOST_HEAPS` the rest are in `MORE_HEAPS`, under a lock.
+const MOST_HEAPS: usize = 4096;
+static HEAPS: [OnceLock<Range>; MOST_HEAPS] = [const { OnceLock::new() }; MOST_HEAPS];
+static HEAPS_N: AtomicUsize = AtomicUsize::new(0);
+static MORE_HEAPS: std::sync::RwLock<Vec<Range>> = std::sync::RwLock::new(Vec::new());
+static HEAPS_ADD: Mutex<()> = Mutex::new(());
+
+fn add_heap(r: Range) {
+    let _one = HEAPS_ADD.lock().unwrap_or_else(|e| e.into_inner());
+    let n = HEAPS_N.load(Acquire);
+    if n < MOST_HEAPS {
+        let _ = HEAPS[n].set(r);
+        HEAPS_N.store(n + 1, Release);
+    } else {
+        MORE_HEAPS.write().unwrap().push(r);
+    }
+}
+
+/// The first of our ordinary heaps' ranges `f` answers for.
+fn find_heap<T>(f: impl Fn(&Range) -> Option<T>) -> Option<T> {
+    let n = HEAPS_N.load(Acquire);
+    if let Some(t) = HEAPS[..n].iter().find_map(|r| r.get().and_then(&f)) {
+        return Some(t);
+    }
+    if n < MOST_HEAPS {
+        return None;
+    }
+    MORE_HEAPS.read().unwrap().iter().find_map(f)
+}
 
 /// The real handle behind a game handle in one of our ordinary heaps.
 pub(crate) fn in_heaps(h: usize) -> Option<usize> {
-    HEAPS.read().unwrap().iter().find(|r| (r.start..r.end).contains(&h)).map(|r| r.real_start + (h - r.start) / r.step * r.real)
+    find_heap(|r| (r.start..r.end).contains(&h).then(|| r.real_start + (h - r.start) / r.step * r.real))
 }
 /// The game handle behind a real handle in one of our ordinary heaps (`in_heaps` the other way).
 pub(crate) fn game_handle_of(real: usize) -> Option<usize> {
-    HEAPS.read().unwrap().iter().find_map(|r| {
+    find_heap(|r| {
         let n = (r.end - r.start) / r.step;
         (real >= r.real_start && real < r.real_start + n * r.real).then(|| r.start + (real - r.real_start) / r.real * r.step)
     })
@@ -5631,6 +5661,9 @@ unsafe extern "win64" fn fence_completed(this: *mut c_void) -> u64 {
 /// memory has what the card made before it (sched.rs).
 unsafe extern "win64" fn fence_set_event(this: *mut c_void, value: u64, event: HANDLE) -> HRESULT {
     let _ours = crate::ours_at(48, "fence_set_event");
+    if std::env::var_os("ONYX_WAIT_TOTALS").is_some() {
+        host::waits::note(event.0 as usize, &format!("set at the completion of fence {}", object_name(real_of(this))));
+    }
     let f = unsafe { typed::<ID3D12Fence>(this) }.clone();
     sched::set_event_after_delivery(f, value, event).map_or_else(|e| e.code(), |()| S_OK)
 }
@@ -5682,6 +5715,7 @@ struct Line([u64; 8]);
 
 unsafe extern "win64" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT {
     let _ours = crate::ours_at(50, "fence_signal");
+    host::waits::fence_signalled(this as usize, value);
     unsafe {
         if value == u64::MAX {
             host::log!("gfx: the game signals a fence with all ones directly (callers {})", host::callers(6));
@@ -6277,6 +6311,7 @@ unsafe extern "win64" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u32
             engine_apply(this, true);
             unsafe {
                 let (v, r) = pc::<List>(this);
+                let _part = part(214, "part the driver's dispatch");
                 (v.Dispatch)(r, n, y, z)
             }
             base += n;

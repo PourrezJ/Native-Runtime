@@ -169,6 +169,38 @@ fn heaps() -> &'static RwLock<BTreeMap<usize, Entry>> {
     H.get_or_init(Default::default)
 }
 
+/// Raised at every heap made or gone: a thread's remembered heap (`Heap::at`) is good while this
+/// is what it was when remembered.
+static HEAPS_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// Keys that are the runtime's own numbers and addresses: a multiply-and-rotate hash (the
+/// standard SipHash took a good part of each lookup made at every descriptor copy).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct WordHasher(u64);
+impl std::hash::Hasher for WordHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            self.write_u64(u64::from_le_bytes(w));
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64)
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64)
+    }
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 29
+    }
+}
+pub(crate) type FastBuild = std::hash::BuildHasherDefault<WordHasher>;
+type FastMap<K, V> = HashMap<K, V, FastBuild>;
+
 impl Slots {
     /// Records for `count` slots of a heap of type `ty`, and its Vulkan set when it is
     /// shader-visible (`visible`; a set the card cannot make is said, and the heap is made
@@ -199,6 +231,7 @@ impl Slots {
             None
         };
         heaps().write().unwrap_or_else(|e| e.into_inner()).insert(base as usize, (base as usize + count * STEP, ty.0, set.clone(), made as usize));
+        HEAPS_CHANGED.fetch_add(1, Ordering::AcqRel);
         Some(Slots { base, count, set, made })
     }
     /// The shader-visible heap's Vulkan set (None: not shader-visible, or none made).
@@ -214,6 +247,7 @@ impl Slots {
 impl Drop for Slots {
     fn drop(&mut self) {
         heaps().write().unwrap_or_else(|e| e.into_inner()).remove(&(self.base as usize));
+        HEAPS_CHANGED.fetch_add(1, Ordering::AcqRel);
         unsafe { std::alloc::dealloc(self.base as *mut u8, std::alloc::Layout::from_size_align(self.count.max(1) * STEP, LINE).unwrap()) };
         unsafe { std::alloc::dealloc(self.made as *mut u8, made_layout(self.count).unwrap()) };
     }
@@ -225,6 +259,7 @@ fn made_layout(count: usize) -> Option<std::alloc::Layout> {
 }
 
 /// The heap a handle is in, as one look in the list of heaps finds it.
+#[derive(Clone)]
 struct Heap {
     base: usize,
     end: usize,
@@ -233,12 +268,43 @@ struct Heap {
     made: *const Made,
 }
 
+thread_local! {
+    /// The heaps this thread looked in last (the list's state then, and up to four heaps), so that
+    /// a thread copying between the same heaps call after call takes no lock and no reference.
+    static LAST_HEAPS: std::cell::RefCell<(u64, [Option<Heap>; 4], usize)> = const { std::cell::RefCell::new((0, [None, None, None, None], 0)) };
+}
+
 impl Heap {
+    /// The heap `handle` is in (None: no live heap's memory), with `f`. A heap this thread looked
+    /// in since the list last changed is found again with no lock.
+    fn with<R>(handle: usize, f: impl FnOnce(Option<&Heap>) -> R) -> R {
+        let now = HEAPS_CHANGED.load(Ordering::Acquire);
+        LAST_HEAPS.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.0 != now {
+                *c = (now, [None, None, None, None], 0);
+            }
+            if let Some(h) = c.1.iter().flatten().find(|h| handle >= h.base && handle < h.end) {
+                return f(Some(h));
+            }
+            let found = {
+                let h = heaps().read().unwrap_or_else(|e| e.into_inner());
+                h.range(..=handle).next_back().and_then(|(&base, (end, ty, set, made))| (handle < *end).then(|| Heap { base, end: *end, ty: *ty, set: set.clone(), made: *made as *const Made }))
+            };
+            // Gone in the meantime: not remembered (the next look takes the new list).
+            if HEAPS_CHANGED.load(Ordering::Acquire) == now {
+                if let Some(h) = &found {
+                    let k = c.2 % 4;
+                    c.1[k] = Some(h.clone());
+                    c.2 += 1;
+                }
+            }
+            f(found.as_ref())
+        })
+    }
     /// The heap `handle` is in (None: no live heap's memory).
     fn at(handle: usize) -> Option<Heap> {
-        let h = heaps().read().unwrap_or_else(|e| e.into_inner());
-        let (&base, (end, ty, set, made)) = h.range(..=handle).next_back()?;
-        (handle < *end).then(|| Heap { base, end: *end, ty: *ty, set: set.clone(), made: *made as *const Made })
+        Self::with(handle, |h| h.cloned())
     }
     /// The index of the slot `handle` names (None: between two slots).
     fn index(&self, handle: usize) -> Option<usize> {
@@ -274,7 +340,7 @@ fn write(handle: D3D12_CPU_DESCRIPTOR_HANDLE, ty: D3D12_DESCRIPTOR_HEAP_TYPE, sl
             heap.made(i).clear();
             if let Some(set) = &heap.set {
                 if let Some(d) = set.write(i as u32, &slot) {
-                    show(&slot, heap.base, i as u32);
+                    show(set, &slot, heap.base, i as u32);
                     if keepable(&slot) {
                         heap.made(i).set(&d);
                     }
@@ -315,36 +381,40 @@ pub(crate) fn copy(count: u32, to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_
     }
     // A whole range: its first slot is a slot of a heap of the type, and the heap has `count` from there.
     let bytes = count as usize * STEP;
-    let whole = |h: usize| Heap::at(h).filter(|heap| heap.ty == ty.0 && h + bytes <= heap.end).and_then(|heap| heap.index(h).map(|i| (heap, i)));
-    let (Some((dst, d0)), Some((src, s0))) = (whole(to.ptr), whole(from.ptr)) else {
+    let whole = |h: usize| Heap::with(h, |heap| heap.filter(|heap| heap.ty == ty.0 && h + bytes <= heap.end).and_then(|heap| heap.index(h).map(|i| (heap.base, heap.made, heap.set.clone(), i))));
+    let (Some((dst_base, dst_made, dst_set, d0)), Some((_, src_made, _, s0))) = (whole(to.ptr), whole(from.ptr)) else {
         return eprintln!("facade: CopyDescriptorsSimple of {count} slots from {:#x} to {:#x}: not both ranges of slots in descriptor heaps of type {}: nothing is copied", from.ptr, to.ptr, ty.0);
     };
+    // SAFETY: both ranges are slots of live heaps, which live while their handles are used (Direct3D's rule).
+    let (dmade, smade) = unsafe { (std::slice::from_raw_parts(dst_made.add(d0), count as usize), std::slice::from_raw_parts(src_made.add(s0), count as usize)) };
     let n = count as usize;
     // Direct3D says the ranges must not overlap; a copy that is right when they do costs nothing.
     unsafe { std::ptr::copy(from.ptr as *const Slot, to.ptr as *mut Slot, n) };
     // The made descriptors go with their records (in the copy's direction, as `ptr::copy` does).
-    let order: Box<dyn Iterator<Item = usize>> = if to.ptr > from.ptr { Box::new((0..n).rev()) } else { Box::new(0..n) };
-    for i in order {
-        dst.made(d0 + i).copy_from(src.made(s0 + i));
+    if to.ptr > from.ptr {
+        (0..n).rev().for_each(|i| dmade[i].copy_from(&smade[i]));
+    } else {
+        (0..n).for_each(|i| dmade[i].copy_from(&smade[i]));
     }
     // Into a shader-visible heap: each slot's Vulkan descriptor too: the one its record made
     // before while its resource lives, else made from the record (and kept, here and at the source).
-    if let Some(set) = &dst.set {
+    if let Some(set) = &dst_set {
         for i in 0..n {
             let slot = unsafe { &*(to.ptr as *const Slot).add(i) };
-            if let Some(d) = dst.made(d0 + i).get() {
-                if let Some(_held) = alive(slot) {
-                    if set.write_after(d0 as u32 + i as u32, d, crate::views::WRITTEN_KEPT, set.needs(slot)) {
-                        show(slot, dst.base, (d0 + i) as u32);
+            let index = (d0 + i) as u32;
+            if let Some(d) = dmade[i].get() {
+                if let Some(held) = alive(slot) {
+                    if set.write_after(index, d, crate::views::WRITTEN_KEPT, held.as_ref().map_or(0, |r| set.needs_of(r))) {
+                        show(set, slot, dst_base, index);
                     }
                     continue;
                 }
             }
-            if let Some(d) = set.write(d0 as u32 + i as u32, slot) {
-                show(slot, dst.base, (d0 + i) as u32);
+            if let Some(d) = set.write(index, slot) {
+                show(set, slot, dst_base, index);
                 if keepable(slot) {
-                    dst.made(d0 + i).set(&d);
-                    src.made(s0 + i).set(&d);
+                    dmade[i].set(&d);
+                    smade[i].set(&d);
                 }
             }
         }
@@ -376,9 +446,22 @@ fn alive(slot: &Slot) -> Option<Option<ID3D12Resource>> {
 
 // ---- Resources by number. ----
 
-fn resources() -> &'static RwLock<HashMap<u64, Weak<Object>>> {
-    static R: OnceLock<RwLock<HashMap<u64, Weak<Object>>>> = OnceLock::new();
-    R.get_or_init(Default::default)
+/// The live resources by number, in shards by number (every descriptor copy looks one up).
+const RESOURCE_SHARDS: usize = 64;
+static RESOURCES: [RwLock<Option<FastMap<u64, Weak<Object>>>>; RESOURCE_SHARDS] = [const { RwLock::new(None) }; RESOURCE_SHARDS];
+
+fn resources_of(number: u64) -> &'static RwLock<Option<FastMap<u64, Weak<Object>>>> {
+    &RESOURCES[(number % RESOURCE_SHARDS as u64) as usize]
+}
+
+/// Whether resource `number` is listed (it lives).
+fn listed(number: u64) -> bool {
+    resources_of(number).read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&number))
+}
+
+/// Every listed resource's number.
+fn numbers() -> Vec<u64> {
+    RESOURCES.iter().flat_map(|r| r.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|m| m.keys().copied().collect::<Vec<_>>()).unwrap_or_default()).collect()
 }
 
 /// A resource's number, for as long as the resource lives: taken off the list when it goes.
@@ -396,7 +479,9 @@ impl Registered {
 }
 impl Drop for Registered {
     fn drop(&mut self) {
-        resources().write().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        if let Some(m) = resources_of(self.0).write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            m.remove(&self.0);
+        }
         unshow(self.0);
     }
 }
@@ -405,7 +490,6 @@ impl Drop for Registered {
 /// gone, in words: how many, by kind, and whether each was made null at the release.
 pub(crate) fn stale_said() -> String {
     let h = heaps().read().unwrap_or_else(|e| e.into_inner());
-    let r = resources().read().unwrap_or_else(|e| e.into_inner());
     let (mut views, mut kept, mut nulled, mut examples) = (0u64, 0u64, 0u64, Vec::new());
     for (&base, (end, _, set, made)) in h.iter() {
         if set.is_none() {
@@ -415,7 +499,7 @@ pub(crate) fn stale_said() -> String {
         while at < *end {
             let slot = unsafe { (at as *const Slot).read() };
             let n = slot.resource();
-            if n != 0 && matches!(slot.kind, SRV | UAV) && !r.contains_key(&n) {
+            if n != 0 && matches!(slot.kind, SRV | UAV) && !listed(n) {
                 views += 1;
                 let i = (at - base) / STEP;
                 let cell = unsafe { &*(*made as *const Made).add(i) };
@@ -490,7 +574,7 @@ pub(crate) fn census(faults: &[u64]) -> Vec<String> {
                     _ => None,
                 };
                 let gone = view.and_then(crate::views::destroyed_at).map_or(String::new(), |t| format!(", its view destroyed {} ms ago", now.saturating_sub(t)));
-                format!("heap {base:#x} slot {i}: {d:?} written {} ms ago (run ms {}, {}){gone}; the record: kind {} resource {} ({})", now.saturating_sub(w >> 8), w >> 8, how(w), rec.kind, rec.resource(), if rec.resource() == 0 { "none" } else if resources().read().unwrap_or_else(|e| e.into_inner()).contains_key(&rec.resource()) { "live" } else { "gone" })
+                format!("heap {base:#x} slot {i}: {d:?} written {} ms ago (run ms {}, {}){gone}; the record: kind {} resource {} ({})", now.saturating_sub(w >> 8), w >> 8, how(w), rec.kind, rec.resource(), if rec.resource() == 0 { "none" } else if listed(rec.resource()) { "live" } else { "gone" })
             };
             match range(&d) {
                 None => {
@@ -531,8 +615,7 @@ pub(crate) fn census(faults: &[u64]) -> Vec<String> {
         // The resource whose picture holds it.
         let a = f & LOW48;
         let holders: Vec<u64> = images.iter().filter(|(_, l)| l.iter().any(|r| r.0 <= a && a < r.1)).map(|(h, _)| *h).collect();
-        let numbers: Vec<u64> = resources().read().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
-        for n in numbers {
+        for n in numbers() {
             let Some(r) = resource(n) else { continue };
             let Some(t) = r.texture() else { continue };
             if !holders.contains(&t.image().as_raw()) {
@@ -552,24 +635,30 @@ pub(crate) fn census(faults: &[u64]) -> Vec<String> {
 
 /// By resource number, the shader-visible slots (heap's first address, index) whose Vulkan
 /// descriptor was made from a view of it, in shards by number.
-static SHOWN: [std::sync::Mutex<Option<HashMap<u64, std::collections::HashSet<(usize, u32)>>>>; 64] = [const { std::sync::Mutex::new(None) }; 64];
+type ShownSlots = std::collections::HashSet<(usize, u32), FastBuild>;
+static SHOWN: [std::sync::Mutex<Option<FastMap<u64, ShownSlots>>>; 64] = [const { std::sync::Mutex::new(None) }; 64];
 
 /// Slots whose Vulkan descriptor was of a resource that went, made null descriptors.
 pub(crate) static MADE_NULL_AT_RELEASE: AtomicU64 = AtomicU64::new(0);
 
-fn shown_at(number: u64) -> std::sync::MutexGuard<'static, Option<HashMap<u64, std::collections::HashSet<(usize, u32)>>>> {
+fn shown_at(number: u64) -> std::sync::MutexGuard<'static, Option<FastMap<u64, ShownSlots>>> {
     SHOWN[(number % 64) as usize].lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Slot `index` of the shader-visible heap at `base` was given a descriptor made from `slot`.
-fn show(slot: &Slot, base: usize, index: u32) {
+/// Slot `index` of the shader-visible heap at `base` (its sets `set`) was given a descriptor made
+/// from `slot`. A slot already noted for the same resource (the set remembers which it was noted
+/// for last) is not noted again: the views the game writes over and over cost no lock here.
+fn show(set: &crate::views::HeapSet, slot: &Slot, base: usize, index: u32) {
     let n = slot.resource();
     if n == 0 || !matches!(slot.kind, SRV | UAV) {
         return;
     }
+    if !set.note_shown(index, n) {
+        return;
+    }
     shown_at(n).get_or_insert_with(Default::default).entry(n).or_default().insert((base, index));
     // Gone meanwhile (its number let go before this was noted): made null now.
-    if !resources().read().unwrap_or_else(|e| e.into_inner()).contains_key(&n) {
+    if !listed(n) {
         unshow(n);
     }
 }
@@ -597,6 +686,7 @@ fn unshow(number: u64) {
         // The same view of no resource: its null descriptor of that kind.
         let mut null = slot;
         null.data[..8].copy_from_slice(&0u64.to_le_bytes());
+        set.forget_shown(index, number);
         if let Ok(Some(d)) = crate::views::descriptor(&null) {
             heap.made(index as usize).set(&d);
             if set.write_made(index, d, crate::views::WRITTEN_NULL_AT_RELEASE) {
@@ -608,13 +698,16 @@ fn unshow(number: u64) {
 
 /// The resource object is listed under its number.
 pub(crate) fn list(resource: &ID3D12Resource) {
-    resources().write().unwrap_or_else(|e| e.into_inner()).insert(resource.number(), resource.0.weak());
+    let n = resource.number();
+    resources_of(n).write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(n, resource.0.weak());
 }
 
 /// The live resource with this number, with one more reference; None when it is gone.
 pub(crate) fn resource(number: u64) -> Option<ID3D12Resource> {
-    let weak = resources().read().unwrap_or_else(|e| e.into_inner()).get(&number).cloned()?;
-    let object = Ref::alive(&weak)?;
+    let object = {
+        let g = resources_of(number).read().unwrap_or_else(|e| e.into_inner());
+        Ref::alive(g.as_ref()?.get(&number)?)?
+    };
     matches!(object.kind, Kind::Resource { .. }).then(|| ID3D12Resource(object))
 }
 

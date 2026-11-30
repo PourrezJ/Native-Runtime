@@ -16,7 +16,7 @@ macro_rules! owed {
 }
 
 owed! {
-    AddVectoredExceptionHandler BeginPaint CreateCompatibleBitmap CreateCompatibleDC 
+    BeginPaint CreateCompatibleBitmap CreateCompatibleDC 
     CreateFontW 
     CreateSolidBrush
     DeleteDC DeleteObject
@@ -26,8 +26,7 @@ owed! {
     GetMessageW GetModuleFileNameA GetModuleFileNameW
     GetStockObject InvalidateRect NtQueryInformationThread 
     PrintWindow     RegCloseKey RegOpenKeyW RegQueryValueExW ReleaseDC
-    RtlPcToFileHeader SelectObject SetBkMode
+    SelectObject SetBkMode
     SetLayeredWindowAttributes 
     SetTextColor SetUnhandledExceptionFilter 
-    RaiseException
 }

@@ -23,7 +23,35 @@ pub enum Layer {
 const LAYERS: [&str; 7] = ["gfx", "mem", "stream", "rt", "sys", "shader", "host"];
 
 /// Our layer's time in nanoseconds, by layer, since the last present.
-static OURS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// In stripes, each on a line of its own: every game call into our layers adds here, from every
+/// game thread at once, and one word for all of them was a line the threads took from each other
+/// at each call. A thread adds to its own stripe (`stripe`); the frame sums them.
+static OURS: [Striped; 7] = [const { Striped::new() }; 7];
+
+const STRIPES: usize = 16;
+#[repr(align(128))]
+struct Line(AtomicU64);
+struct Striped([Line; STRIPES]);
+impl Striped {
+    const fn new() -> Self {
+        Striped([const { Line(AtomicU64::new(0)) }; STRIPES])
+    }
+    fn add(&self, n: u64) {
+        self.0[stripe()].0.fetch_add(n, Ordering::Relaxed);
+    }
+    /// The sum, the stripes emptied.
+    fn swap_all(&self) -> u64 {
+        self.0.iter().map(|l| l.0.swap(0, Ordering::Relaxed)).sum()
+    }
+}
+/// The calling thread's stripe (threads take them in turn).
+fn stripe() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static MINE: usize = NEXT.fetch_add(1, Ordering::Relaxed) % STRIPES;
+    }
+    MINE.with(|m| *m)
+}
 static OURS_WAIT: AtomicU64 = AtomicU64::new(0);
 /// Waits inside our calls (`waiting`), nanoseconds since the last present: the paced wait.
 static PACED: AtomicU64 = AtomicU64::new(0);
@@ -44,7 +72,7 @@ pub fn ours(l: Layer) -> Ours {
 impl Drop for Ours {
     fn drop(&mut self) {
         let waited = WAITED.get() - self.2;
-        OURS[self.0 as usize].fetch_add((self.1.elapsed().as_nanos() as u64).saturating_sub(waited), Ordering::Relaxed);
+        OURS[self.0 as usize].add((self.1.elapsed().as_nanos() as u64).saturating_sub(waited));
     }
 }
 
@@ -190,9 +218,67 @@ pub fn present() {
     crate::stills::after_present(PRESENTS.fetch_add(1, Ordering::Relaxed) + 1);
 }
 
-/// Named counts: (name, total, this second's, left out).
-static COUNTS: Mutex<Vec<(&'static str, u64, u64, bool)>> = Mutex::new(Vec::new());
+/// Named counts, in the order first counted: (name, left out); slot `i` of `NAMED` holds the
+/// count of name `i`. Every game thread counts here at each view and bind (mem's bytes read by
+/// the card, among others): the count itself is two atomic adds, the name found by its address
+/// in `BY_ADDRESS` with no lock. Only a name's first count (from each place that names it) takes
+/// the lock.
+static NAMES: Mutex<Vec<(&'static str, bool)>> = Mutex::new(Vec::new());
+const NAMES_MOST: usize = 2048;
+/// Per name: (total, this second's).
+static NAMED: [(AtomicU64, AtomicU64); NAMES_MOST] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; NAMES_MOST];
+/// A name's address and length (`key`) -> its slot + 1, open addressing, written under `NAMES`.
+const ADDRESSES: usize = 8192;
+static BY_ADDRESS: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicU32); ADDRESSES] = [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicU32::new(0)) }; ADDRESSES];
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// A name's key: its address with its length above (addresses are below 2^47, lengths below 2^16).
+fn key(name: &'static str) -> usize {
+    name.as_ptr() as usize | name.len().min(0xffff) << 48
+}
+
+/// The slot of `name` (made at its first count; None once the table is full, said once).
+fn slot(name: &'static str, left_out: bool) -> Option<usize> {
+    let k = key(name);
+    let start = k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 51;
+    for j in 0..ADDRESSES {
+        let e = &BY_ADDRESS[(start + j) % ADDRESSES];
+        match e.0.load(Ordering::Acquire) {
+            0 => break,
+            x if x == k => return Some(e.1.load(Ordering::Relaxed) as usize - 1),
+            _ => {}
+        }
+    }
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let i = match names.iter().position(|x| x.0 == name) {
+        Some(i) => i,
+        None if names.len() < NAMES_MOST => {
+            names.push((name, left_out));
+            names.len() - 1
+        }
+        None => {
+            static FULL: AtomicBool = AtomicBool::new(false);
+            if !FULL.swap(true, Ordering::Relaxed) {
+                crate::log!("host: meter: more than {NAMES_MOST} named counts; {name:?} and later ones are not counted");
+            }
+            return None;
+        }
+    };
+    // Under the lock: the one writer of the address table.
+    for j in 0..ADDRESSES {
+        let e = &BY_ADDRESS[(start + j) % ADDRESSES];
+        match e.0.load(Ordering::Relaxed) {
+            0 => {
+                e.1.store(i as u32 + 1, Ordering::Relaxed);
+                e.0.store(k, Ordering::Release);
+                break;
+            }
+            x if x == k => break,
+            _ => {}
+        }
+    }
+    Some(i)
+}
 
 /// A named count for this frame (`n` more of `name`): totalled on the per-second line and in
 /// the scorecard. `left_out` marks work the console does that this frame did not (a draw or
@@ -201,13 +287,9 @@ pub fn count(name: &'static str, n: u64, left_out: bool) {
     if n == 0 {
         return;
     }
-    let mut c = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
-    match c.iter_mut().find(|x| x.0 == name) {
-        Some(x) => {
-            x.1 += n;
-            x.2 += n;
-        }
-        None => c.push((name, n, n, left_out)),
+    if let Some(i) = slot(name, left_out) {
+        NAMED[i].0.fetch_add(n, Ordering::Relaxed);
+        NAMED[i].1.fetch_add(n, Ordering::Relaxed);
     }
     if left_out {
         LEFT_OUT.fetch_add(n, Ordering::Relaxed);
@@ -234,7 +316,7 @@ fn frame(m: &mut Meter, now: Instant) {
     let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / 1e6;
     let mut f = Frame { card: m.card, rt: m.rt, wait: take(&OURS_WAIT), paced: take(&PACED), left_out: LEFT_OUT.swap(0, Ordering::Relaxed), ..Default::default() };
     for (i, o) in OURS.iter().enumerate() {
-        f.ours[i] = take(o);
+        f.ours[i] = o.swap_all() as f64 / 1e6;
     }
     m.card = 0.0;
     m.rt = 0.0;
@@ -329,7 +411,7 @@ pub(crate) fn start() {
                 let Some(m) = g.as_mut() else { return };
                 let new = &m.frames[m.line_from..];
                 let now = process_ms();
-                let counts: Vec<String> = COUNTS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().filter(|x| x.2 > 0).map(|x| format!("{} {}", x.0, std::mem::take(&mut x.2))).collect();
+                let counts: Vec<String> = NAMES.lock().unwrap_or_else(|e| e.into_inner()).iter().enumerate().filter_map(|(i, x)| Some(NAMED[i].1.swap(0, Ordering::Relaxed)).filter(|&n| n > 0).map(|n| format!("{} {n}", x.0))).collect();
                 let counts = if counts.is_empty() { String::new() } else { format!(", counts [{}]", counts.join(", ")) };
                 let sleeps = crate::timer::line();
                 let gauges: Vec<String> = GAUGES.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| format!("{} {:.0}", x.0, x.1)).collect();
@@ -374,7 +456,7 @@ pub(crate) fn scorecard() {
     let share = |l| fs.iter().filter(|f| f.label() == l).count() as f64 / fs.len().max(1) as f64;
     let ours: Vec<(String, f64)> = (0..7).map(|i| (LAYERS[i].to_string(), fs.iter().map(|f| f.ours[i]).sum::<f64>() / fs.len().max(1) as f64)).collect();
     let (first, second, settled) = settled(&fs);
-    let named: Vec<(&'static str, u64, bool)> = COUNTS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|x| (x.0, x.1, x.3)).collect();
+    let named: Vec<(&'static str, u64, bool)> = NAMES.lock().unwrap_or_else(|e| e.into_inner()).iter().enumerate().map(|(i, x)| (x.0, NAMED[i].0.load(Ordering::Relaxed), x.1)).collect();
     let left_frames = fs.iter().filter(|f| f.left_out > 0).count();
     let left_total: u64 = named.iter().filter(|x| x.2).map(|x| x.1).sum();
     let sl = crate::timer::totals();
@@ -454,14 +536,14 @@ mod tests {
     #[test]
     fn a_wait_inside_our_call_is_paced_not_ours() {
         let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / 1e6;
-        take(&OURS[Layer::Shader as usize]);
+        OURS[Layer::Shader as usize].swap_all();
         take(&PACED);
         {
             let _o = ours(Layer::Shader);
             let _w = waiting();
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
-        let (o, p) = (take(&OURS[Layer::Shader as usize]), take(&PACED));
+        let (o, p) = (OURS[Layer::Shader as usize].swap_all() as f64 / 1e6, take(&PACED));
         assert!(o < 5.0 && p >= 30.0, "ours {o} ms, paced {p} ms");
         let f = Frame { ms: 33.3, card: 0.4, ours: [0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], paced: 0.8, ..Default::default() };
         assert_eq!(headline(&[f], Some(5.1)), "frame 33.3 ms = game 31.9 + ours 0.6 + paced wait 0.8; card 0.4, display 5.1");

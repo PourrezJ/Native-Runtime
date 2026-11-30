@@ -13,7 +13,7 @@
 //! written slot is then copied into the shader-visible heap.
 
 use std::sync::atomic::{AtomicU32, Ordering::*};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -487,6 +487,7 @@ impl Views {
     }
     /// After a write into the mirror at a game address: show it to the card.
     pub(crate) fn publish(&self, dev: &ID3D12Device, game: usize) {
+        let _part = crate::part(212, "part publish (twin, the copy into the shader-visible heap)");
         if let Some(s) = self.slot_of(game) {
             let hs = self.host_slot(s);
             self.chunk_written(s);
@@ -497,6 +498,7 @@ impl Views {
             crate::engine::slot_mapped(s, hs, twin);
             let h = hs as usize * self.incr;
             let (to, from) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + h }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + h });
+            let _part = crate::part(213, "part publish's copy into the shader-visible heap (the device's)");
             unsafe { dev.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
             truth::published(game, hs, twin);
         }
@@ -508,7 +510,7 @@ impl Views {
         if !crate::engine::raw_twins() {
             return None;
         }
-        let Some(t) = TWIN_SRC.get(game, TwinSrc::copy) else {
+        let Some(t) = TWIN_SRC.get(game, Arc::clone) else {
             // (lane I2) This view needs no twin of its own (raw, structured: raw in its own slot,
             // a texture, null): a twin the slot had is given back.
             if let Some(th) = self.twins[hs as usize].swap(0, AcqRel).checked_sub(1) {
@@ -621,25 +623,35 @@ impl TwinSrc {
 /// which the game copies into the table): what the raw twin of the view written there covers. A
 /// handle whose view is anything else (a raw or constant-buffer view, a texture, a null view) has
 /// no entry: its twin is its own view.
-static TWIN_SRC: Shards<TwinSrc> = Shards::new();
+/// Shared by the handles a view was copied to (a copy takes a reference to the record, not to
+/// the resource: the resources these name are a few homes every thread's views are over, and
+/// each copy taking a reference to one was a line every copying thread wrote).
+static TWIN_SRC: Shards<Arc<TwinSrc>> = Shards::new();
 
 /// A map by game handle in shards, each under a lock of its own: every descriptor copy of the
 /// game's threads reads and writes these maps, and one lock for all of them was where those
 /// threads queued (a single lock held, in `twin`, across the making of the twin's view).
-pub(crate) struct Shards<V>([std::sync::Mutex<Option<std::collections::HashMap<usize, V>>>; SHARDS]);
+pub(crate) struct Shards<V>([std::sync::Mutex<Option<host::fast::FastMap<usize, V>>>; SHARDS]);
 const SHARDS: usize = 64;
 
 impl<V> Shards<V> {
     pub(crate) const fn new() -> Self {
         Shards([const { std::sync::Mutex::new(None) }; SHARDS])
     }
-    fn shard(&self, key: usize) -> std::sync::MutexGuard<'_, Option<std::collections::HashMap<usize, V>>> {
+    fn shard(&self, key: usize) -> std::sync::MutexGuard<'_, Option<host::fast::FastMap<usize, V>>> {
         // Handles are 32- or 64-byte records: the bits above them spread neighbours over shards.
         self.0[(key >> 5) % SHARDS].lock().unwrap_or_else(|e| e.into_inner())
     }
     /// `f` of the value at `key`, if there is one.
     pub(crate) fn get<R>(&self, key: usize, f: impl FnOnce(&V) -> R) -> Option<R> {
         self.shard(key).as_ref().and_then(|m| m.get(&key)).map(f)
+    }
+    /// The value at `key` (its default if none) changed by `f`.
+    pub(crate) fn update(&self, key: usize, f: impl FnOnce(&mut V))
+    where
+        V: Default,
+    {
+        f(self.shard(key).get_or_insert_with(Default::default).entry(key).or_default())
     }
     /// The value at `key` set (None: removed).
     pub(crate) fn put(&self, key: usize, v: Option<V>) {
@@ -678,7 +690,7 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
     if !crate::engine::raw_twins() {
         return;
     }
-    TWIN_SRC.put(game, t);
+    TWIN_SRC.put(game, t.map(Arc::new));
 }
 
 /// A descriptor copy from game handle `src` to `dst` carries the twin's source with it.
@@ -688,7 +700,7 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
     if !crate::engine::raw_twins() {
         return;
     }
-    TWIN_SRC.put(dst, TWIN_SRC.get(src, TwinSrc::copy));
+    TWIN_SRC.put(dst, TWIN_SRC.get(src, Arc::clone));
 }
 
 /// Whether a raw twin's source is recorded for game handle `game` (diag: the contract's form line).
@@ -1201,11 +1213,12 @@ pub(crate) fn facts_va() -> Option<u64> {
 }
 
 /// Remainder and facts of views at handles outside the view table (the game's CPU-only heaps),
-/// by game handle: a copy into the table carries them.
-static SIDE: std::sync::Mutex<std::collections::BTreeMap<usize, (u32, [u32; FACT_WORDS])>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// by game handle: a copy into the table carries them. In shards: the game's threads make their
+/// views in those heaps and copy them in, all at once.
+static SIDE: Shards<(u32, [u32; FACT_WORDS])> = Shards::new();
 
 /// Title addresses of buffer views at handles outside the view table (a copy carries them).
-static SIDE_ADDRESSES: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+static SIDE_ADDRESSES: Shards<u64> = Shards::new();
 
 /// Engine runs: the title address the buffer view at game address `game` starts at (0: none).
 pub(crate) fn set_address(game: usize, va: u64) {
@@ -1214,9 +1227,7 @@ pub(crate) fn set_address(game: usize, va: u64) {
     }
     match get().and_then(|v| v.slot_of(game)) {
         Some(s) => crate::engine::slot_address(s, va),
-        None => {
-            SIDE_ADDRESSES.lock().unwrap().insert(game, va);
-        }
+        None => SIDE_ADDRESSES.put(game, Some(va)),
     }
 }
 pub(crate) fn address(game: usize) -> u64 {
@@ -1225,7 +1236,7 @@ pub(crate) fn address(game: usize) -> u64 {
     }
     match get().and_then(|v| v.slot_of(game)) {
         Some(s) => crate::engine::slot_address_of(s),
-        None => SIDE_ADDRESSES.lock().unwrap().get(&game).copied().unwrap_or(0),
+        None => SIDE_ADDRESSES.get(game, |a| *a).unwrap_or(0),
     }
 }
 
@@ -1237,7 +1248,7 @@ pub(crate) fn set_facts(game: usize, f: [u32; FACT_WORDS]) {
     if let (Some(v), Some(r)) = (get(), REMAINDERS.get()) {
         match v.slot_at(game) {
             Some(h) => unsafe { *(r.facts_ptr as *mut [u32; FACT_WORDS]).add(h as usize) = f },
-            None => SIDE.lock().unwrap().entry(game).or_default().1 = f,
+            None => SIDE.update(game, |e| e.1 = f),
         }
     }
 }
@@ -1245,7 +1256,7 @@ pub(crate) fn facts(game: usize) -> [u32; FACT_WORDS] {
     match (get(), REMAINDERS.get()) {
         (Some(v), Some(r)) => match v.slot_at(game) {
             Some(h) => unsafe { *(r.facts_ptr as *const [u32; FACT_WORDS]).add(h as usize) },
-            None => SIDE.lock().unwrap().get(&game).map_or([0; FACT_WORDS], |e| e.1),
+            None => SIDE.get(game, |e| e.1).unwrap_or([0; FACT_WORDS]),
         },
         _ => [0; FACT_WORDS],
     }
@@ -1261,7 +1272,7 @@ pub(crate) fn set_remainder(game: usize, rem: u32) {
     if let (Some(v), Some(r)) = (get(), REMAINDERS.get()) {
         match v.slot_at(game) {
             Some(h) => unsafe { *(r.ptr as *mut u32).add(h as usize) = rem },
-            None => SIDE.lock().unwrap().entry(game).or_default().0 = rem,
+            None => SIDE.update(game, |e| e.0 = rem),
         }
     }
 }
@@ -1269,7 +1280,7 @@ pub(crate) fn remainder(game: usize) -> u32 {
     match (get(), REMAINDERS.get()) {
         (Some(v), Some(r)) => match v.slot_at(game) {
             Some(h) => unsafe { *(r.ptr as *const u32).add(h as usize) },
-            None => SIDE.lock().unwrap().get(&game).map_or(0, |e| e.0),
+            None => SIDE.get(game, |e| e.0).unwrap_or(0),
         },
         _ => 0,
     }

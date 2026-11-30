@@ -163,6 +163,7 @@ pub fn written() -> &'static [(&'static str, usize)] {
             ("ReadProcessMemory", p::ReadProcessMemory as *const () as usize),
         ]);
         all.extend(crate::window::written());
+        all.extend(crate::extra::written());
         all
     })
 }
@@ -261,11 +262,23 @@ const ERROR_PROC_NOT_FOUND: u32 = 127;
 /// a name not written: 0, the last error "procedure not found".
 #[no_mangle]
 pub unsafe extern "win64" fn GetProcAddress(module: usize, name: *const u8) -> usize {
-    if !is_ours(module) || (name as usize) < 0x1_0000 {
-        crate::fail(if is_ours(module) { ERROR_PROC_NOT_FOUND } else { crate::ERROR_INVALID_HANDLE });
+    if !is_ours(module) {
+        crate::fail(crate::ERROR_INVALID_HANDLE);
         return 0;
     }
-    let n = unsafe { crate::narrow(name) };
+    let n = if (name as usize) < 0x1_0000 {
+        // By ordinal: the libraries whose numbers are known here (ws2_32's).
+        let library = NAMES.lock().unwrap().get((module - HANDLES) / 16 - 1).cloned().unwrap_or_default();
+        match (library.as_str(), (library == "ws2_32.dll").then(|| crate::extra::ws2_32_ordinal(name as usize)).flatten()) {
+            (_, Some(n)) => n.to_string(),
+            _ => {
+                crate::fail(ERROR_PROC_NOT_FOUND);
+                return 0;
+            }
+        }
+    } else {
+        unsafe { crate::narrow(name) }
+    };
     match written().iter().find(|(w, _)| *w == n) {
         Some(&(_, at)) => at,
         None => {

@@ -10,3 +10,5 @@ publish.workspace = true
 [dependencies]
 win = { path = "../win" }
 vk = { path = "../vk" }
+# Its read-mostly lock (`host::ReadMostly`), for the tables every list reads at each call.
+host = { path = "../host" }

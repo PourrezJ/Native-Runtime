@@ -26,7 +26,7 @@ pub const CURRENT_THREAD: isize = -2;
 
 /// This system's id for the thread behind a handle: 0 (which its calls read as "the caller")
 /// for the pseudo-handle, the id of a thread CreateThread made, or None (the last error set).
-fn thread_of(handle: isize) -> Option<i32> {
+pub(crate) fn thread_of(handle: isize) -> Option<i32> {
     if handle == CURRENT_THREAD {
         return Some(0);
     }

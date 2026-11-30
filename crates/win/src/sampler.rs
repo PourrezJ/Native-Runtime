@@ -128,11 +128,10 @@ fn refresh_ranges() -> Vec<String> {
     lines
 }
 
-/// Starts the sampler when `ONYX_SAMPLE` asks (diag builds), writing to `path` + `.samples`.
+/// Starts the sampler when `ONYX_SAMPLE` asks (any build: it costs nothing unless asked, and a
+/// build without debug assertions is the one whose time is worth sampling), writing to
+/// `path` + `.samples`.
 pub fn start(path: std::path::PathBuf) {
-    if !cfg!(debug_assertions) {
-        return;
-    }
     let Ok(spec) = std::env::var("ONYX_SAMPLE") else { return };
     let Some((from, to)) = spec.split_once('-').and_then(|(a, b)| Some((a.parse::<f64>().ok()?, b.parse::<f64>().ok()?))) else {
         eprintln!("win: ONYX_SAMPLE wants <from>-<to> in seconds, not {spec:?}");

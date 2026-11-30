@@ -209,6 +209,9 @@ pub(crate) struct HeapSet {
     /// Diag `ONYX_SLOT_LOG=1`: each slot's last Vulkan descriptor written, when and how
     /// (`SlotLog`), for the census at a loss (`crate::descriptors::census`).
     pub(crate) log: Option<SlotLog>,
+    /// A view heap's slots: the resource each was last noted as showing (`crate::descriptors`'
+    /// list of where each resource is shown), 0 for none.
+    shown: Box<[AtomicU64]>,
 }
 
 /// A view heap's slot's kind (`HeapSet::writing`): none written yet, a picture (the buffer set
@@ -299,7 +302,8 @@ impl HeapSet {
             SlotLog { cells: (0..count).map(|_| crate::descriptors::Made::default()).collect(), when: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect() }
         });
         let kinds = if samplers { Box::default() } else { vec![KIND_NULL; count as usize].into_boxed_slice() };
-        let made = HeapSet { card: card.clone(), pool, set: sets[0], buffers: sets.get(1).copied().unwrap_or_default(), count, samplers, writing: Mutex::new(kinds), log };
+        let shown = if samplers { Box::default() } else { (0..count).map(|_| AtomicU64::new(0)).collect() };
+        let made = HeapSet { card: card.clone(), pool, set: sets[0], buffers: sets.get(1).copied().unwrap_or_default(), count, samplers, writing: Mutex::new(kinds), log, shown };
         // Every slot of a view heap null in both sets from the start: a slot never written reads
         // zeros, as a zeroed console descriptor does, never what the pool's memory held.
         if !samplers {
@@ -335,16 +339,34 @@ impl HeapSet {
     /// reset two seconds later and the device is lost). So such a write is held (`write_after`)
     /// until the map holds the range, not written at once.
     pub(crate) fn needs(&self, slot: &Slot) -> u64 {
+        if self.card.addresses_settled() {
+            return 0;
+        }
+        crate::descriptors::resource(slot.resource()).map_or(0, |r| self.needs_of(&r))
+    }
+    /// `needs` of a view of resource `r`.
+    pub(crate) fn needs_of(&self, r: &ID3D12Resource) -> u64 {
         let card = &self.card;
         if card.addresses_settled() {
             return 0;
         }
-        let Some(r) = crate::descriptors::resource(slot.resource()) else { return 0 };
         let made = r.texture().map(|t| t.address_made()).or_else(|| r.buffer().map(|b| b.address_made())).unwrap_or(0);
         if card.settled_to(made) {
             0
         } else {
             made
+        }
+    }
+
+    /// Slot `index` is noted as showing resource `number`: true when it was not already (the
+    /// caller then notes it in the list of where each resource is shown).
+    pub(crate) fn note_shown(&self, index: u32, number: u64) -> bool {
+        self.shown.get(index as usize).is_none_or(|s| s.load(std::sync::atomic::Ordering::Relaxed) != number && s.swap(number, std::sync::atomic::Ordering::Relaxed) != number)
+    }
+    /// Slot `index` no longer shows resource `number` (made null at its release).
+    pub(crate) fn forget_shown(&self, index: u32, number: u64) {
+        if let Some(s) = self.shown.get(index as usize) {
+            let _ = s.compare_exchange(number, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
