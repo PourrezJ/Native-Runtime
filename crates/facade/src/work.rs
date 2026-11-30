@@ -136,6 +136,15 @@ unsafe fn barriers(card: &vk::Card, cb: raw::CommandBuffer, memory: bool, images
     unsafe { card.device.cmd_pipeline_barrier(cb, raw::PipelineStageFlags::ALL_COMMANDS, raw::PipelineStageFlags::ALL_COMMANDS, raw::DependencyFlags::empty(), if memory { &all[..] } else { &[] }, &[], images) };
 }
 
+/// Whether one picture is of a depth format with no stencil and the other of a colour
+/// format, of one texel size: a copy Direct3D makes bit for bit within a format family.
+fn depth_and_colour(a: &crate::card::Texture, b: &crate::card::Texture) -> bool {
+    let only = |t: &crate::card::Texture| t.aspects() == raw::ImageAspectFlags::DEPTH;
+    let colour = |t: &crate::card::Texture| t.aspects() == raw::ImageAspectFlags::COLOR;
+    let size = |t: &crate::card::Texture| crate::formats::info(t.desc().Format).map(|i| (i.bytes, i.block));
+    ((only(a) && colour(b)) || (colour(a) && only(b))) && size(a).is_some() && size(a) == size(b)
+}
+
 // ---- The engine: what all queues share. ----
 
 /// A new texture's first move, from Vulkan's undefined layout to its first Direct3D one.
@@ -158,6 +167,8 @@ struct Done {
     scratch: Vec<raw::CommandBuffer>,
     /// The number of a submission of first moves that is then done (0: none).
     first: u64,
+    /// The ticket of an ExecuteCommandLists that is then done (0: none).
+    ticket: u64,
 }
 
 pub(crate) struct Engine {
@@ -173,6 +184,11 @@ pub(crate) struct Engine {
     done: Mutex<Sender<Done>>,
     /// Why the card stopped taking work, once it has (a failed submission): the device is removed.
     removed: Mutex<Option<String>>,
+    /// ExecuteCommandLists calls by ticket: the last given, and those not yet done by the card
+    /// (from the call until the card has done its lists), with a condition for each one done.
+    tickets: AtomicU64,
+    running: Mutex<std::collections::HashSet<u64>>,
+    ran: Condvar,
 }
 
 /// The engine over the process's card, started at the first ask.
@@ -183,7 +199,7 @@ pub(crate) fn engine() -> Result<&'static Engine> {
         let pool = unsafe { card.device.create_command_pool(&raw::CommandPoolCreateInfo::default().queue_family_index(card.family).flags(raw::CommandPoolCreateFlags::TRANSIENT), None) }.map_err(|e| format!("vk: a command pool: {e:?}"))?;
         let (tx, rx) = channel();
         std::thread::Builder::new().name("facade: the card's fences".into()).spawn(move || waiter(rx)).map_err(|e| format!("no thread to wait for the card: {e}"))?;
-        Ok(Engine { card, firsts: Mutex::new(Vec::new()), first_made: AtomicU64::new(0), first_done: Mutex::new(0), first_reached: Condvar::new(), scratch: Mutex::new(pool), done: Mutex::new(tx), removed: Mutex::new(None) })
+        Ok(Engine { card, firsts: Mutex::new(Vec::new()), first_made: AtomicU64::new(0), first_done: Mutex::new(0), first_reached: Condvar::new(), scratch: Mutex::new(pool), done: Mutex::new(tx), removed: Mutex::new(None), tickets: AtomicU64::new(0), running: Mutex::new(Default::default()), ran: Condvar::new() })
     })
     .as_ref()
     .map_err(|e| Error::new(E_FAIL, e))
@@ -219,14 +235,28 @@ fn waiter(rx: Receiver<Done>) {
         for (fence, value) in d.signals {
             fence.fence().signal(value);
         }
+        if d.ticket != 0 {
+            locked(&e.running).remove(&d.ticket);
+            e.ran.notify_all();
+        }
     }
 }
 
 impl Engine {
+    /// The card stopped taking work (`lost`), for a caller outside this module.
+    pub(crate) fn lost_now(&self, why: String) {
+        self.lost(why)
+    }
+
     /// The card stopped taking work: said once, and kept as the device's removal reason.
     fn lost(&self, why: String) {
         let mut r = locked(&self.removed);
         if r.is_none() {
+            // The card's own word on its loss, where it can give one (VK_EXT_device_fault).
+            let why = match self.card.fault() {
+                Some((f, at)) => format!("{why}; the card says: {f}{}", at.iter().flat_map(|a| vk::bindings::readings(*a)).map(|(how, a)| format!("; of our buffers, read {how}: {}", crate::card::holder_of(a | if a >> 47 & 1 == 1 { 0xffff << 48 } else { 0 }))).collect::<String>()),
+                None => format!("{why}; the card says nothing of why (no VK_EXT_device_fault)"),
+            };
             eprintln!("facade: the card takes no more work: {why}");
             *r = Some(why);
         }
@@ -307,7 +337,28 @@ impl Engine {
         }
         self.first_made.store(number, Ordering::Relaxed);
         drop(firsts);
-        let _ = locked(&self.done).send(Done { fence: own, signals: Vec::new(), scratch: vec![cb], first: number });
+        let _ = locked(&self.done).send(Done { fence: own, signals: Vec::new(), scratch: vec![cb], first: number, ticket: 0 });
+    }
+
+    /// A ticket for an ExecuteCommandLists: running from now until the card has done its lists.
+    fn ticket(&self) -> u64 {
+        let t = self.tickets.fetch_add(1, Ordering::Relaxed) + 1;
+        locked(&self.running).insert(t);
+        t
+    }
+
+    /// Of `tickets`, how many the card has not yet done.
+    fn running_of(&self, tickets: &[u64]) -> usize {
+        let r = locked(&self.running);
+        tickets.iter().filter(|t| r.contains(t)).count()
+    }
+
+    /// Waits until the card has done every one of `tickets` (or has stopped taking work).
+    fn wait_tickets(&self, tickets: &[u64]) {
+        let mut r = locked(&self.running);
+        while tickets.iter().any(|t| r.contains(t)) && locked(&self.removed).is_none() {
+            r = self.ran.wait_timeout(r, std::time::Duration::from_millis(100)).unwrap_or_else(|p| p.into_inner()).0;
+        }
     }
 
     /// Everything submitted so far is done by the card: waited for here. (For a caller that
@@ -419,7 +470,8 @@ impl Fence {
 // ---- Queues. ----
 
 enum Op {
-    Run(Vec<raw::CommandBuffer>),
+    /// Command buffers and the ticket of the ExecuteCommandLists that gave them.
+    Run(Vec<raw::CommandBuffer>, u64),
     Signal(ID3D12Fence, u64),
     Wait(ID3D12Fence, u64),
     Call(Box<dyn FnOnce() + Send>),
@@ -443,11 +495,18 @@ impl Queue {
             .spawn(move || {
                 for op in rx {
                     match op {
-                        Op::Run(lists) => e.submit(&lists, &[], &[], raw::Fence::null()),
+                        // With a fence of its own, so the ticket is known done (`Allocator::reset`).
+                        Op::Run(lists, ticket) => match unsafe { e.card.device.create_fence(&raw::FenceCreateInfo::default(), None) } {
+                            Ok(f) => {
+                                e.submit(&lists, &[], &[], f);
+                                let _ = locked(&e.done).send(Done { fence: f, signals: Vec::new(), scratch: Vec::new(), first: 0, ticket });
+                            }
+                            Err(err) => e.lost(format!("vk: a fence: {err:?}")),
+                        },
                         Op::Signal(fence, value) => match unsafe { e.card.device.create_fence(&raw::FenceCreateInfo::default(), None) } {
                             Ok(f) => {
                                 e.submit(&[], &[], &[], f);
-                                let _ = locked(&e.done).send(Done { fence: f, signals: vec![(fence, value)], scratch: Vec::new(), first: 0 });
+                                let _ = locked(&e.done).send(Done { fence: f, signals: vec![(fence, value)], scratch: Vec::new(), first: 0, ticket: 0 });
                             }
                             Err(err) => e.lost(format!("vk: a fence: {err:?}")),
                         },
@@ -469,7 +528,11 @@ impl Queue {
     /// ExecuteCommandLists: the closed lists' command buffers to the card, in order, after
     /// the queue's earlier calls. A list still open is left out (Direct3D drops such a call
     /// with an error message; here the open list alone is dropped, and it is said).
+    /// Each list's allocator is told of the call's ticket: its Reset waits for the card to be
+    /// done with it (`Allocator::reset`).
     pub(crate) fn execute(&self, lists: &[&Object]) {
+        let Ok(e) = engine() else { return };
+        let ticket = e.ticket();
         let mut buffers = Vec::with_capacity(lists.len());
         for l in lists {
             let Kind::CommandList { list: Some(list), .. } = &l.kind else { continue };
@@ -478,9 +541,12 @@ impl Queue {
                 eprintln!("facade: ExecuteCommandLists was given {l:?}, which is not closed: it is left out");
                 continue;
             }
+            if let Some(t) = &r.tickets {
+                locked(t).push(ticket);
+            }
             buffers.push(r.cb);
         }
-        self.send(Op::Run(buffers));
+        self.send(Op::Run(buffers, ticket));
     }
 
     /// Signal: `fence` gets `value` once all the card was given before this call is done.
@@ -491,6 +557,11 @@ impl Queue {
     /// Wait: the queue's later calls are held until `fence` has `value`.
     pub(crate) fn wait(&self, fence: ID3D12Fence, value: u64) {
         self.send(Op::Wait(fence, value));
+    }
+
+    /// `f` run on the queue's thread after its earlier calls; not waited for.
+    pub(crate) fn later(&self, f: impl FnOnce() + Send + 'static) {
+        self.send(Op::Call(Box::new(f)));
     }
 
     /// `f` run on the queue's thread after its earlier calls, and waited for: its answer.
@@ -530,7 +601,15 @@ pub(crate) struct Allocator {
     card: Arc<vk::Card>,
     pool: Mutex<Pool>,
     upload: Mutex<Upload>,
+    /// The tickets of the ExecuteCommandLists calls that gave the card a command buffer of its
+    /// pool since its last Reset (`Engine::ticket`).
+    tickets: Arc<Mutex<Vec<u64>>>,
 }
+
+/// Allocator resets (and allocators let go) while the card still ran lists recorded with them:
+/// Direct3D's COMMAND_ALLOCATOR_SYNC error, which Vulkan forbids outright (a pool is never
+/// reset or destroyed with a command buffer pending). Each such reset waits for the card.
+static EARLY_RESETS: AtomicU64 = AtomicU64::new(0);
 
 /// Memory the processor writes and the card reads, given out in order and all taken back at
 /// the allocator's Reset: blocks of `CHUNK` bytes (or one as large as a bigger ask), each a
@@ -561,13 +640,24 @@ impl Allocator {
     pub(crate) fn new() -> Result<Allocator> {
         let card = engine()?.card.clone();
         let pool = unsafe { card.device.create_command_pool(&raw::CommandPoolCreateInfo::default().queue_family_index(card.family), None) }.map_err(|e| crate::card::failed(format!("vk: a command pool: {e:?}")))?;
-        Ok(Allocator { card, pool: Mutex::new(Pool { pool, free: Vec::new(), used: Vec::new(), recording: 0 }), upload: Mutex::new(Upload::default()) })
+        Ok(Allocator { card, pool: Mutex::new(Pool { pool, free: Vec::new(), used: Vec::new(), recording: 0 }), upload: Mutex::new(Upload::default()), tickets: Default::default() })
     }
 
     /// `bytes` written into the allocator's upload memory: the buffer and offset where they are.
     pub(crate) fn upload(&self, bytes: &[u8]) -> Result<(raw::Buffer, u64)> {
+        self.upload_or_space(bytes, bytes.len() as u64)
+    }
+
+    /// `len` bytes of the allocator's upload memory for the card's own use until the
+    /// allocator's Reset (a copy's way between two pictures): the buffer and offset.
+    pub(crate) fn space(&self, len: u64) -> Result<(raw::Buffer, u64)> {
+        self.upload_or_space(&[], len)
+    }
+
+    /// `upload`'s work: room for `len` bytes, `bytes` (at most `len`) written at its start.
+    fn upload_or_space(&self, bytes: &[u8], len: u64) -> Result<(raw::Buffer, u64)> {
         let mut u = locked(&self.upload);
-        let need = (bytes.len() as u64).max(1);
+        let need = len.max(1);
         loop {
             if let Some((size, buffer, base)) = u.chunks.get(u.current).map(|c| (c.size, c.buffer, c.at)) {
                 let at = u.used.next_multiple_of(UPLOAD_LINE);
@@ -613,12 +703,16 @@ impl Allocator {
     }
 
     /// Reset: every command buffer of the pool is empty and free again. E_FAIL while a list
-    /// is recording into one, as Direct3D refuses it.
+    /// is recording into one, as Direct3D refuses it. A reset while the card still runs lists
+    /// recorded with the allocator (Direct3D's COMMAND_ALLOCATOR_SYNC error: the caller has
+    /// not waited for its fence) waits for the card first, and is said and counted, since
+    /// Vulkan forbids resetting a pool whose command buffers are pending (their memory goes).
     pub(crate) fn reset(&self) -> Result<()> {
         let mut p = locked(&self.pool);
         if p.recording != 0 {
             return Err(Error::new(E_FAIL, "ID3D12CommandAllocator::Reset: a command list is recording with this allocator"));
         }
+        self.settle("ID3D12CommandAllocator::Reset");
         unsafe { self.card.device.reset_command_pool(p.pool, raw::CommandPoolResetFlags::empty()) }.map_err(|e| crate::card::failed(format!("vk: a command pool's reset: {e:?}")))?;
         let used = std::mem::take(&mut p.used);
         p.free.extend(used);
@@ -635,7 +729,9 @@ impl Allocator {
             Some(cb) => cb,
             None => unsafe { d.allocate_command_buffers(&raw::CommandBufferAllocateInfo::default().command_pool(p.pool).level(raw::CommandBufferLevel::PRIMARY).command_buffer_count(1)) }.map_err(|e| crate::card::failed(format!("vk: a command buffer: {e:?}")))?[0],
         };
-        if let Err(e) = unsafe { d.begin_command_buffer(cb, &raw::CommandBufferBeginInfo::default().flags(raw::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) } {
+        // Direct3D runs a closed list as often as it is given, again before the card is done
+        // with it too: Vulkan's simultaneous use (a one-time buffer is spent once run).
+        if let Err(e) = unsafe { d.begin_command_buffer(cb, &raw::CommandBufferBeginInfo::default().flags(raw::CommandBufferUsageFlags::SIMULTANEOUS_USE)) } {
             p.free.push(cb);
             return Err(crate::card::failed(format!("vk: begin: {e:?}")));
         }
@@ -645,8 +741,32 @@ impl Allocator {
     }
 }
 
+impl Allocator {
+    /// The card is done with every list given it from this allocator since its last reset;
+    /// waited for, and said, when it is not yet (`reset`). `what`: the call, for the words.
+    fn settle(&self, what: &str) {
+        let tickets = std::mem::take(&mut *locked(&self.tickets));
+        let Ok(e) = engine() else { return };
+        let running = e.running_of(&tickets);
+        if running != 0 {
+            let n = EARLY_RESETS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                eprintln!("facade: {what} while the card still runs {running} ExecuteCommandLists of its lists (Direct3D's COMMAND_ALLOCATOR_SYNC; Vulkan forbids it): waited for the card ({n} such so far)");
+            }
+            e.wait_tickets(&tickets);
+        }
+    }
+}
+
+/// How many allocator resets waited for the card (`Allocator::reset`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn early_resets() -> u64 {
+    EARLY_RESETS.load(Ordering::Relaxed)
+}
+
 impl Drop for Allocator {
     fn drop(&mut self) {
+        self.settle("an allocator let go");
         let p = self.pool.get_mut().unwrap_or_else(|e| e.into_inner());
         unsafe { self.card.device.destroy_command_pool(p.pool, None) };
         for c in self.upload.get_mut().unwrap_or_else(|e| e.into_inner()).chunks.drain(..) {
@@ -662,6 +782,8 @@ impl Drop for Allocator {
 struct Recording {
     /// The allocator the list records with; None once closed.
     allocator: Option<ID3D12CommandAllocator>,
+    /// The tickets of the allocator its command buffer is of (`Allocator::tickets`).
+    tickets: Option<Arc<Mutex<Vec<u64>>>>,
     cb: raw::CommandBuffer,
     open: bool,
     /// What the list's state calls set since its creation or last reset.
@@ -791,7 +913,8 @@ impl List {
     pub(crate) fn new(allocator: ID3D12CommandAllocator, initial: Option<ID3D12PipelineState>) -> Result<List> {
         let card = engine()?.card.clone();
         let cb = pool_of(&allocator)?.begin()?;
-        Ok(List { card, state: Mutex::new(Recording { allocator: Some(allocator), cb, open: true, bound: State { pipeline: initial, ..Default::default() }, applied: Default::default() }) })
+        let tickets = Some(pool_of(&allocator)?.tickets.clone());
+        Ok(List { card, state: Mutex::new(Recording { allocator: Some(allocator), tickets, cb, open: true, bound: State { pipeline: initial, ..Default::default() }, applied: Default::default() }) })
     }
 
     /// What the list's state calls have set (a copy). Read by this crate's tests until draws
@@ -950,6 +1073,7 @@ impl List {
             return Err(Error::new(E_FAIL, "ID3D12GraphicsCommandList::Reset: the list is still open"));
         }
         r.cb = pool_of(&allocator)?.begin()?;
+        r.tickets = Some(pool_of(&allocator)?.tickets.clone());
         r.allocator = Some(allocator);
         r.open = true;
         // A list starts its recording anew with nothing set, as Direct3D's does, but the pipeline given.
@@ -1109,8 +1233,16 @@ impl List {
             }
             (_, (Some(d), Some(s))) => {
                 let ((levels, layers), aspects) = (s.counts(), s.aspects());
+                // A depth picture and a colour one of one texel size: Direct3D copies the bits
+                // between a depth format and a colour format of its family (D16_UNORM and
+                // R16_FLOAT, both R16_TYPELESS); Vulkan copies a depth plane only to and from a
+                // buffer, so the bits go through one of the allocator's.
+                if d.counts() == (levels, layers) && d.extent(0) == s.extent(0) && depth_and_colour(d, s) {
+                    return self.copy_through_buffer(d, s);
+                }
                 if d.counts() != (levels, layers) || d.aspects() != aspects || d.extent(0) != s.extent(0) {
-                    return eprintln!("facade: CopyResource between textures that differ in size, levels, layers or planes: nothing is copied");
+                    let said = |t: &crate::card::Texture| format!("{:?} {}x{}x{} levels {} layers {} {:?}", t.format(), t.extent(0).width, t.extent(0).height, t.extent(0).depth, t.counts().0, t.counts().1, t.aspects());
+                    return eprintln!("facade: CopyResource between textures that differ in size, levels, layers or planes: nothing is copied (to {}, from {})", said(d), said(s));
                 }
                 // One region a level and a plane, all layers at once.
                 let planes: Vec<_> = [raw::ImageAspectFlags::COLOR, raw::ImageAspectFlags::DEPTH, raw::ImageAspectFlags::STENCIL].into_iter().filter(|a| aspects.contains(*a)).collect();
@@ -1125,6 +1257,37 @@ impl List {
             }
             _ => eprintln!("facade: CopyResource between resources that are not two buffers or two textures on the card: nothing is copied"),
         }
+    }
+
+    /// CopyResource from a depth picture to a colour one or back (`depth_and_colour`): each
+    /// level, all layers, copied into the allocator's memory and from there into the other,
+    /// tightly packed. A copy left out when the allocator has no room is said.
+    fn copy_through_buffer(&self, d: &crate::card::Texture, s: &crate::card::Texture) {
+        let Some(allocator) = locked(&self.state).allocator.clone() else { return };
+        let Some(bytes) = crate::formats::info(s.desc().Format).map(|i| i.bytes as u64) else { return };
+        let (levels, layers) = s.counts();
+        let plane = |t: &crate::card::Texture| if t.aspects().contains(raw::ImageAspectFlags::DEPTH) { raw::ImageAspectFlags::DEPTH } else { raw::ImageAspectFlags::COLOR };
+        let (mut out, mut into, mut at) = (Vec::new(), Vec::new(), 0u64);
+        for level in 0..levels {
+            let e = s.extent(level);
+            let region = |t: &crate::card::Texture, offset: u64| raw::BufferImageCopy { buffer_offset: offset, buffer_row_length: 0, buffer_image_height: 0, image_subresource: raw::ImageSubresourceLayers { aspect_mask: plane(t), mip_level: level, base_array_layer: 0, layer_count: layers }, image_offset: raw::Offset3D::default(), image_extent: e };
+            out.push(region(s, at));
+            into.push(region(d, at));
+            // A depth plane's place in a buffer is on a 4-byte line.
+            at += (e.width as u64 * e.height as u64 * e.depth as u64 * layers as u64 * bytes).next_multiple_of(4);
+        }
+        let (buffer, base) = match pool_of(&allocator).and_then(|a| a.space(at)) {
+            Ok(b) => b,
+            Err(e) => return eprintln!("facade: CopyResource between a depth and a colour texture left out: no room for its {at} bytes ({})", e.message()),
+        };
+        for r in out.iter_mut().chain(into.iter_mut()) {
+            r.buffer_offset += base;
+        }
+        self.record(|card, cb| unsafe {
+            card.device.cmd_copy_image_to_buffer(cb, s.image(), raw::ImageLayout::GENERAL, buffer, &out);
+            barriers(card, cb, true, &[]);
+            card.device.cmd_copy_buffer_to_image(cb, buffer, d.image(), raw::ImageLayout::GENERAL, &into);
+        });
     }
 
     /// ResolveSubresource: a multisampled subresource resolved into one of one sample

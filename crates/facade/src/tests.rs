@@ -1459,14 +1459,11 @@ fn the_newer_maker_places_a_buffer_as_the_older_one_does_by_method_and_by_slot()
 }
 
 #[test]
-fn reserved_resources_tile_mappings_and_ray_tracing_structures_are_not_yet_written_and_say_so() {
+fn reserved_resources_slots_and_ray_tracing_structures_are_not_yet_written_and_say_so() {
     unsafe {
         let dev = device();
-        let dev12: ID3D12Device12 = dev.cast().unwrap();
-        // No reserved resource is made, by method or by slot, and nothing is given back.
-        let mut r: Option<ID3D12Resource> = None;
-        let e = dev12.CreateReservedResource2(&buffer_of(LINE as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, None, &mut r).unwrap_err();
-        assert_eq!((e.code(), e.message(), r.is_none()), (E_NOTIMPL, "ID3D12Device10::CreateReservedResource2 is not yet written over Vulkan".to_string(), true));
+        // No reserved resource is made by the table's slot (the methods make them: the
+        // reserved resources' own tests), and nothing is given back.
         let mut raw = std::ptr::null_mut();
         let v10 = dev.cast::<ID3D12Device10>().unwrap();
         assert_eq!(((v10.vtable().CreateReservedResource2)(dev.as_raw(), &buffer_of(LINE as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_BARRIER_LAYOUT_UNDEFINED, std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null(), &ID3D12Resource::IID, &mut raw), raw), (E_NOTIMPL, std::ptr::null_mut()));
@@ -1474,7 +1471,8 @@ fn reserved_resources_tile_mappings_and_ray_tracing_structures_are_not_yet_writt
         let mut va = D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT { MaxGPUVirtualAddressBitsPerResource: 7, MaxGPUVirtualAddressBitsPerProcess: 9 };
         let e = dev.CheckFeatureSupport(D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, &mut va as *mut _ as *mut c_void, size_of_val(&va) as u32).unwrap_err();
         assert_eq!((e.code(), e.message(), va.MaxGPUVirtualAddressBitsPerResource, va.MaxGPUVirtualAddressBitsPerProcess), (E_NOTIMPL, "ID3D12Device::CheckFeatureSupport of the card's address bits is not yet written over Vulkan".to_string(), 7, 9));
-        // The calls with no result code do nothing and write nothing: what the caller put in its structures stays.
+        // The calls with no result code do nothing and write nothing for a resource that is no
+        // reserved one: what the caller put in its structures stays.
         let queue = ID3D12CommandQueue::made(&dev, D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() });
         assert_eq!(queue.Signal(None::<&ID3D12Fence>, 1).unwrap_err().code(), E_INVALIDARG, "a record of a queue has no thread to signal from");
         let res = ID3D12Resource::made(&dev, D3D12_RESOURCE_DESC::default(), D3D12_HEAP_PROPERTIES::default(), D3D12_HEAP_FLAG_NONE);
@@ -1596,4 +1594,38 @@ fn the_standard_librarys_windows_extensions_are_answered_over_this_system() {
     assert_eq!(crate::os_windows::io::win32_error(&missing), Some(2));
     assert_eq!(crate::os_windows::io::win32_error(&std::io::Error::from_raw_os_error(13)), Some(5), "errno 13 (permission denied) is Windows' 5 (access denied), not its 13");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn onyx_present_names_the_mode_every_chain_shows_in_or_leaves_it_to_the_sync_interval() {
+    use crate::swap::{chosen_mode, pacing_of};
+    use vk::ash::vk::PresentModeKHR as M;
+    // Unset: each present's interval decides (0 without waiting for the refresh, else by it).
+    assert_eq!(chosen_mode(None), Ok(None));
+    assert_eq!((pacing_of(None, 1), pacing_of(None, 2), pacing_of(None, 0)), (vk::Pacing::Interval { wait: true }, vk::Pacing::Interval { wait: true }, vk::Pacing::Interval { wait: false }));
+    // Set: that mode, whatever the interval.
+    assert_eq!(chosen_mode(Some("immediate")), Ok(Some(M::IMMEDIATE)));
+    assert_eq!(chosen_mode(Some("mailbox")), Ok(Some(M::MAILBOX)));
+    assert_eq!((pacing_of(Some(M::IMMEDIATE), 1), pacing_of(Some(M::FIFO), 0)), (vk::Pacing::Chosen(M::IMMEDIATE), vk::Pacing::Chosen(M::FIFO)));
+    // A value that is no mode's name is refused, saying where it came from and what the names are.
+    assert_eq!(chosen_mode(Some("off")), Err("ONYX_PRESENT: vk: no present mode is named \"off\" (the names are immediate, mailbox, fifo, fifo-relaxed)".to_string()));
+    assert!(chosen_mode(Some("")).is_err());
+}
+
+#[test]
+fn a_card_fault_address_is_named_by_the_live_buffer_over_it_or_the_buffers_given_back() {
+    use crate::card::{holder_in, Placed};
+    use std::collections::{BTreeMap, VecDeque};
+    let placed = |end: u64| -> Placed { (end, vk::ash::vk::Buffer::null(), std::sync::Weak::new(), 0) };
+    let mut live = BTreeMap::new();
+    live.insert(0x1000u64, vec![placed(0x2000)]);
+    live.insert(0x8000u64, vec![placed(0x9000)]);
+    let mut gone = VecDeque::new();
+    let now = std::time::Instant::now();
+    gone.push_back((0x4000u64, 0x6000u64, now));
+    assert_eq!(holder_in(0x1800, &live, &gone), "0x1800 is in the live buffer(s) 0x1000..0x2000 (4096 bytes, the address at +0x800)");
+    let s = holder_in(0x5000, &live, &gone);
+    assert!(s.starts_with("0x5000 is in no live buffer (nearest below: 0x1000..0x2000, the address 0x3000 bytes past its end; nearest above: from 0x8000, 0x3000 bytes above); of the last 1 buffers given back, these held it: 0x4000..0x6000 given back "), "{s}");
+    assert_eq!(holder_in(0x7000, &live, &gone), "0x7000 is in no live buffer (nearest below: 0x1000..0x2000, the address 0x5000 bytes past its end; nearest above: from 0x8000, 0x1000 bytes above); of the last 1 buffers given back, none held it");
+    assert_eq!(holder_in(0x10, &BTreeMap::new(), &VecDeque::new()), "0x10 is in no live buffer (nearest below: none; nearest above: none); of the last 0 buffers given back, none held it");
 }

@@ -79,8 +79,15 @@ pub struct Card {
     pub push: Option<ash::khr::push_descriptor::Device>,
     /// VK_EXT_mesh_shader's calls, when it is on.
     pub mesh: Option<ash::ext::mesh_shader::Device>,
+    /// VK_EXT_device_fault's call, when it is on: what a lost device says of its loss.
+    fault: Option<ash::ext::device_fault::Device>,
+    /// The messenger the driver's address-binding reports come to (`bindings`), when on.
+    messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     /// The card's limits (VkPhysicalDeviceLimits), as read when it was opened.
     pub limits: vk::PhysicalDeviceLimits,
+    /// A timeline semaphore that orders sparse binds among the queue's submissions
+    /// (`bind_sparse`), and its last value; None without timeline semaphores or sparse binding.
+    order: Option<(vk::Semaphore, std::sync::Mutex<u64>)>,
 }
 
 /// What the device was made with, for draws and dispatches: each is on only where the card
@@ -212,6 +219,77 @@ pub struct Chain {
     pub readable: bool,
     /// Shown without waiting for the display's refresh (IMMEDIATE or MAILBOX); else FIFO.
     pub immediate: bool,
+    /// The present mode it was made with, and those the surface offered.
+    pub mode: vk::PresentModeKHR,
+    pub offered: Vec<vk::PresentModeKHR>,
+}
+
+/// How a chain's pictures are shown against the display's refresh: as the caller's sync
+/// interval asks, or in a present mode chosen by name (`ONYX_PRESENT`, read by `facade`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pacing {
+    /// `wait`: one refresh a picture (FIFO, which every surface has); else without waiting for
+    /// the refresh where the surface can (IMMEDIATE, else MAILBOX), else FIFO.
+    Interval { wait: bool },
+    /// Exactly this mode; refused, by name, when the surface does not offer it.
+    Chosen(vk::PresentModeKHR),
+}
+
+impl Pacing {
+    /// The present mode this pacing takes among those a surface `offered`, or why there is none.
+    pub fn mode(self, offered: &[vk::PresentModeKHR]) -> Res<vk::PresentModeKHR> {
+        match self {
+            Pacing::Interval { wait: true } => Ok(vk::PresentModeKHR::FIFO),
+            Pacing::Interval { wait: false } => Ok([vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX].into_iter().find(|m| offered.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO)),
+            Pacing::Chosen(m) if offered.contains(&m) => Ok(m),
+            Pacing::Chosen(m) => Err(format!("vk: the surface does not offer the present mode {} (it offers {})", mode_name(m), modes_named(offered))),
+        }
+    }
+}
+
+/// The present modes that can be chosen by name, with their names (Vulkan's, lower case).
+const MODE_NAMES: [(&str, vk::PresentModeKHR); 4] = [("immediate", vk::PresentModeKHR::IMMEDIATE), ("mailbox", vk::PresentModeKHR::MAILBOX), ("fifo", vk::PresentModeKHR::FIFO), ("fifo-relaxed", vk::PresentModeKHR::FIFO_RELAXED)];
+
+/// The present mode of a name (`immediate`, `mailbox`, `fifo`, `fifo-relaxed`), or why it is none.
+pub fn mode_named(name: &str) -> Res<vk::PresentModeKHR> {
+    MODE_NAMES.iter().find(|(n, _)| *n == name).map(|(_, m)| *m).ok_or_else(|| format!("vk: no present mode is named {name:?} (the names are {})", MODE_NAMES.map(|(n, _)| n).join(", ")))
+}
+
+/// A present mode's name (its number for one without a name here).
+pub fn mode_name(mode: vk::PresentModeKHR) -> String {
+    MODE_NAMES.iter().find(|(_, m)| *m == mode).map_or_else(|| format!("{mode:?}"), |(n, _)| n.to_string())
+}
+
+/// A device fault report in words: the driver's description, then each address (its kind,
+/// and the range it lies in by the reported precision), then each vendor code.
+pub fn fault_said(description: &str, addresses: &[vk::DeviceFaultAddressInfoEXT], vendors: &[vk::DeviceFaultVendorInfoEXT]) -> String {
+    let mut out = if description.is_empty() { "no description".to_string() } else { description.to_string() };
+    for a in addresses {
+        let kind = match a.address_type {
+            vk::DeviceFaultAddressTypeEXT::NONE => "no address",
+            vk::DeviceFaultAddressTypeEXT::READ_INVALID => "a read of an invalid address",
+            vk::DeviceFaultAddressTypeEXT::WRITE_INVALID => "a write to an invalid address",
+            vk::DeviceFaultAddressTypeEXT::EXECUTE_INVALID => "running code at an invalid address",
+            vk::DeviceFaultAddressTypeEXT::INSTRUCTION_POINTER_UNKNOWN => "an instruction pointer (fault unknown)",
+            vk::DeviceFaultAddressTypeEXT::INSTRUCTION_POINTER_INVALID => "an instruction pointer (invalid instruction)",
+            vk::DeviceFaultAddressTypeEXT::INSTRUCTION_POINTER_FAULT => "an instruction pointer (fault)",
+            _ => "an address of an unknown kind",
+        };
+        // The precision is a power of two: the fault lies in the range of that size around the address.
+        let size = a.address_precision.max(1).next_power_of_two();
+        let low = a.reported_address & !(size - 1);
+        out += &format!("; {kind} at {:#x} (in {low:#x}..{:#x})", a.reported_address, low + size);
+    }
+    for v in vendors {
+        let d = v.description_as_c_str().ok().and_then(|c| c.to_str().ok()).unwrap_or("");
+        out += &format!("; vendor fault {:#x} data {:#x}{}", v.vendor_fault_code, v.vendor_fault_data, if d.is_empty() { String::new() } else { format!(" ({d})") });
+    }
+    out
+}
+
+/// Present modes named, comma-separated.
+pub fn modes_named(modes: &[vk::PresentModeKHR]) -> String {
+    modes.iter().map(|m| mode_name(*m)).collect::<Vec<_>>().join(", ")
 }
 
 /// What `acquire` and `present` answer beside an error.
@@ -287,7 +365,13 @@ impl Card {
         // A window's surface needs two instance extensions; asked for where the system has both.
         let instance_has = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
         let surface_named = cfg!(target_os = "linux") && [ash::khr::surface::NAME, ash::khr::xlib_surface::NAME].iter().all(|n| instance_has.iter().any(|e| e.extension_name_as_c_str() == Ok(*n)));
-        let instance_names = if surface_named { vec![ash::khr::surface::NAME.as_ptr(), ash::khr::xlib_surface::NAME.as_ptr()] } else { Vec::new() };
+        let mut instance_names = if surface_named { vec![ash::khr::surface::NAME.as_ptr(), ash::khr::xlib_surface::NAME.as_ptr()] } else { Vec::new() };
+        // VK_EXT_debug_utils, for the driver's reports of the card addresses it binds
+        // (`bindings`: what a faulting address was).
+        let utils_named = instance_has.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::debug_utils::NAME));
+        if utils_named {
+            instance_names.push(ash::ext::debug_utils::NAME.as_ptr());
+        }
         let instance = said("the instance", unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&instance_names), None) })?;
         let physicals = said("the cards' list", unsafe { instance.enumerate_physical_devices() })?;
         let cards: Vec<_> = physicals.iter().map(|&p| seen(&instance, p)).collect();
@@ -337,6 +421,10 @@ impl Card {
         let mut int64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
         let m5_named = v13 && has(ash::khr::maintenance5::NAME);
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+        let fault_named = has(ash::ext::device_fault::NAME);
+        let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
+        let report_named = utils_named && has(ash::ext::device_address_binding_report::NAME);
+        let mut report = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default();
         let mut placed_has = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default();
         let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
         let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
@@ -373,6 +461,12 @@ impl Card {
             }
             if m5_named {
                 f = f.push_next(&mut m5);
+            }
+            if fault_named {
+                f = f.push_next(&mut fault);
+            }
+            if report_named {
+                f = f.push_next(&mut report);
             }
             if v13 {
                 f = f.push_next(&mut f13);
@@ -500,6 +594,8 @@ impl Card {
         let mut on_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(on(clip.depth_clip_enable));
         let mut on_int64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default().shader_image_int64_atomics(on(int64.shader_image_int64_atomics));
         let mut on_m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
+        let mut on_fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+        let mut on_report = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default().report_address_binding(true);
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0])];
         let features = core;
         let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&features);
@@ -564,6 +660,27 @@ impl Card {
             info = info.push_next(&mut on_m5);
             enabled.maintenance5 = true;
         }
+        // VK_EXT_device_fault: a lost device says why (`fault`).
+        let fault = fault_named && on(fault.device_fault);
+        if fault {
+            names.push(ash::ext::device_fault::NAME.as_ptr());
+            info = info.push_next(&mut on_fault);
+        }
+        // VK_EXT_device_address_binding_report: the driver says each card address range it
+        // binds and unbinds, of every object (its own too), to the messenger made below.
+        let report = report_named && on(report.report_address_binding);
+        let messenger = if report {
+            names.push(ash::ext::device_address_binding_report::NAME.as_ptr());
+            info = info.push_next(&mut on_report);
+            let utils = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            let m = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::VERBOSE | vk::DebugUtilsMessageSeverityFlagsEXT::INFO | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR)
+                .message_type(vk::DebugUtilsMessageTypeFlagsEXT::DEVICE_ADDRESS_BINDING)
+                .pfn_user_callback(Some(bindings::reported));
+            unsafe { utils.create_debug_utils_messenger(&m, None) }.ok().map(|h| (utils, h))
+        } else {
+            None
+        };
         if conservative_named {
             names.push(ash::ext::conservative_rasterization::NAME.as_ptr());
             enabled.conservative = true;
@@ -605,8 +722,15 @@ impl Card {
         let calibration = calibrated_named.then(|| ash::ext::calibrated_timestamps::Device::new(&instance, &device));
         let push = (enabled.push_descriptors > 0).then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
         let mesh = enabled.mesh.then(|| ash::ext::mesh_shader::Device::new(&instance, &device));
+        let fault = fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
         let limits = props.limits;
-        let mut card = Card { surface, swapchain, calibration, queue_lock: std::sync::Mutex::new(()), _entry: entry, instance, physical, device, queue, family, memory, name: cards[i].0.clone(), placed, placed_alignment, facts, host, dmabuf, budget, buffer_types: 0, in_use: Default::default(), enabled, push, mesh, limits };
+        let mut card = Card { surface, swapchain, calibration, queue_lock: std::sync::Mutex::new(()), _entry: entry, instance, physical, device, queue, family, memory, name: cards[i].0.clone(), placed, placed_alignment, facts, host, dmabuf, budget, buffer_types: 0, in_use: Default::default(), enabled, push, mesh, fault, messenger, limits, order: None };
+        // Sparse binds are ordered by a timeline semaphore, where the card has both.
+        if core.sparse_binding == vk::TRUE && f12.timeline_semaphore == vk::TRUE && families[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING) {
+            let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+            let made = unsafe { card.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) };
+            card.order = made.ok().map(|s| (s, std::sync::Mutex::new(0)));
+        }
         // The memory types a buffer of ours may live in: asked once, of a buffer of one page.
         let (probe, needs) = card.buffer(4096, Import::No)?;
         unsafe { card.device.destroy_buffer(probe, None) };
@@ -616,6 +740,40 @@ impl Card {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// What the card says of its loss, once the device is lost (VK_EXT_device_fault): the
+    /// driver's description, each faulting address with its kind, and each vendor code. None
+    /// when the card cannot say (the extension is not there) or the driver gives nothing.
+    /// With the words, the faulting addresses (those of the reads, writes and code run at an
+    /// invalid address, not instruction pointers).
+    pub fn fault(&self) -> Option<(String, Vec<u64>)> {
+        let f = self.fault.as_ref()?;
+        unsafe {
+            let mut counts = vk::DeviceFaultCountsEXT::default();
+            // (The count is asked first; a failure here shows again in the read below.)
+            let _ = (f.fp().get_device_fault_info_ext)(self.device.handle(), &mut counts, std::ptr::null_mut());
+            let mut addresses = vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+            let mut vendors = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+            counts.vendor_binary_size = 0;
+            let mut info = vk::DeviceFaultInfoEXT { p_address_infos: addresses.as_mut_ptr(), p_vendor_infos: vendors.as_mut_ptr(), ..Default::default() };
+            let r = (f.fp().get_device_fault_info_ext)(self.device.handle(), &mut counts, &mut info);
+            if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+                return Some((format!("the card's fault report could not be read: {r:?}"), Vec::new()));
+            }
+            addresses.truncate(counts.address_info_count as usize);
+            vendors.truncate(counts.vendor_info_count as usize);
+            let at: Vec<u64> = addresses.iter().filter(|a| [vk::DeviceFaultAddressTypeEXT::READ_INVALID, vk::DeviceFaultAddressTypeEXT::WRITE_INVALID, vk::DeviceFaultAddressTypeEXT::EXECUTE_INVALID].contains(&a.address_type)).map(|a| a.reported_address).collect();
+            let mut words = fault_said(info.description_as_c_str().ok().and_then(|c| c.to_str().ok()).unwrap_or(""), &addresses, &vendors);
+            if self.messenger.is_some() {
+                for a in &at {
+                    for (how, r) in bindings::readings(*a) {
+                        words += &format!("; by the driver's address reports, read {how}: {}", bindings::holder(r));
+                    }
+                }
+            }
+            Some((words, at))
+        }
     }
 
     /// The line a placed mapping sits on; None when the card cannot place a mapping.
@@ -927,6 +1085,70 @@ impl Card {
         said("submit", unsafe { self.device.queue_submit(self.queue, batches, fence) })
     }
 
+    /// Whether sparse resources can be made and bound here: sparse binding on the card and its
+    /// queue, and the timeline semaphore that orders the binds (`bind_sparse`).
+    pub fn sparse(&self) -> bool {
+        self.order.is_some()
+    }
+
+    /// A buffer of `size` bytes whose memory is bound in pieces later (sparse binding and
+    /// residency: its unbound pieces read zeros where the card says so), usable as `buffer`'s
+    /// are; with what its memory must be (types, line, whole size).
+    pub fn sparse_buffer(&self, size: u64) -> Res<(vk::Buffer, vk::MemoryRequirements)> {
+        use vk::BufferUsageFlags as U;
+        if !self.sparse() {
+            return Err(format!("vk: {} binds no sparse memory (sparseBinding, a queue that binds, timeline semaphores)", self.name));
+        }
+        let mut usage = U::TRANSFER_SRC | U::TRANSFER_DST | U::UNIFORM_BUFFER | U::STORAGE_BUFFER | U::INDEX_BUFFER | U::VERTEX_BUFFER | U::INDIRECT_BUFFER | U::UNIFORM_TEXEL_BUFFER | U::STORAGE_TEXEL_BUFFER;
+        if self.facts.buffer_device_address {
+            usage |= U::SHADER_DEVICE_ADDRESS;
+        }
+        let info = vk::BufferCreateInfo::default().size(size).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
+        let b = said("a sparse buffer", unsafe { self.device.create_buffer(&info, None) })?;
+        Ok((b, unsafe { self.device.get_buffer_memory_requirements(b) }))
+    }
+
+    /// A sparse picture's memory: what it must be (types, line, whole size) and how its
+    /// planes lie in it (block shape, mip tail).
+    pub fn sparse_image_needs(&self, image: vk::Image) -> (vk::MemoryRequirements, Vec<vk::SparseImageMemoryRequirements>) {
+        unsafe { (self.device.get_image_memory_requirements(image), self.device.get_image_sparse_memory_requirements(image)) }
+    }
+
+    /// The sparse shapes a picture of this kind may have; empty when the card makes no
+    /// sparse picture of it.
+    pub fn sparse_image_format(&self, format: vk::Format, ty: vk::ImageType, samples: vk::SampleCountFlags, usage: vk::ImageUsageFlags) -> Vec<vk::SparseImageFormatProperties> {
+        unsafe { self.instance.get_physical_device_sparse_image_format_properties(self.physical, format, ty, samples, usage, vk::ImageTiling::OPTIMAL) }
+    }
+
+    /// Sparse memory bound and unbound (a bind with no memory takes it back): after all
+    /// that was submitted before is done on the card, and before anything submitted after
+    /// starts, as Direct3D orders UpdateTileMappings on its queue. Under the queue's lock, a
+    /// submission that signals the order semaphore, the bind waiting for it and signalling
+    /// the next value, and a submission that waits for that (a wait holds all that is
+    /// submitted later). An error is the driver's word.
+    pub fn bind_sparse(&self, buffers: &[vk::SparseBufferMemoryBindInfo<'_>], opaque: &[vk::SparseImageOpaqueMemoryBindInfo<'_>], images: &[vk::SparseImageMemoryBindInfo<'_>]) -> Res<()> {
+        let Some((order, value)) = &self.order else { return Err(format!("vk: {} binds no sparse memory", self.name)) };
+        let _held = self.queue_lock();
+        let mut v = value.lock().unwrap_or_else(|e| e.into_inner());
+        let (before, bound) = (*v + 1, *v + 2);
+        let s = [*order];
+        let all = [vk::PipelineStageFlags::ALL_COMMANDS];
+        unsafe {
+            // All earlier work done: an empty batch's signal follows everything before it.
+            let mut t = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(std::slice::from_ref(&before));
+            said("a submission before a sparse bind", self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().signal_semaphores(&s).push_next(&mut t)], vk::Fence::null()))?;
+            let (w, g) = ([before], [bound]);
+            let mut t = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&w).signal_semaphore_values(&g);
+            let info = vk::BindSparseInfo::default().wait_semaphores(&s).signal_semaphores(&s).buffer_binds(buffers).image_opaque_binds(opaque).image_binds(images).push_next(&mut t);
+            said("a sparse bind", self.device.queue_bind_sparse(self.queue, &[info], vk::Fence::null()))?;
+            // Nothing later starts before the bind is done: an empty batch's wait holds all after it.
+            let mut t = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(std::slice::from_ref(&bound));
+            said("a submission after a sparse bind", self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().wait_semaphores(&s).wait_dst_stage_mask(&all).push_next(&mut t)], vk::Fence::null()))?;
+        }
+        *v = bound;
+        Ok(())
+    }
+
     /// What the card says of a format: what a picture of it may be used for (linear and
     /// optimal tiling) and what a buffer of it may.
     pub fn format_properties(&self, format: vk::Format) -> vk::FormatProperties {
@@ -979,11 +1201,10 @@ impl Card {
     /// A swap chain on `surface`, at the surface's own size (`size` where the surface leaves
     /// it open). `srgb`: its pictures are of a format that encodes what is written to them
     /// with the sRGB curve (for linear content); else of a plain 8-bit format (for content
-    /// that is already encoded). `immediate`: shown without waiting for the refresh where the
-    /// surface can (IMMEDIATE, else MAILBOX), else in refresh order (FIFO, which every surface
-    /// has). `old`: the chain this one replaces, which is then retired but not destroyed.
+    /// that is already encoded). `pacing`: the present mode (see `Pacing`). `old`: the chain
+    /// this one replaces, which is then retired but not destroyed.
     /// An error names what the surface lacks.
-    pub fn chain(&self, surface: vk::SurfaceKHR, size: (u32, u32), srgb: bool, immediate: bool, old: Option<&Chain>) -> Res<Chain> {
+    pub fn chain(&self, surface: vk::SurfaceKHR, size: (u32, u32), srgb: bool, pacing: Pacing, old: Option<&Chain>) -> Res<Chain> {
         let (Some((s, _)), Some(sw)) = (&self.surface, &self.swapchain) else { return Err(format!("vk: {} has no swap chains", self.name)) };
         unsafe {
             let caps = said("the surface's capabilities", s.get_physical_device_surface_capabilities(self.physical, surface))?;
@@ -999,7 +1220,7 @@ impl Card {
             if extent.width == 0 || extent.height == 0 {
                 return Err("vk: the surface has no size (its window is minimised or gone)".to_string());
             }
-            let mode = if immediate { [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX].into_iter().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO) } else { vk::PresentModeKHR::FIFO };
+            let mode = pacing.mode(&modes)?;
             let readable = caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
             if !caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_DST) {
                 return Err("vk: the surface's pictures cannot be copied to".to_string());
@@ -1028,7 +1249,7 @@ impl Card {
                     return Err(format!("vk: the swap chain's pictures: {e:?}"));
                 }
             };
-            Ok(Chain { swapchain, images, format: format.format, extent, readable, immediate: mode != vk::PresentModeKHR::FIFO })
+            Ok(Chain { swapchain, images, format: format.format, extent, readable, immediate: mode == vk::PresentModeKHR::IMMEDIATE || mode == vk::PresentModeKHR::MAILBOX, mode, offered: modes })
         }
     }
 
@@ -1105,7 +1326,13 @@ impl Drop for Card {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            if let Some((o, _)) = self.order.take() {
+                self.device.destroy_semaphore(o, None);
+            }
             self.device.destroy_device(None);
+            if let Some((utils, m)) = self.messenger.take() {
+                utils.destroy_debug_utils_messenger(m, None);
+            }
             self.instance.destroy_instance(None);
         }
     }
@@ -1142,6 +1369,8 @@ pub fn udmabuf(memfd: i32, offset: u64, size: u64) -> Res<std::os::fd::OwnedFd> 
     }
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
+
+pub mod bindings;
 
 #[cfg(test)]
 mod tests;

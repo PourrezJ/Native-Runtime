@@ -120,6 +120,7 @@ mod roots;
 mod signatures;
 mod spirv;
 mod swap;
+mod tiles;
 mod views;
 mod work;
 

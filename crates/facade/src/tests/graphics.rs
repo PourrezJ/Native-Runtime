@@ -675,9 +675,15 @@ fn a_swap_chain_shows_a_cleared_buffer_on_a_window_or_says_why_it_cannot() {
         let (mut w, mut h) = (0, 0);
         swap.cast::<IDXGISwapChain2>().unwrap().GetSourceSize(&mut w, &mut h).unwrap();
         assert_eq!((w, h, swap.cast::<IDXGISwapChain2>().unwrap().SetSourceSize(97, 1).unwrap_err().code()), (48, 32, E_INVALIDARG));
-        // Without waiting for the refresh, where the surface can: shown all the same.
+        // Paced by the refresh so far: FIFO, which every surface offers.
+        use vk::ash::vk::PresentModeKHR as M;
+        let (mode, offered) = chain.mode().unwrap();
+        assert!(mode == M::FIFO && offered.contains(&M::FIFO), "{mode:?} of {offered:?}");
+        // Without waiting for the refresh, where the surface can: shown all the same, by a
+        // chain made anew in the mode the interval takes.
         assert_eq!(swap.Present(0, DXGI_PRESENT(0)), S_OK);
         assert_eq!(swap.GetCurrentBackBufferIndex(), 1);
+        assert_eq!(Some(chain.mode().unwrap().0), vk::Pacing::Interval { wait: false }.mode(&offered).ok());
         dev.GetDeviceRemovedReason().unwrap();
         // The swap chain goes before its window does; the window is closed.
         drop(swap);
@@ -772,5 +778,197 @@ fn a_hundred_frames_are_cleared_and_presented_each_after_its_frame_latency_wait(
         dev.GetDeviceRemovedReason().unwrap();
         drop(swap);
         assert_eq!(win::window::DestroyWindow(hwnd.0 as isize), 1);
+    }
+}
+
+#[test]
+fn an_allocator_reset_while_the_card_still_runs_its_list_waits_for_the_card_and_is_counted() {
+    unsafe {
+        let dev = device();
+        let mut rig = Rig::new(&dev);
+        let gate = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        // The queue is held behind a fence nobody has signalled yet, so the list given after it
+        // cannot have been run when the allocator is reset.
+        rig.queue.Wait(&gate, 1).unwrap();
+        rig.list.Close().unwrap();
+        rig.queue.ExecuteCommandLists(&[Some(rig.list.cast().unwrap())]);
+        rig.queue.Signal(&rig.fence, 1).unwrap();
+        let before = crate::work::early_resets();
+        let opener = gate.clone();
+        let opened = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            opener.Signal(1).unwrap();
+            std::time::Instant::now()
+        });
+        // The reset is let through only once the card has run the list (Vulkan forbids a pool
+        // reset with a buffer pending): after the gate opened, with the run's fence at 1.
+        rig.allocator.Reset().unwrap();
+        let reset_at = std::time::Instant::now();
+        let opened_at = opened.join().unwrap();
+        assert!(reset_at >= opened_at, "the reset did not wait for the card");
+        assert!(crate::work::early_resets() > before);
+        rig.fence.SetEventOnCompletion(1, rig.event).unwrap();
+        assert_eq!(WaitForSingleObject(rig.event, 30_000), WAIT_OBJECT_0);
+        // A reset after the fence is passed waits for nothing; the list records anew.
+        let counted = crate::work::early_resets();
+        rig.allocator.Reset().unwrap();
+        rig.list.Reset(&rig.allocator, None).unwrap();
+        rig.signalled = 1;
+        rig.run();
+        assert_eq!(crate::work::early_resets(), counted, "a reset after the card was done is not counted");
+        dev.GetDeviceRemovedReason().unwrap();
+    }
+}
+
+#[test]
+fn a_reserved_buffer_reads_its_mapped_tiles_from_the_heap_and_zeros_elsewhere() {
+    unsafe {
+        let dev = device();
+        if !dev.card().sparse() {
+            return println!("skipped: {} binds no sparse memory", dev.card().name());
+        }
+        let mut rig = Rig::new(&dev);
+        const TILE: u64 = 0x1_0000;
+        let mut r: Option<ID3D12Resource> = None;
+        dev.CreateReservedResource(&D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 4 * TILE, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() }, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+        let reserved = r.unwrap();
+        assert!(reserved.GetGPUVirtualAddress() != 0, "a reserved buffer has a card address of its own");
+        let (mut tiles, mut packed, mut shape, mut n, mut sub) = (0u32, D3D12_PACKED_MIP_INFO::default(), D3D12_TILE_SHAPE::default(), 1u32, D3D12_SUBRESOURCE_TILING::default());
+        dev.GetResourceTiling(&reserved, Some(&mut tiles), Some(&mut packed), Some(&mut shape), Some(&mut n), 0, &mut sub);
+        assert_eq!((tiles, packed.NumPackedMips, shape.WidthInTexels, n, sub.WidthInTiles), (4, 0, 0x1_0000, 1, 4));
+        // Tiles 1 and 3 mapped to tiles 2 and 0 of a heap (one range each, by flags NONE);
+        // the bytes come from an upload buffer by copies, and go back to a read-back one.
+        let mut heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: 4 * TILE, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS }, &mut heap).unwrap();
+        let heap = heap.unwrap();
+        let starts = [D3D12_TILED_RESOURCE_COORDINATE { X: 1, ..Default::default() }, D3D12_TILED_RESOURCE_COORDINATE { X: 3, ..Default::default() }];
+        let sizes = [D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }; 2];
+        let (offsets, counts) = ([2u32, 0], [1u32, 1]);
+        rig.queue.UpdateTileMappings(&reserved, 2, Some(starts.as_ptr()), Some(sizes.as_ptr()), &heap, 2, None, Some(offsets.as_ptr()), Some(counts.as_ptr()), D3D12_TILE_MAPPING_FLAG_NONE);
+        let up = committed(&dev, D3D12_HEAP_TYPE_UPLOAD, 4 * TILE);
+        let mut p = std::ptr::null_mut();
+        up.Map(0, None, Some(&mut p)).unwrap();
+        for i in 0..(4 * TILE) as usize {
+            *(p as *mut u8).add(i) = (i / 997) as u8 ^ 0x5a;
+        }
+        rig.list.CopyBufferRegion(&reserved, 0, &up, 0, 4 * TILE);
+        let back = committed(&dev, D3D12_HEAP_TYPE_READBACK, 4 * TILE);
+        rig.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        rig.list.CopyBufferRegion(&back, 0, &reserved, 0, 4 * TILE);
+        rig.run();
+        let mut q = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut q)).unwrap();
+        let b = std::slice::from_raw_parts(q as *const u8, (4 * TILE) as usize);
+        let want = |i: usize| (i / 997) as u8 ^ 0x5a;
+        let mapped = |t: usize| (t * TILE as usize..(t + 1) * TILE as usize).all(|i| b[i] == want(i));
+        let zero = |t: usize| b[t * TILE as usize..(t + 1) * TILE as usize].iter().all(|&v| v == 0);
+        assert!(mapped(1) && mapped(3), "the mapped tiles hold what was copied in");
+        assert!(zero(0) && zero(2), "an unmapped tile reads zeros and keeps nothing written");
+        // All of it unmapped (no regions or ranges named: the whole resource, flag NULL); then
+        // what is read back is zeros again.
+        let null = D3D12_TILE_RANGE_FLAG_NULL;
+        rig.queue.UpdateTileMappings(&reserved, 1, None, None, None::<&ID3D12Heap>, 1, Some(&null), None, None, D3D12_TILE_MAPPING_FLAG_NONE);
+        rig.list.CopyBufferRegion(&back, 0, &reserved, 0, 4 * TILE);
+        rig.run();
+        let b = std::slice::from_raw_parts(q as *const u8, (4 * TILE) as usize);
+        assert!(b.iter().all(|&v| v == 0));
+        dev.GetDeviceRemovedReason().unwrap();
+    }
+}
+
+#[test]
+fn a_reserved_texture_is_tiled_as_direct3d_numbers_it_and_holds_what_its_mapped_tiles_get() {
+    unsafe {
+        let dev = device();
+        if !dev.card().sparse() {
+            return println!("skipped: {} binds no sparse memory", dev.card().name());
+        }
+        let mut rig = Rig::new(&dev);
+        const TILE: u64 = 0x1_0000;
+        // 256x200 RGBA8, every level: level 0 is 2x2 tiles of 128x128 texels.
+        let desc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..texture_of(256, 200, 1, 0, RGBA8, D3D12_RESOURCE_FLAG_NONE) };
+        let mut r: Option<ID3D12Resource> = None;
+        dev.cast::<ID3D12Device10>().unwrap().CreateReservedResource2(&desc, D3D12_BARRIER_LAYOUT_COPY_DEST, None, None, Some(&[DXGI_FORMAT(29)]), &mut r).unwrap();
+        let reserved = r.unwrap();
+        assert_eq!(reserved.GetDesc().MipLevels, 9);
+        let (mut tiles, mut packed, mut shape, mut n) = (0u32, D3D12_PACKED_MIP_INFO::default(), D3D12_TILE_SHAPE::default(), 9u32);
+        let mut subs = [D3D12_SUBRESOURCE_TILING::default(); 9];
+        dev.GetResourceTiling(&reserved, Some(&mut tiles), Some(&mut packed), Some(&mut shape), Some(&mut n), 0, subs.as_mut_ptr());
+        assert_eq!((shape.WidthInTexels, shape.HeightInTexels, shape.DepthInTexels, n), (128, 128, 1, 9));
+        assert_eq!((subs[0].WidthInTiles, subs[0].HeightInTiles, subs[0].StartTileIndexInOverallResource), (2, 2, 0));
+        let standard = packed.NumStandardMips as usize;
+        assert!(standard >= 1 && standard + packed.NumPackedMips as usize == 9, "{packed:?}");
+        assert!(subs[standard..].iter().all(|s| s.StartTileIndexInOverallResource == u32::MAX && s.WidthInTiles == 0));
+        assert_eq!(tiles, subs[standard - 1].StartTileIndexInOverallResource + subs[standard - 1].WidthInTiles * subs[standard - 1].HeightInTiles as u32 + packed.NumTilesForPackedMips);
+        // Every tile mapped, in order, to a heap of as many tiles (one range).
+        let mut heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: tiles as u64 * TILE, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Alignment: 0, Flags: D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES }, &mut heap).unwrap();
+        let heap = heap.unwrap();
+        let (at, size) = (D3D12_TILED_RESOURCE_COORDINATE::default(), D3D12_TILE_REGION_SIZE { NumTiles: tiles, ..Default::default() });
+        rig.queue.UpdateTileMappings(&reserved, 1, Some(&at), Some(&size), &heap, 1, None, Some(&0), Some(&tiles), D3D12_TILE_MAPPING_FLAG_NONE);
+        // Level 0 and the last level written from an upload buffer, and read back.
+        let (mut fp, mut total) = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(), 0u64);
+        dev.GetCopyableFootprints(&reserved.GetDesc(), 0, 1, 0, Some(&mut fp), None, None, Some(&mut total));
+        let up = committed(&dev, D3D12_HEAP_TYPE_UPLOAD, total);
+        let mut p = std::ptr::null_mut();
+        up.Map(0, None, Some(&mut p)).unwrap();
+        let texel = |x: usize, y: usize| [x as u8, y as u8, (x ^ y) as u8, 77];
+        for y in 0..200 {
+            for x in 0..256 {
+                std::ptr::copy_nonoverlapping(texel(x, y).as_ptr(), (p as *mut u8).add(y * fp.Footprint.RowPitch as usize + x * 4), 4);
+            }
+        }
+        rig.list.CopyTextureRegion(&indexed(&reserved, 0), 0, 0, 0, &placed(&up, fp), None);
+        let mut last = fp;
+        last.Footprint.Width = 1;
+        last.Footprint.Height = 1;
+        rig.list.CopyTextureRegion(&indexed(&reserved, 8), 0, 0, 0, &placed(&up, last), None);
+        let (got, _) = rig.read(&reserved, 0, D3D12_RESOURCE_STATE_COPY_DEST);
+        assert!((0..200).all(|y| (0..256).all(|x| got[(y * 256 + x) * 4..][..4] == texel(x, y))), "level 0 holds what was written");
+        let (got, _) = rig.read(&reserved, 8, D3D12_RESOURCE_STATE_COPY_DEST);
+        assert_eq!(got[..4], texel(0, 0), "the mip tail holds what was written");
+        // The mapped tiles are held: the heap's memory lives while they are mapped.
+        assert_eq!(reserved.texture().unwrap().sparse().unwrap().mapped(), tiles as usize);
+        dev.GetDeviceRemovedReason().unwrap();
+    }
+}
+
+#[test]
+fn copy_resource_moves_the_bits_between_a_depth_texture_and_a_colour_one_of_its_family() {
+    unsafe {
+        let dev = device();
+        let mut rig = Rig::new(&dev);
+        // D16_UNORM (55) cleared to 0.25, copied whole into an R16_FLOAT (54) texture of its
+        // size, with two levels: the colour texture holds the depth's very bits.
+        let (_views, views) = heap_of(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
+        let depth = texture(&dev, &texture_of(24, 16, 1, 2, 55, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        let colour = texture(&dev, &texture_of(24, 16, 1, 2, 54, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST);
+        dev.CreateDepthStencilView(&depth, None, slot(views, 0));
+        rig.list.ClearDepthStencilView(slot(views, 0), D3D12_CLEAR_FLAG_DEPTH, 0.25, 0, None);
+        rig.list.ResourceBarrier(&[transition(&depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        rig.list.CopyResource(&colour, &depth);
+        let (bits, _) = rig.read(&depth, 0, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        let (got, _) = rig.read(&colour, 0, D3D12_RESOURCE_STATE_COPY_DEST);
+        assert_eq!(got.len(), 24 * 16 * 2);
+        assert!(bits.chunks_exact(2).all(|p| u16::from_le_bytes([p[0], p[1]]).abs_diff(16384) <= 1), "the depth reads 0.25 as 16-bit units");
+        assert_eq!(got, bits, "the colour texture holds the depth's bits");
+        // Back: a pattern written into the colour texture, copied whole into the depth one.
+        let (mut fp, mut total) = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(), 0u64);
+        dev.GetCopyableFootprints(&colour.GetDesc(), 0, 1, 0, Some(&mut fp), None, None, Some(&mut total));
+        let up = committed(&dev, D3D12_HEAP_TYPE_UPLOAD, total);
+        let mut p = std::ptr::null_mut();
+        up.Map(0, None, Some(&mut p)).unwrap();
+        let word = |x: usize, y: usize| (x * 1000 + y * 7) as u16;
+        for y in 0..16 {
+            for x in 0..24 {
+                std::ptr::copy_nonoverlapping(word(x, y).to_le_bytes().as_ptr(), (p as *mut u8).add(y * fp.Footprint.RowPitch as usize + x * 2), 2);
+            }
+        }
+        rig.list.CopyTextureRegion(&indexed(&colour, 0), 0, 0, 0, &placed(&up, fp), None);
+        rig.list.ResourceBarrier(&[transition(&colour, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE), transition(&depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        rig.list.CopyResource(&depth, &colour);
+        let (back, _) = rig.read(&depth, 0, D3D12_RESOURCE_STATE_COPY_DEST);
+        assert!((0..16).all(|y| (0..24).all(|x| u16::from_le_bytes([back[(y * 24 + x) * 2], back[(y * 24 + x) * 2 + 1]]) == word(x, y))));
+        dev.GetDeviceRemovedReason().unwrap();
     }
 }

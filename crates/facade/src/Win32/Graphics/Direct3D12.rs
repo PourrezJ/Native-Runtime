@@ -4126,12 +4126,35 @@ impl ID3D12Device {
         crate::descriptors::depth_stencil_view(presource.param().as_ref(), pdesc.and_then(|d| unsafe { d.as_ref() }), destdescriptor);
     }
 
-    /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back.
-    pub unsafe fn CreateReservedResource<T>(&self, _pdesc: *const D3D12_RESOURCE_DESC, _initialstate: D3D12_RESOURCE_STATES, _poptimizedclearvalue: Option<*const D3D12_CLEAR_VALUE>, _result__: *mut Option<T>) -> crate::core::Result<()>
+    /// A reserved buffer or texture: a Vulkan sparse resource with no memory until its tiles
+    /// are mapped (`ID3D12CommandQueue::UpdateTileMappings`), its unmapped tiles reading zeros
+    /// where the card says so (residencyNonResidentStrict). A buffer is usable every way a
+    /// placed one is, at a card address of its own; a texture (`crate::card::Texture::reserved`
+    /// says which are written) is to be found in the layout of `initialstate`. E_INVALIDARG
+    /// for no description or one the card cannot make; E_NOTIMPL by name for a kind not yet
+    /// written. `result__` is written on success only.
+    pub unsafe fn CreateReservedResource<T>(&self, pdesc: *const D3D12_RESOURCE_DESC, initialstate: D3D12_RESOURCE_STATES, _poptimizedclearvalue: Option<*const D3D12_CLEAR_VALUE>, result__: *mut Option<T>) -> crate::core::Result<()>
     where
         T: crate::core::Interface,
     {
-        Err(crate::core::Error::not_yet("ID3D12Device::CreateReservedResource"))
+        let Some(desc) = (unsafe { pdesc.as_ref() }) else { return Err(Error::new(E_INVALIDARG, "CreateReservedResource: no resource description")) };
+        let made = self.reserved(desc, crate::work::layout_of_state(initialstate), &[])?.cast::<T>()?;
+        if !result__.is_null() {
+            unsafe { result__.write(Some(made)) };
+        }
+        Ok(())
+    }
+
+    /// CreateReservedResource's work, for its forms: the resource, in a default heap's place.
+    pub(crate) fn reserved(&self, desc: &D3D12_RESOURCE_DESC, first: raw::ImageLayout, castable: &[DXGI_FORMAT]) -> Result<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        if is_texture(desc) {
+            let texture = crate::card::Texture::reserved(self.card(), desc, castable)?;
+            return self.resource(*texture.desc(), heap, D3D12_HEAP_FLAG_NONE, None, Some(texture), first);
+        }
+        let desc = buffer_described(desc)?;
+        let buffer = crate::card::Buffer::reserved(self.card(), desc.Width)?;
+        self.resource(desc, heap, D3D12_HEAP_FLAG_NONE, Some(buffer), None, raw::ImageLayout::UNDEFINED)
     }
 }
 /// A list type a queue, an allocator and a list can be made for: direct, compute or copy.
@@ -5016,6 +5039,8 @@ values! { D3D12_TILE_MAPPING_FLAGS:
 values! { D3D12_TILE_RANGE_FLAGS:
     D3D12_TILE_RANGE_FLAG_NONE = 0,
     D3D12_TILE_RANGE_FLAG_NULL = 1,
+    D3D12_TILE_RANGE_FLAG_SKIP = 2,
+    D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE = 4,
 }
 pub const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT: u32 = 256u32;
 
@@ -5184,27 +5209,163 @@ pub struct D3D12_TILE_SHAPE {
 }
 
 impl ID3D12CommandQueue {
-    /// Not yet written over Vulkan: nothing is done, so no tile of a reserved resource gets
-    /// memory or loses it. (No reserved resource can exist yet either: `CreateReservedResource`
-    /// and `CreateReservedResource2` make none. Vulkan's counterpart is sparse binding,
-    /// vkQueueBindSparse.)
-    pub unsafe fn UpdateTileMappings<P0, P4>(&self, _presource: P0, _numresourceregions: u32, _presourceregionstartcoordinates: Option<*const D3D12_TILED_RESOURCE_COORDINATE>, _presourceregionsizes: Option<*const D3D12_TILE_REGION_SIZE>, _pheap: P4, _numranges: u32, _prangeflags: Option<*const D3D12_TILE_RANGE_FLAGS>, _pheaprangestartoffsets: Option<*const u32>, _prangetilecounts: Option<*const u32>, _flags: D3D12_TILE_MAPPING_FLAGS)
+    /// Tiles of a reserved resource mapped to a heap's memory, or unmapped, on the queue in
+    /// its order (`crate::card::Sparse::binds`, `vk::Card::bind_sparse`). The regions name the
+    /// resource's tiles in Direct3D's order (`crate::tiles::Tiling::run`; none given with one
+    /// region: the whole resource; a region's size none given: one tile); the ranges name the
+    /// heap's tiles: flag NONE from a start offset, NULL unmapped, SKIP left as they are,
+    /// REUSE_SINGLE_TILE all to one tile (no flags given: all NONE; no counts with one range:
+    /// all the regions' tiles). Said and left out, as Direct3D drops such a call: a resource
+    /// that is not reserved, a region or range past its resource or heap, regions and ranges
+    /// of different tile counts, a region in a box (UseBox: not yet written), a heap with no
+    /// memory where one is named.
+    pub unsafe fn UpdateTileMappings<P0, P4>(&self, presource: P0, numresourceregions: u32, presourceregionstartcoordinates: Option<*const D3D12_TILED_RESOURCE_COORDINATE>, presourceregionsizes: Option<*const D3D12_TILE_REGION_SIZE>, pheap: P4, numranges: u32, prangeflags: Option<*const D3D12_TILE_RANGE_FLAGS>, pheaprangestartoffsets: Option<*const u32>, prangetilecounts: Option<*const u32>, _flags: D3D12_TILE_MAPPING_FLAGS)
     where
         P0: crate::core::Param<ID3D12Resource>,
         P4: crate::core::Param<ID3D12Heap>,
     {
-        crate::work::owed!("ID3D12CommandQueue::UpdateTileMappings");
+        let Some(resource) = presource.param() else { return eprintln!("facade: UpdateTileMappings of no resource: left out") };
+        let made = unsafe { tile_mappings(&resource, numresourceregions, presourceregionstartcoordinates, presourceregionsizes, pheap.param(), numranges, prangeflags, pheaprangestartoffsets, prangetilecounts) };
+        let binds = match made {
+            Ok(Some(b)) => b,
+            Ok(None) => return,
+            Err(e) => return eprintln!("facade: UpdateTileMappings left out: {}", e.message()),
+        };
+        let Some(q) = self.queue() else { return };
+        let card = resource.0.device().map(|d| d.card().clone());
+        let Some(card) = card else { return };
+        // The resource lives until its binds are made.
+        q.later(move || {
+            if let Err(e) = binds.run(&card) {
+                eprintln!("facade: UpdateTileMappings' sparse bind refused: {e}");
+                if let Ok(engine) = crate::work::engine() {
+                    engine.lost_now(format!("vk: a sparse bind: {e}"));
+                }
+            }
+            drop(resource);
+        });
     }
 }
 
+/// UpdateTileMappings' reading of its arguments: the binds to make, None for a resource
+/// with no tiles named, or why the call is left out.
+#[allow(clippy::too_many_arguments)]
+unsafe fn tile_mappings(resource: &ID3D12Resource, regions: u32, starts: Option<*const D3D12_TILED_RESOURCE_COORDINATE>, sizes: Option<*const D3D12_TILE_REGION_SIZE>, heap: Option<ID3D12Heap>, ranges: u32, flags: Option<*const D3D12_TILE_RANGE_FLAGS>, offsets: Option<*const u32>, counts: Option<*const u32>) -> Result<Option<crate::card::Binds>> {
+    let bad = |why: String| Error::new(E_INVALIDARG, why);
+    let (buffer, texture) = (resource.buffer(), resource.texture());
+    let Some(sparse) = buffer.and_then(|b| b.sparse()).or_else(|| texture.and_then(|t| t.sparse())) else { return Err(bad("the resource is not a reserved one".into())) };
+    let tiling = &sparse.tiling;
+    let nonnull = |p: Option<*const u32>| p.filter(|p| !p.is_null());
+    let (starts, sizes) = (starts.filter(|p| !p.is_null()), sizes.filter(|p| !p.is_null()));
+    // The resource's tiles the regions name, in order.
+    let mut tiles: Vec<u32> = Vec::new();
+    if regions == 1 && starts.is_none() && sizes.is_none() {
+        tiles.extend(0..tiling.total);
+    } else {
+        for i in 0..regions as usize {
+            let at = starts.map_or(D3D12_TILED_RESOURCE_COORDINATE::default(), |p| unsafe { *p.add(i) });
+            let size = sizes.map_or(D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }, |p| unsafe { *p.add(i) });
+            if size.UseBox.as_bool() {
+                return Err(Error::not_yet("ID3D12CommandQueue::UpdateTileMappings of a region in a box"));
+            }
+            tiles.extend(tiling.run(at.Subresource, (at.X, at.Y, at.Z), size.NumTiles).map_err(bad)?);
+        }
+    }
+    // The heap's tiles the ranges give them, in order: Some(heap tile) mapped, None unmapped,
+    // and SKIP's tiles left out of the binds.
+    let memory = match &heap {
+        Some(h) => match &h.0.kind {
+            Kind::Heap { memory: Some(m), .. } => Some(m.clone()),
+            _ => return Err(bad("the heap has no memory on the card".into())),
+        },
+        None => None,
+    };
+    let flags = flags.filter(|p| !p.is_null());
+    let mut given: Vec<Option<Option<u32>>> = Vec::with_capacity(tiles.len());
+    for i in 0..ranges as usize {
+        let flag = flags.map_or(D3D12_TILE_RANGE_FLAG_NONE, |p| unsafe { *p.add(i) });
+        let count = match nonnull(counts) {
+            Some(p) => unsafe { *p.add(i) },
+            None if ranges == 1 => tiles.len() as u32,
+            None => return Err(bad(format!("{ranges} ranges with no tile counts"))),
+        };
+        let start = nonnull(offsets).map_or(0, |p| unsafe { *p.add(i) });
+        let one = |k: u32| -> Result<Option<Option<u32>>> {
+            match flag {
+                f if f == D3D12_TILE_RANGE_FLAG_NULL => Ok(Some(None)),
+                f if f == D3D12_TILE_RANGE_FLAG_SKIP => Ok(None),
+                f if f == D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE => Ok(Some(Some(start))),
+                f if f == D3D12_TILE_RANGE_FLAG_NONE => Ok(Some(Some(start + k))),
+                f => Err(bad(format!("tile range flag {:#x} is none Direct3D has", f.0))),
+            }
+        };
+        for k in 0..count {
+            given.push(one(k)?);
+        }
+    }
+    if given.len() != tiles.len() {
+        return Err(bad(format!("the regions name {} tiles and the ranges {}", tiles.len(), given.len())));
+    }
+    let mut binds = Vec::with_capacity(tiles.len());
+    for (t, g) in tiles.into_iter().zip(given) {
+        match g {
+            None => {}
+            Some(None) => binds.push((t, None)),
+            Some(Some(h)) => match &memory {
+                Some(m) => binds.push((t, Some((m.clone(), h as u64 * crate::tiles::TILE)))),
+                None => return Err(bad("tiles mapped to no heap".into())),
+            },
+        }
+    }
+    if binds.is_empty() {
+        return Ok(None);
+    }
+    let aspects = texture.map_or(raw::ImageAspectFlags::empty(), |t| t.aspects());
+    let made = sparse.binds(buffer.map_or(raw::Buffer::null(), |b| b.raw()), texture.map_or(raw::Image::null(), |t| t.image()), aspects, &binds)?;
+    Ok(Some(made))
+}
+
 impl ID3D12Device {
-    /// Not yet written over Vulkan: nothing is done, and nothing is written to the caller's
-    /// counts, shapes or tilings. (No reserved resource can exist yet to be asked about.)
-    pub unsafe fn GetResourceTiling<P0>(&self, _ptiledresource: P0, _pnumtilesforentireresource: Option<*mut u32>, _ppackedmipdesc: Option<*mut D3D12_PACKED_MIP_INFO>, _pstandardtileshapefornonpackedmips: Option<*mut D3D12_TILE_SHAPE>, _pnumsubresourcetilings: Option<*mut u32>, _firstsubresourcetilingtoget: u32, _psubresourcetilingsfornonpackedmips: *mut D3D12_SUBRESOURCE_TILING)
+    /// How a reserved resource's tiles lie (`crate::tiles`): their count, the packed levels,
+    /// a standard tile's shape in texels, and from subresource `first` on as many subresource
+    /// tilings as `*pnumsubresourcetilings` asks (the count written back is how many were;
+    /// a packed level's is all zeros but its start, 0xFFFFFFFF, as Direct3D gives it). A
+    /// resource that is not reserved has nothing written, as Direct3D does for one.
+    pub unsafe fn GetResourceTiling<P0>(&self, ptiledresource: P0, pnumtilesforentireresource: Option<*mut u32>, ppackedmipdesc: Option<*mut D3D12_PACKED_MIP_INFO>, pstandardtileshapefornonpackedmips: Option<*mut D3D12_TILE_SHAPE>, pnumsubresourcetilings: Option<*mut u32>, firstsubresourcetilingtoget: u32, psubresourcetilingsfornonpackedmips: *mut D3D12_SUBRESOURCE_TILING)
     where
         P0: crate::core::Param<ID3D12Resource>,
     {
-        crate::work::owed!("ID3D12Device::GetResourceTiling");
+        let Some(r) = ptiledresource.param() else { return };
+        let Some(sparse) = r.buffer().and_then(|b| b.sparse()).or_else(|| r.texture().and_then(|t| t.sparse())) else { return };
+        let t = &sparse.tiling;
+        unsafe {
+            if let Some(p) = pnumtilesforentireresource.filter(|p| !p.is_null()) {
+                *p = t.total;
+            }
+            if let Some(p) = ppackedmipdesc.filter(|p| !p.is_null()) {
+                *p = match t.tail {
+                    Some(tail) => D3D12_PACKED_MIP_INFO { NumStandardMips: t.levels.len() as u8, NumPackedMips: t.packed_levels as u8, NumTilesForPackedMips: tail.tiles, StartTileIndexInOverallResource: tail.start },
+                    None => D3D12_PACKED_MIP_INFO { NumStandardMips: t.levels.len() as u8, NumPackedMips: 0, NumTilesForPackedMips: 0, StartTileIndexInOverallResource: 0 },
+                };
+            }
+            if let Some(p) = pstandardtileshapefornonpackedmips.filter(|p| !p.is_null()) {
+                *p = D3D12_TILE_SHAPE { WidthInTexels: t.shape.0, HeightInTexels: t.shape.1, DepthInTexels: t.shape.2 };
+            }
+            if let Some(n) = pnumsubresourcetilings.filter(|p| !p.is_null()) {
+                // A buffer is one subresource of tiles in a row; a texture's are its levels'.
+                let all: Vec<D3D12_SUBRESOURCE_TILING> = if t.buffer.is_some() {
+                    vec![D3D12_SUBRESOURCE_TILING { WidthInTiles: t.total, HeightInTiles: 1, DepthInTiles: 1, StartTileIndexInOverallResource: 0 }]
+                } else {
+                    t.levels.iter().map(|l| D3D12_SUBRESOURCE_TILING { WidthInTiles: l.tiles.0, HeightInTiles: l.tiles.1 as u16, DepthInTiles: l.tiles.2 as u16, StartTileIndexInOverallResource: l.start }).chain((0..t.packed_levels).map(|_| D3D12_SUBRESOURCE_TILING { StartTileIndexInOverallResource: u32::MAX, ..Default::default() })).collect()
+                };
+                let want = *n as usize;
+                let given: Vec<_> = all.into_iter().skip(firstsubresourcetilingtoget as usize).take(want).collect();
+                if !psubresourcetilingsfornonpackedmips.is_null() {
+                    std::ptr::copy_nonoverlapping(given.as_ptr(), psubresourcetilingsfornonpackedmips, given.len());
+                }
+                *n = given.len() as u32;
+            }
+        }
     }
 }
 
@@ -5263,12 +5424,20 @@ impl ID3D12Device10 {
     /// Not yet written over Vulkan: E_NOTIMPL, and nothing is made or given back. (A reserved
     /// resource is address range with no memory until tiles are mapped; Vulkan's counterpart
     /// is a sparse buffer or image.)
-    pub unsafe fn CreateReservedResource2<P3, T>(&self, _pdesc: *const D3D12_RESOURCE_DESC, _initiallayout: D3D12_BARRIER_LAYOUT, _poptimizedclearvalue: Option<*const D3D12_CLEAR_VALUE>, _pprotectedsession: P3, _pcastableformats: Option<&[super::Dxgi::Common::DXGI_FORMAT]>, _result__: *mut Option<T>) -> crate::core::Result<()>
+    pub unsafe fn CreateReservedResource2<P3, T>(&self, pdesc: *const D3D12_RESOURCE_DESC, initiallayout: D3D12_BARRIER_LAYOUT, _poptimizedclearvalue: Option<*const D3D12_CLEAR_VALUE>, pprotectedsession: P3, pcastableformats: Option<&[super::Dxgi::Common::DXGI_FORMAT]>, result__: *mut Option<T>) -> crate::core::Result<()>
     where
         P3: crate::core::Param<ID3D12ProtectedResourceSession>,
         T: crate::core::Interface,
     {
-        Err(crate::core::Error::not_yet("ID3D12Device10::CreateReservedResource2"))
+        if pprotectedsession.param().is_some() {
+            return Err(crate::core::Error::not_yet("ID3D12Device10::CreateReservedResource2 in a protected session"));
+        }
+        let Some(desc) = (unsafe { pdesc.as_ref() }) else { return Err(Error::new(E_INVALIDARG, "CreateReservedResource2: no resource description")) };
+        let made = self.reserved(desc, crate::work::layout_of(initiallayout), pcastableformats.unwrap_or(&[]))?.cast::<T>()?;
+        if !result__.is_null() {
+            unsafe { result__.write(Some(made)) };
+        }
+        Ok(())
     }
 }
 

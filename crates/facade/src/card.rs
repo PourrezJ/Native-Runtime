@@ -261,13 +261,116 @@ impl Drop for HeapMemory {
     }
 }
 
-/// A buffer on the card: a Vulkan buffer bound at an offset of a heap's memory.
+/// A buffer on the card: a Vulkan buffer bound at an offset of a heap's memory, or a
+/// reserved one whose tiles are bound to heaps' memory one by one (`Sparse`).
 pub(crate) struct Buffer {
-    memory: Arc<HeapMemory>,
+    card: Arc<vk::Card>,
+    /// The heap's memory (None: a reserved buffer).
+    memory: Option<Arc<HeapMemory>>,
     offset: u64,
     buffer: raw::Buffer,
     /// The address the card reads the buffer at (VK_KHR_buffer_device_address); 0: the card gives none.
     gpu: u64,
+    sparse: Option<Sparse>,
+}
+
+/// A reserved resource's tiles: where each is (`crate::tiles`), what memory its tiles may be
+/// in (the types, and the line a tile's place in a heap sits on), and the heap memory of each
+/// tile mapped now, held while it is mapped (the card reads it through the mapping).
+pub(crate) struct Sparse {
+    pub tiling: crate::tiles::Tiling,
+    types: u32,
+    line: u64,
+    held: Mutex<std::collections::HashMap<u32, Arc<HeapMemory>>>,
+}
+
+/// The binds one UpdateTileMappings makes on one resource, ready for the queue's thread.
+pub(crate) struct Binds {
+    buffer: raw::Buffer,
+    image: raw::Image,
+    /// Byte ranges (a buffer's, or a texture's mip tail) and blocks of a texture's levels.
+    bytes: Vec<raw::SparseMemoryBind>,
+    blocks: Vec<raw::SparseImageMemoryBind>,
+}
+// The handles are Vulkan's; they are only read on the queue's thread.
+unsafe impl Send for Binds {}
+
+impl Binds {
+    /// The binds given to the card (`vk::Card::bind_sparse`, in the queue's order).
+    pub(crate) fn run(&self, card: &vk::Card) -> std::result::Result<(), String> {
+        if self.bytes.is_empty() && self.blocks.is_empty() {
+            return Ok(());
+        }
+        if self.buffer != raw::Buffer::null() {
+            return card.bind_sparse(&[raw::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(&self.bytes)], &[], &[]);
+        }
+        let opaque = [raw::SparseImageOpaqueMemoryBindInfo::default().image(self.image).binds(&self.bytes)];
+        let blocks = [raw::SparseImageMemoryBindInfo::default().image(self.image).binds(&self.blocks)];
+        card.bind_sparse(&[], if self.bytes.is_empty() { &[] } else { &opaque }, if self.blocks.is_empty() { &[] } else { &blocks })
+    }
+}
+
+impl Sparse {
+    fn new(tiling: crate::tiles::Tiling, needs: raw::MemoryRequirements) -> Result<Sparse> {
+        if crate::tiles::TILE % needs.alignment.max(1) != 0 {
+            return Err(Error::new(E_INVALIDARG, format!("the card's sparse memory line of {:#x} bytes is not a 64 KiB tile's", needs.alignment)));
+        }
+        Ok(Sparse { tiling, types: needs.memory_type_bits, line: needs.alignment.max(1), held: Mutex::new(Default::default()) })
+    }
+
+    /// Tiles mapped: each tile to a heap's memory at a byte offset, or unmapped (None). The
+    /// Vulkan binds for them, contiguous byte ranges merged; the memory of each mapped tile is
+    /// held from now on, and let go when it is unmapped. E_INVALIDARG for a tile past the
+    /// resource, memory of a type its tiles may not be in, or an offset off the line or past
+    /// the heap's end; nothing is mapped then.
+    pub(crate) fn binds(&self, buffer: raw::Buffer, image: raw::Image, aspects: raw::ImageAspectFlags, tiles: &[(u32, Option<(Arc<HeapMemory>, u64)>)]) -> Result<Binds> {
+        use crate::tiles::{Place, TILE};
+        let mut out = Binds { buffer, image, bytes: Vec::new(), blocks: Vec::new() };
+        for (t, to) in tiles {
+            let Some(place) = self.tiling.place(*t) else { return Err(Error::new(E_INVALIDARG, format!("UpdateTileMappings: tile {t} is past the resource's {} tiles", self.tiling.total))) };
+            let (memory, offset) = match to {
+                Some((m, o)) => {
+                    if self.types & (1 << m.ty) == 0 {
+                        return Err(Error::new(E_INVALIDARG, format!("UpdateTileMappings: the heap's memory is of a type (number {}) the resource's tiles may not be in (they may be in {:#x})", m.ty, self.types)));
+                    }
+                    if o % self.line != 0 || o + TILE > m.size {
+                        return Err(Error::new(E_INVALIDARG, format!("UpdateTileMappings: a tile at heap offset {o:#x} is off the {:#x} line or past the heap's {:#x} bytes", self.line, m.size)));
+                    }
+                    (m.memory, *o)
+                }
+                None => (raw::DeviceMemory::null(), 0),
+            };
+            match place {
+                Place::Bytes { offset: at, size } => match out.bytes.last_mut() {
+                    // Contiguous with the last range, in the resource and in the same memory: one bind.
+                    Some(b) if b.resource_offset + b.size == at && b.memory == memory && (memory == raw::DeviceMemory::null() || b.memory_offset + b.size == offset) => b.size += size,
+                    _ => out.bytes.push(raw::SparseMemoryBind { resource_offset: at, size, memory, memory_offset: offset, flags: raw::SparseMemoryBindFlags::empty() }),
+                },
+                Place::Block { level, offset: (x, y, z), extent: (w, h, d) } => out.blocks.push(raw::SparseImageMemoryBind {
+                    subresource: raw::ImageSubresource { aspect_mask: aspects, mip_level: level, array_layer: 0 },
+                    offset: raw::Offset3D { x: x as i32, y: y as i32, z: z as i32 },
+                    extent: raw::Extent3D { width: w, height: h, depth: d },
+                    memory,
+                    memory_offset: offset,
+                    flags: raw::SparseMemoryBindFlags::empty(),
+                }),
+            }
+        }
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        for (t, to) in tiles {
+            match to {
+                Some((m, _)) => held.insert(*t, m.clone()),
+                None => held.remove(t),
+            };
+        }
+        Ok(out)
+    }
+
+    /// How many tiles are mapped now.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn mapped(&self) -> usize {
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
 }
 
 impl Buffer {
@@ -295,7 +398,34 @@ impl Buffer {
         if gpu != 0 {
             addresses().write().unwrap_or_else(|e| e.into_inner()).entry(gpu).or_default().push((gpu + width, buffer, Arc::downgrade(memory), offset));
         }
-        Ok(Buffer { memory: memory.clone(), offset, buffer, gpu })
+        Ok(Buffer { card: card.clone(), memory: Some(memory.clone()), offset, buffer, gpu, sparse: None })
+    }
+
+    /// A reserved buffer of `width` bytes: no memory until its tiles are mapped
+    /// (UpdateTileMappings), its card address its own. E_NOTIMPL by name where the card binds
+    /// no sparse memory.
+    pub(crate) fn reserved(card: &Arc<vk::Card>, width: u64) -> Result<Buffer> {
+        if !card.sparse() {
+            return Err(Error::not_yet("a reserved buffer on a card that binds no sparse memory"));
+        }
+        let (buffer, needs) = card.sparse_buffer(width).map_err(failed)?;
+        let sparse = match Sparse::new(crate::tiles::Tiling::of_buffer(needs.size), needs) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe { card.device.destroy_buffer(buffer, None) };
+                return Err(e);
+            }
+        };
+        let gpu = card.address(buffer);
+        if gpu != 0 {
+            addresses().write().unwrap_or_else(|e| e.into_inner()).entry(gpu).or_default().push((gpu + width, buffer, std::sync::Weak::new(), 0));
+        }
+        Ok(Buffer { card: card.clone(), memory: None, offset: 0, buffer, gpu, sparse: Some(sparse) })
+    }
+
+    /// A reserved buffer's tiles (None: a buffer in a heap).
+    pub(crate) fn sparse(&self) -> Option<&Sparse> {
+        self.sparse.as_ref()
     }
 
     /// A buffer of `width` bytes in memory of its own of kind `place`, zeroed: a committed resource's.
@@ -309,7 +439,8 @@ impl Buffer {
     /// The processor address of the buffer's first byte (its heap's mapping, made at the
     /// first ask, plus its offset).
     pub(crate) fn address(&self) -> Result<usize> {
-        Ok(self.memory.address()? + self.offset as usize)
+        let Some(memory) = &self.memory else { return Err(Error::new(E_INVALIDARG, "a reserved buffer has no memory of its own for the processor to reach")) };
+        Ok(memory.address()? + self.offset as usize)
     }
 
     pub(crate) fn gpu(&self) -> u64 {
@@ -328,6 +459,9 @@ impl Drop for Buffer {
         if self.gpu != 0 {
             let mut a = addresses().write().unwrap_or_else(|e| e.into_inner());
             if let Some(list) = a.get_mut(&self.gpu) {
+                if let Some(b) = list.iter().find(|b| b.1 == self.buffer) {
+                    gone(self.gpu, b.0);
+                }
                 list.retain(|b| b.1 != self.buffer);
                 if list.is_empty() {
                     a.remove(&self.gpu);
@@ -336,18 +470,59 @@ impl Drop for Buffer {
         }
         // Its views go with it (`crate::views`), then the buffer, before its memory can (the
         // field after it holds the memory).
-        crate::views::forget_buffer(&self.memory.card, self.buffer);
-        unsafe { self.memory.card.device.destroy_buffer(self.buffer, None) };
+        crate::views::forget_buffer(&self.card, self.buffer);
+        unsafe { self.card.device.destroy_buffer(self.buffer, None) };
     }
 }
 
 /// Every live buffer with a card address, by its first address: (one past its last byte, the
 /// buffer). Buffers placed over the same bytes share an address, so a start may hold several.
 /// Each with its memory and its offset there (for `bytes_at`).
-type Placed = (u64, raw::Buffer, std::sync::Weak<HeapMemory>, u64);
+pub(crate) type Placed = (u64, raw::Buffer, std::sync::Weak<HeapMemory>, u64);
 fn addresses() -> &'static std::sync::RwLock<std::collections::BTreeMap<u64, Vec<Placed>>> {
     static A: OnceLock<std::sync::RwLock<std::collections::BTreeMap<u64, Vec<Placed>>>> = OnceLock::new();
     A.get_or_init(Default::default)
+}
+
+/// The card address ranges of the buffers given back most recently (at most `GONE` of them),
+/// each with when: what a card fault at an address no live buffer holds is matched against.
+const GONE: usize = 1 << 16;
+fn gone_list() -> &'static Mutex<std::collections::VecDeque<(u64, u64, std::time::Instant)>> {
+    static G: OnceLock<Mutex<std::collections::VecDeque<(u64, u64, std::time::Instant)>>> = OnceLock::new();
+    G.get_or_init(Default::default)
+}
+fn gone(start: u64, end: u64) {
+    let mut g = gone_list().lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() == GONE {
+        g.pop_front();
+    }
+    g.push_back((start, end, std::time::Instant::now()));
+}
+
+/// What holds a card address, in words, for a fault report: the live buffers over it, else
+/// the nearest live buffers on either side and the buffers given back most recently that held it.
+pub(crate) fn holder_of(address: u64) -> String {
+    let a = addresses().read().unwrap_or_else(|e| e.into_inner());
+    let g = gone_list().lock().unwrap_or_else(|e| e.into_inner());
+    holder_in(address, &a, &g)
+}
+
+/// `holder_of` over the live buffers `a` and those given back `g`.
+pub(crate) fn holder_in(address: u64, a: &std::collections::BTreeMap<u64, Vec<Placed>>, g: &std::collections::VecDeque<(u64, u64, std::time::Instant)>) -> String {
+    let over: Vec<String> = a.range(..=address).rev().flat_map(|(&start, list)| list.iter().filter(|b| b.0 > address).map(move |b| format!("{start:#x}..{:#x} ({} bytes, the address at +{:#x})", b.0, b.0 - start, address - start))).take(4).collect();
+    if !over.is_empty() {
+        return format!("{address:#x} is in the live buffer(s) {}", over.join(", "));
+    }
+    let below = a.range(..=address).next_back().and_then(|(&start, list)| list.iter().map(|b| b.0).max().map(|end| format!("{start:#x}..{end:#x}, the address {:#x} bytes past its end", address - end)));
+    let above = a.range(address + 1..).next().map(|(&start, _)| format!("from {start:#x}, {:#x} bytes above", start - address));
+    let freed: Vec<String> = g.iter().rev().filter(|(s, e, _)| (*s..*e).contains(&address)).take(4).map(|(s, e, at)| format!("{s:#x}..{e:#x} given back {:.3} s ago", at.elapsed().as_secs_f64())).collect();
+    format!(
+        "{address:#x} is in no live buffer (nearest below: {}; nearest above: {}); of the last {} buffers given back, {}",
+        below.unwrap_or_else(|| "none".into()),
+        above.unwrap_or_else(|| "none".into()),
+        g.len(),
+        if freed.is_empty() { "none held it".to_string() } else { format!("these held it: {}", freed.join(", ")) }
+    )
 }
 
 /// Diagnostics (`ONYX_FACADE_TRACE`): up to `n` bytes at a card address as the processor sees
@@ -403,7 +578,11 @@ pub(crate) fn buffer_needs(card: &vk::Card, width: u64) -> Result<(u64, u64)> {
 /// mutable format, with the castable formats as its list of view formats); a depth picture
 /// is never so, as Vulkan views one in its own format only.
 pub(crate) struct Texture {
-    memory: Arc<HeapMemory>,
+    card: Arc<vk::Card>,
+    /// The heap's memory (None: a reserved texture, `sparse`). Held for the picture's life.
+    #[allow(dead_code)]
+    memory: Option<Arc<HeapMemory>>,
+    sparse: Option<Sparse>,
     image: raw::Image,
     format: raw::Format,
     aspects: raw::ImageAspectFlags,
@@ -424,6 +603,11 @@ impl Texture {
     /// format not in the table, or a picture the card does not make (its format with these
     /// uses, its size, its sample count).
     fn picture(card: &vk::Card, desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, castable: &[crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT]) -> Result<(raw::Image, raw::Format, bool, bool)> {
+        Self::picture_of(card, desc, castable, false)
+    }
+
+    /// `picture`, of a sparse picture (memory bound block by block) when `sparse`.
+    fn picture_of(card: &vk::Card, desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, castable: &[crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT], sparse: bool) -> Result<(raw::Image, raw::Format, bool, bool)> {
         use crate::Win32::Graphics::Direct3D12::*;
         use raw::ImageUsageFlags as U;
         let no = |why: String| Error::new(E_INVALIDARG, why);
@@ -503,6 +687,12 @@ impl Texture {
         if three && d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
             flags |= raw::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
         }
+        if sparse {
+            flags |= raw::ImageCreateFlags::SPARSE_BINDING | raw::ImageCreateFlags::SPARSE_RESIDENCY;
+            if card.sparse_image_format(format, ty, samples, usage).is_empty() {
+                return Err(no(format!("{} makes no sparse picture of {format:?} (DXGI format {}) with uses {usage:?}", card.name(), d.Format.0)));
+            }
+        }
         let extent = raw::Extent3D { width: d.Width as u32, height: d.Height, depth: if three { d.DepthOrArraySize as u32 } else { 1 } };
         let layers = if three { 1 } else { d.DepthOrArraySize as u32 };
         let Some(limits) = card.image_format_properties(format, ty, usage, flags) else {
@@ -566,7 +756,61 @@ impl Texture {
             unsafe { card.device.destroy_image(image, None) };
             return Err(e);
         }
-        Ok(Texture { memory: memory.clone(), image, format, aspects: crate::formats::aspects(format), desc: crate::formats::resolved(desc), started: std::sync::atomic::AtomicU64::new(0), mutable, r64 })
+        Ok(Texture { card: card.clone(), memory: Some(memory.clone()), sparse: None, image, format, aspects: crate::formats::aspects(format), desc: crate::formats::resolved(desc), started: std::sync::atomic::AtomicU64::new(0), mutable, r64 })
+    }
+
+    /// A reserved texture: a sparse picture with no memory until its tiles are mapped
+    /// (UpdateTileMappings). Written for one array slice whose sparse block is one 64 KiB
+    /// tile and whose card layout has no metadata plane; anything else is E_NOTIMPL by name.
+    /// E_INVALIDARG as `placed` for a description the card cannot make.
+    pub(crate) fn reserved(card: &Arc<vk::Card>, desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, castable: &[crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT]) -> Result<Texture> {
+        use crate::Win32::Graphics::Direct3D12::*;
+        if !card.sparse() {
+            return Err(Error::not_yet("a reserved texture on a card that binds no sparse memory"));
+        }
+        let d = crate::formats::resolved(desc);
+        let three = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        if !three && d.DepthOrArraySize != 1 {
+            return Err(Error::not_yet("a reserved texture of more than one array slice"));
+        }
+        if d.SampleDesc.Count != 1 {
+            return Err(Error::not_yet("a reserved multisampled texture"));
+        }
+        let (image, format, mutable, r64) = Self::picture_of(card, desc, castable, true)?;
+        let aspects = crate::formats::aspects(format);
+        let made = (|| {
+            let (needs, sparse) = card.sparse_image_needs(image);
+            if sparse.iter().any(|r| r.format_properties.aspect_mask.contains(raw::ImageAspectFlags::METADATA)) {
+                return Err(Error::not_yet("a reserved texture whose card layout has a metadata plane"));
+            }
+            let Some(r) = sparse.iter().find(|r| r.format_properties.aspect_mask.intersects(aspects)) else {
+                return Err(Error::new(E_INVALIDARG, format!("the card gives no sparse layout of the picture's planes {aspects:?}")));
+            };
+            if sparse.len() != 1 {
+                return Err(Error::not_yet("a reserved texture of more than one plane"));
+            }
+            if r.format_properties.flags.contains(raw::SparseImageFormatFlags::NONSTANDARD_BLOCK_SIZE) {
+                return Err(Error::not_yet("a reserved texture whose sparse block is not the standard one"));
+            }
+            let info = crate::formats::info(d.Format).expect("a picture's format is in the table");
+            let g = r.format_properties.image_granularity;
+            let extent = (d.Width as u32, d.Height, if three { d.DepthOrArraySize as u32 } else { 1 });
+            let tiling = crate::tiles::Tiling::of_texture(extent, d.MipLevels as u32, (g.width, g.height, g.depth), info.block, info.bytes, r.image_mip_tail_first_lod, r.image_mip_tail_size, r.image_mip_tail_offset).map_err(|e| Error::new(E_INVALIDARG, e))?;
+            Sparse::new(tiling, needs)
+        })();
+        let sparse = match made {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe { card.device.destroy_image(image, None) };
+                return Err(e);
+            }
+        };
+        Ok(Texture { card: card.clone(), memory: None, sparse: Some(sparse), image, format, aspects, desc: d, started: std::sync::atomic::AtomicU64::new(0), mutable, r64 })
+    }
+
+    /// A reserved texture's tiles (None: a texture in a heap).
+    pub(crate) fn sparse(&self) -> Option<&Sparse> {
+        self.sparse.as_ref()
     }
 
     /// The described texture in memory of its own of kind `place`: a committed resource's.
@@ -630,7 +874,7 @@ impl Drop for Texture {
         // Its first layout's submission, if one is on its way, is done before the picture
         // goes; and one not yet recorded is taken off the list.
         crate::work::forget(self.image, self.started.load(std::sync::atomic::Ordering::Acquire));
-        crate::views::forget_image(&self.memory.card, self.image);
-        unsafe { self.memory.card.device.destroy_image(self.image, None) };
+        crate::views::forget_image(&self.card, self.image);
+        unsafe { self.card.device.destroy_image(self.image, None) };
     }
 }

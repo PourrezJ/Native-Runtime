@@ -11,6 +11,38 @@ fn the_card_is_chosen_by_name_or_by_its_own_memory() {
     assert_eq!(choose(&[], None), None);
 }
 
+#[test]
+fn a_present_mode_is_taken_as_the_sync_interval_asks_or_as_chosen_by_name_and_refused_by_name() {
+    use vk::PresentModeKHR as M;
+    let all = [M::FIFO, M::FIFO_RELAXED, M::MAILBOX, M::IMMEDIATE];
+    // As the sync interval asks: FIFO to wait for the refresh; else IMMEDIATE, MAILBOX, FIFO in turn.
+    assert_eq!(Pacing::Interval { wait: true }.mode(&all), Ok(M::FIFO));
+    assert_eq!(Pacing::Interval { wait: false }.mode(&all), Ok(M::IMMEDIATE));
+    assert_eq!(Pacing::Interval { wait: false }.mode(&[M::FIFO, M::MAILBOX]), Ok(M::MAILBOX));
+    assert_eq!(Pacing::Interval { wait: false }.mode(&[M::FIFO]), Ok(M::FIFO));
+    // Chosen: exactly that mode, whatever the interval would take, or refused naming both sides.
+    assert_eq!(Pacing::Chosen(M::MAILBOX).mode(&all), Ok(M::MAILBOX));
+    assert_eq!(Pacing::Chosen(M::FIFO_RELAXED).mode(&all), Ok(M::FIFO_RELAXED));
+    assert_eq!(Pacing::Chosen(M::IMMEDIATE).mode(&[M::FIFO, M::MAILBOX]), Err("vk: the surface does not offer the present mode immediate (it offers fifo, mailbox)".to_string()));
+    // Names, both ways; a name that is none is refused with the list of those that are.
+    assert_eq!(["immediate", "mailbox", "fifo", "fifo-relaxed"].map(|n| mode_named(n).unwrap()), [M::IMMEDIATE, M::MAILBOX, M::FIFO, M::FIFO_RELAXED]);
+    assert_eq!(mode_named("vsync"), Err("vk: no present mode is named \"vsync\" (the names are immediate, mailbox, fifo, fifo-relaxed)".to_string()));
+    assert_eq!(mode_named("Immediate").is_err(), true, "names are Vulkan's, in lower case");
+    assert_eq!((mode_name(M::FIFO_RELAXED), mode_name(M::SHARED_DEMAND_REFRESH)), ("fifo-relaxed".to_string(), "SHARED_DEMAND_REFRESH".to_string()));
+}
+
+#[test]
+fn a_device_fault_report_is_said_in_words() {
+    let at = |t, a, p| vk::DeviceFaultAddressInfoEXT { address_type: t, reported_address: a, address_precision: p };
+    let mut v = vk::DeviceFaultVendorInfoEXT { vendor_fault_code: 0x31, vendor_fault_data: 0x4, ..Default::default() };
+    v.description[..4].copy_from_slice(&[b'u' as i8, b't' as i8, b'c' as i8, b'l' as i8]);
+    assert_eq!(fault_said("", &[], &[]), "no description");
+    assert_eq!(
+        fault_said("page fault", &[at(vk::DeviceFaultAddressTypeEXT::READ_INVALID, 0x1234_5678, 0x1000), at(vk::DeviceFaultAddressTypeEXT::INSTRUCTION_POINTER_FAULT, 0x8000_0040, 1)], &[v]),
+        "page fault; a read of an invalid address at 0x12345678 (in 0x12345000..0x12346000); an instruction pointer (fault) at 0x80000040 (in 0x80000040..0x80000041); vendor fault 0x31 data 0x4 (utcl)"
+    );
+}
+
 fn buffer(card: &Card, size: u64, usage: vk::BufferUsageFlags) -> (vk::Buffer, vk::MemoryRequirements) {
     let b = unsafe { card.device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None) }.unwrap();
     (b, unsafe { card.device.get_buffer_memory_requirements(b) })
@@ -501,4 +533,43 @@ fn the_cards_clock_is_read_with_the_monotonic_clock_or_the_reason_given() {
             println!("skipped: {e}");
         }
     }
+}
+
+#[test]
+fn an_address_is_named_by_the_range_bound_over_it_or_the_ranges_unbound_that_held_it() {
+    let mut r = bindings::Record::default();
+    r.note(true, vk::ObjectType::DESCRIPTOR_POOL, 0x11, 0xffff_8000_0000_1000, 0x1000);
+    r.note(true, vk::ObjectType::BUFFER, 0x22, 0x8000_0000_4000, 0x2000);
+    r.note(false, vk::ObjectType::BUFFER, 0x22, 0x8000_0000_4000, 0x2000);
+    // Compared on the low 48 bits: a sign-extended report and a plain fault address meet.
+    let s = r.holder(0x8000_0000_1800);
+    assert!(s.starts_with("0x800000001800 is in the bound range of DESCRIPTOR_POOL 0x11 at 0x800000001000..0x800000002000 (+0x800, bound "), "{s}");
+    let s = r.holder(0x8000_0000_5000);
+    assert!(s.starts_with("0x800000005000 is in no bound range (nearest below: DESCRIPTOR_POOL 0x11 at 0x800000001000..0x800000002000 (0x1000 bytes), the address 0x3000 past its end; nearest above: none); of the last 1 unbound, these held it: BUFFER 0x22 at 0x800000004000..0x800000006000 unbound "), "{s}");
+    assert_eq!((r.binds, r.unbinds), (2, 1));
+    assert_eq!(bindings::readings(0x80_01f8_2000), vec![("as reported", 0x80_01f8_2000), ("with bits 39..36 as 47..44", 0x8000_01f8_2000), ("shifted up eight bits", 0x8001_f820_0000)]);
+    assert_eq!(bindings::readings(0xffff_8001_0000_1000), vec![("as reported", 0x8001_0000_1000)]);
+    assert_eq!((bindings::top_nibble_moved(0x80_01f8_2000), bindings::top_nibble_moved(0x8000_01f8_2000), bindings::top_nibble_moved(0x1234)), (0x8000_01f8_2000, 0x8000_01f8_2000, 0x1234));
+    assert!(r.holder(0x10).ends_with("of the last 1 unbound, none held it"));
+}
+
+#[test]
+fn the_driver_reports_the_card_addresses_it_binds_where_it_can() {
+    let card = Card::open().unwrap();
+    let (b, _) = buffer(&card, 1 << 16, vk::BufferUsageFlags::STORAGE_BUFFER);
+    let memory = card.allocate(card_requirements(&card, b), 1 << 16, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap();
+    unsafe { card.device.bind_buffer_memory(b, memory, 0) }.unwrap();
+    match bindings::counts() {
+        // A card with the report: its memory's range among the bound ones.
+        Some((binds, _)) => assert!(binds > 0),
+        None => println!("{} reports no address bindings (VK_EXT_device_address_binding_report)", card.name()),
+    }
+    unsafe {
+        card.device.destroy_buffer(b, None);
+        card.device.free_memory(memory, None);
+    }
+}
+
+fn card_requirements(card: &Card, b: vk::Buffer) -> vk::MemoryRequirements {
+    unsafe { card.device.get_buffer_memory_requirements(b) }
 }

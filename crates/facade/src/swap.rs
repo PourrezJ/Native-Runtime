@@ -18,6 +18,12 @@
 //! - sync interval 0 asks Vulkan to show without waiting for the refresh (IMMEDIATE, else
 //!   MAILBOX; FIFO when the surface has neither); any other interval is FIFO, one refresh a
 //!   present (intervals above 1 are not written: they show as 1);
+//! - `ONYX_PRESENT=immediate|mailbox|fifo|fifo-relaxed` sets the present mode of every chain
+//!   instead, whatever the interval asks: for a display that paces FIFO at other than its
+//!   refresh (an X server with no output on paces it at 1 Hz), or to measure frames unpaced.
+//!   A surface that does not offer the mode refuses the chain, by the mode's name; a value
+//!   that is no mode's name refuses every chain. Each chain made says its mode, why, and the
+//!   modes the surface offers;
 //! - a surface that has changed (the window resized) has its Vulkan chain made anew at the
 //!   next present; the DXGI buffers keep their size.
 //! The back buffer's index is DXGI's own count: presents so far, modulo the buffers.
@@ -65,8 +71,8 @@ struct Shown {
     source: (u32, u32),
     capture: bool,
     captured: Option<Captured>,
-    /// Whether the chain was last made for showing without waiting for the refresh.
-    asked_immediate: bool,
+    /// The pacing the chain was last made for.
+    asked: vk::Pacing,
 }
 
 pub(crate) struct Chain {
@@ -77,6 +83,32 @@ pub(crate) struct Chain {
     shown: Arc<Mutex<Shown>>,
     /// The frame-latency event (a handle of `win`'s table); 0 when the chain was not made with one.
     waitable: isize,
+}
+
+/// `ONYX_PRESENT`'s value read: the present mode it names, none when unset, or why it is none.
+pub(crate) fn chosen_mode(value: Option<&str>) -> std::result::Result<Option<raw::PresentModeKHR>, String> {
+    value.map(|v| vk::mode_named(v).map_err(|e| format!("ONYX_PRESENT: {e}"))).transpose()
+}
+
+/// The process's `ONYX_PRESENT`, read once.
+fn chosen() -> &'static std::result::Result<Option<raw::PresentModeKHR>, String> {
+    static CHOSEN: std::sync::OnceLock<std::result::Result<Option<raw::PresentModeKHR>, String>> = std::sync::OnceLock::new();
+    CHOSEN.get_or_init(|| chosen_mode(std::env::var("ONYX_PRESENT").ok().as_deref()))
+}
+
+/// How a present of `sync_interval` is paced: in the chosen mode when there is one, else as
+/// the interval asks.
+pub(crate) fn pacing_of(chosen: Option<raw::PresentModeKHR>, sync_interval: u32) -> vk::Pacing {
+    chosen.map_or(vk::Pacing::Interval { wait: sync_interval != 0 }, vk::Pacing::Chosen)
+}
+
+/// The line a chain made says: its size, format, mode and why, and the surface's modes.
+pub(crate) fn made_line(c: &vk::Chain, pacing: vk::Pacing) -> String {
+    let why = match pacing {
+        vk::Pacing::Chosen(_) => "as ONYX_PRESENT chose".to_string(),
+        vk::Pacing::Interval { wait } => format!("as a sync interval of {} asks", if wait { "1 or more" } else { "0" }),
+    };
+    format!("facade: a swap chain of {}x{} {:?} shows in present mode {} ({why}); the surface offers {}", c.extent.width, c.extent.height, c.format, vk::mode_name(c.mode), vk::modes_named(&c.offered))
 }
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -107,18 +139,25 @@ impl Chain {
             return Err(Error::new(E_INVALIDARG, format!("CreateSwapChainForHwnd: not a swap chain DXGI's flip model makes: {desc:?}")));
         }
         let unsupported = |e: String| Error::new(crate::card::DXGI_ERROR_UNSUPPORTED, e);
+        let chosen = match chosen() {
+            Ok(c) => *c,
+            Err(e) => return Err(Error::new(E_INVALIDARG, format!("CreateSwapChainForHwnd: {e}"))),
+        };
+        // Made for a sync interval of 1 (or the chosen mode); a present asking otherwise makes it anew.
+        let pacing = pacing_of(chosen, 1);
         let surface = unsafe { card.xlib_surface(display, window) }.map_err(unsupported)?;
         let d = &card.device;
         // Everything Vulkan the chain needs; on a failure what was made is given back.
         let made = (|| unsafe {
-            let chain = card.chain(surface, (desc.Width, desc.Height), float, false, None)?;
+            let chain = card.chain(surface, (desc.Width, desc.Height), float, pacing, None)?;
+            eprintln!("{}", made_line(&chain, pacing));
             let fail = |what: &str, e: raw::Result| format!("vk: {what}: {e:?}");
             let acquired = d.create_semaphore(&raw::SemaphoreCreateInfo::default(), None).map_err(|e| fail("a semaphore", e))?;
             let copied = d.create_semaphore(&raw::SemaphoreCreateInfo::default(), None).map_err(|e| fail("a semaphore", e))?;
             let done = d.create_fence(&raw::FenceCreateInfo::default(), None).map_err(|e| fail("a fence", e))?;
             let pool = d.create_command_pool(&raw::CommandPoolCreateInfo::default().queue_family_index(card.family).flags(raw::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| fail("a command pool", e))?;
             let list = d.allocate_command_buffers(&raw::CommandBufferAllocateInfo::default().command_pool(pool).level(raw::CommandBufferLevel::PRIMARY).command_buffer_count(1)).map_err(|e| fail("a command buffer", e))?[0];
-            Ok::<_, String>(Shown { surface, chain: Some(chain), stale: false, acquired, copied, pool, list, done, pending: false, presents: 0, source: (desc.Width, desc.Height), capture: false, captured: None, asked_immediate: false })
+            Ok::<_, String>(Shown { surface, chain: Some(chain), stale: false, acquired, copied, pool, list, done, pending: false, presents: 0, source: (desc.Width, desc.Height), capture: false, captured: None, asked: pacing })
         })();
         let shown = match made {
             Ok(s) => s,
@@ -183,6 +222,11 @@ impl Chain {
     pub(crate) fn captured(&self) -> Option<Captured> {
         locked(&self.shown).captured.take()
     }
+    /// The present mode of the Vulkan chain, and those its surface offers.
+    #[cfg(test)]
+    pub(crate) fn mode(&self) -> Option<(raw::PresentModeKHR, Vec<raw::PresentModeKHR>)> {
+        locked(&self.shown).chain.as_ref().map(|c| (c.mode, c.offered.clone()))
+    }
 
     /// Present: the current buffer's shown part onto the window's next picture, handed to the
     /// system; on the queue's thread, after the queue's earlier calls, and waited for.
@@ -194,7 +238,9 @@ impl Chain {
         let buffer = self.buffers[index as usize].clone();
         let answer = self.queue.queue().and_then(|q| {
             q.call(move || {
-                let r = unsafe { show(&card, &mut locked(&shown), &desc, &buffer, sync_interval == 0) };
+                // (`chosen` was read when the chain was made: it is set here.)
+                let pacing = pacing_of(chosen().clone().ok().flatten(), sync_interval);
+                let r = unsafe { show(&card, &mut locked(&shown), &desc, &buffer, pacing) };
                 if waitable != 0 {
                     unsafe { win::files::SetEvent(waitable) };
                 }
@@ -217,7 +263,7 @@ const WHOLE: raw::ImageSubresourceRange = raw::ImageSubresourceRange { aspect_ma
 const FIRST: raw::ImageSubresourceLayers = raw::ImageSubresourceLayers { aspect_mask: raw::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
 
 /// One present's work on the queue's thread.
-unsafe fn show(card: &Arc<vk::Card>, s: &mut Shown, desc: &DXGI_SWAP_CHAIN_DESC1, buffer: &ID3D12Resource, immediate: bool) -> std::result::Result<(), String> {
+unsafe fn show(card: &Arc<vk::Card>, s: &mut Shown, desc: &DXGI_SWAP_CHAIN_DESC1, buffer: &ID3D12Resource, pacing: vk::Pacing) -> std::result::Result<(), String> {
     let engine = crate::work::engine().map_err(|e| e.message())?;
     let d = &card.device;
     let fail = |what: &str, e: raw::Result| format!("vk: {what}: {e:?}");
@@ -234,19 +280,21 @@ unsafe fn show(card: &Arc<vk::Card>, s: &mut Shown, desc: &DXGI_SWAP_CHAIN_DESC1
             s.pending = false;
         }
         // Vulkan's next picture; a chain that no longer fits its surface, or was made for the
-        // other order than is asked now, is made anew first.
+        // other pacing than is asked now, is made anew first.
         let mut tries = 0;
         let (index, target) = loop {
-            if s.stale || s.chain.is_none() || s.asked_immediate != immediate {
+            if s.stale || s.chain.is_none() || s.asked != pacing {
                 engine.settle();
                 let old = s.chain.take();
-                let new = card.chain(s.surface, (desc.Width, desc.Height), desc.Format.0 == 10, immediate, old.as_ref());
+                let new = card.chain(s.surface, (desc.Width, desc.Height), desc.Format.0 == 10, pacing, old.as_ref());
                 if let Some(o) = &old {
                     card.destroy_chain(o);
                 }
-                s.chain = Some(new?);
+                let new = new?;
+                eprintln!("{}", made_line(&new, pacing));
+                s.chain = Some(new);
                 s.stale = false;
-                s.asked_immediate = immediate;
+                s.asked = pacing;
             }
             let chain = s.chain.as_ref().expect("made above");
             match card.acquire(chain, s.acquired)? {
