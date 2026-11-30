@@ -114,6 +114,16 @@ pub(crate) unsafe extern "win64" fn execute(this: *mut c_void, sig: *mut c_void,
     if !args.is_null() {
         let va = crate::pre(args).at.load(std::sync::atomic::Ordering::Relaxed).wrapping_add(args_off);
         mem::card_wants(va as usize, (_stride as usize).max(4) * max.max(1) as usize, mem::CardWants::Args);
+        // Diag: the regions the records lie in, one call in 1,024 looked at, each region named once.
+        if CALLS.get() % 1024 == 0 {
+            static SEEN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+            let what = mem::region_at(va as usize).map_or("no region", |r| r.what);
+            let mut s = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.contains(&what) {
+                s.push(what);
+                host::log!("gfx: indirect argument records seen in: {what} (at {va:#x}; {})", mem::describe(va as usize));
+            }
+        }
     }
     let (a, a_off, _) = crate::part_at(args, args_off);
     let (c, c_off, _) = if count.is_null() { (std::ptr::null_mut(), 0, 0) } else { crate::part_at(count, count_off) };
