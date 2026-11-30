@@ -54,8 +54,14 @@ pub(crate) const LINE: u64 = 0x1_0000;
 /// The process's card, opened at the first ask (`ONYX_VK_CARD` picks it, see `vk`); the
 /// reason when there is none to open, the same at every ask.
 pub(crate) fn shared() -> std::result::Result<Arc<vk::Card>, String> {
+    shared_ref().cloned()
+}
+
+/// `shared`, borrowed: no reference taken (where every game thread asks at each view it makes,
+/// the one count they all wrote).
+pub(crate) fn shared_ref() -> std::result::Result<&'static Arc<vk::Card>, String> {
     static CARD: OnceLock<std::result::Result<Arc<vk::Card>, String>> = OnceLock::new();
-    CARD.get_or_init(|| vk::Card::open().map(Arc::new)).clone()
+    CARD.get_or_init(|| vk::Card::open().map(Arc::new)).as_ref().map_err(Clone::clone)
 }
 
 /// A Vulkan failure as Direct3D says it: out of memory by its name, anything else E_FAIL, with

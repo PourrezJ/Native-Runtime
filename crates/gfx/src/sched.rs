@@ -104,6 +104,7 @@ pub(crate) fn cpu_cells() {
         let v = bytes(at);
         if v > unsafe { c.fence.GetCompletedValue() } && v != u64::MAX {
             CPU_SIGNALS.hit();
+            host::timeline::mark("gate", at as u64, v);
             if let Err(e) = unsafe { c.fence.Signal(v) } {
                 host::log!("gfx: signalling the cell at {at:#x} with {v} failed: {e}");
             }
@@ -116,6 +117,7 @@ pub(crate) fn cpu_cells() {
 /// hand-back names it): the processor's write has landed.
 pub(crate) unsafe extern "win64" fn gate_written(_ret: usize, _a: usize, _b: usize, _c: usize, _d: usize) {
     GATE_HOOKS.hit();
+    host::timeline::mark("gatehook", 0, 0);
     cpu_cells();
 }
 
@@ -475,10 +477,12 @@ fn wait_cell(q: *mut c_void, queue: &ID3D12CommandQueue, at: usize, value: u64) 
         Some((c.fence.clone(), c.gpu))
     });
     let Some(Some((fence, gpu))) = fence else {
+        host::timeline::mark("cellpass", at as u64, value);
         PASSED.hit();
         return;
     };
     QUEUE_WAITS.hit();
+    host::timeline::mark(if gpu { "cellwait:card" } else { "cellwait:cpu" }, at as u64, value);
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if crate::first(&N, 32) {
         host::log!("gfx: queue {} waits for cell {at:#x} >= {value} (reads {}; {})", crate::object_name(crate::real_of(q)), bytes(at), if gpu { "a list writes it" } else { "the processor writes it: it opens at its writer hook or the game's next submit or signal" });
@@ -500,6 +504,7 @@ fn signal_cell(q: *mut c_void, queue: &ID3D12CommandQueue, at: usize, value: u64
     });
     let Some(fence) = fence else { return };
     CELL_SIGNALS.hit();
+    host::timeline::mark("cellsig", at as u64, value);
     if let Err(e) = unsafe { queue.Signal(&fence, value) } {
         host::log!("gfx: a queue signal of the cell at {at:#x} failed: {e}");
     }

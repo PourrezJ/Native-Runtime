@@ -205,6 +205,7 @@ pub(crate) fn totals() {
 
 /// One present the player sees.
 pub fn present() {
+    crate::timeline::mark("presented", PRESENTS.load(Ordering::Relaxed) + 1, 0);
     if PRESENTS.load(Ordering::Relaxed) == 0 {
         boot("first present returned (our Present to Windows)");
         totals();
@@ -283,17 +284,80 @@ fn slot(name: &'static str, left_out: bool) -> Option<usize> {
 /// A named count for this frame (`n` more of `name`): totalled on the per-second line and in
 /// the scorecard. `left_out` marks work the console does that this frame did not (a draw or
 /// dispatch skipped): any of it fails the completeness row (PLAN 17.1).
+///
+/// A count that is not `left_out` is added on the calling thread first, and to the shared counts
+/// every `LOCAL_CALLS` calls of the thread, at its first call in a new second, and when it ends:
+/// every game thread counted here at each view and bind, and the shared counts were lines they
+/// all wrote (runs t-samp1, t-samp2). So a second's line may show up to `LOCAL_CALLS` of a
+/// thread's counts a second late. Work left out is counted at once (the frame's label reads it).
 pub fn count(name: &'static str, n: u64, left_out: bool) {
     if n == 0 {
         return;
     }
-    if let Some(i) = slot(name, left_out) {
+    let Some(i) = slot(name, left_out) else {
+        if left_out {
+            LEFT_OUT.fetch_add(n, Ordering::Relaxed);
+        }
+        return;
+    };
+    if left_out {
+        NAMED[i].0.fetch_add(n, Ordering::Relaxed);
+        NAMED[i].1.fetch_add(n, Ordering::Relaxed);
+        LEFT_OUT.fetch_add(n, Ordering::Relaxed);
+        return;
+    }
+    let local = LOCAL.try_with(|l| l.borrow_mut().add(i, n));
+    if local.is_err() {
         NAMED[i].0.fetch_add(n, Ordering::Relaxed);
         NAMED[i].1.fetch_add(n, Ordering::Relaxed);
     }
-    if left_out {
-        LEFT_OUT.fetch_add(n, Ordering::Relaxed);
+}
+
+/// Calls of a thread's counts between two additions to the shared counts (`count`).
+const LOCAL_CALLS: u32 = 512;
+/// The second the per-second line is at (the meter's thread moves it before it reads the counts).
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// A thread's counts not yet added to the shared ones (`count`).
+#[derive(Default)]
+struct Local {
+    by: Vec<u64>,
+    dirty: Vec<u16>,
+    calls: u32,
+    epoch: u64,
+}
+impl Local {
+    fn add(&mut self, i: usize, n: u64) {
+        if self.by.is_empty() {
+            self.by = vec![0; NAMES_MOST];
+        }
+        if self.by[i] == 0 {
+            self.dirty.push(i as u16);
+        }
+        self.by[i] += n;
+        self.calls += 1;
+        let e = EPOCH.load(Ordering::Relaxed);
+        if self.calls >= LOCAL_CALLS || e != self.epoch {
+            self.epoch = e;
+            self.flush();
+        }
     }
+    fn flush(&mut self) {
+        for i in self.dirty.drain(..) {
+            let n = std::mem::take(&mut self.by[i as usize]);
+            NAMED[i as usize].0.fetch_add(n, Ordering::Relaxed);
+            NAMED[i as usize].1.fetch_add(n, Ordering::Relaxed);
+        }
+        self.calls = 0;
+    }
+}
+impl Drop for Local {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+thread_local! {
+    static LOCAL: std::cell::RefCell<Local> = std::cell::RefCell::new(Local::default());
 }
 
 /// Named levels: (name, latest, maximum).
@@ -406,6 +470,7 @@ pub(crate) fn start() {
                 crate::stop_counts();
                 crate::exit(0);
             }
+            EPOCH.fetch_add(1, Ordering::Relaxed);
             let line = {
                 let mut g = meter();
                 let Some(m) = g.as_mut() else { return };

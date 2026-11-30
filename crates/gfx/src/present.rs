@@ -158,6 +158,7 @@ struct Plane {
 /// Queue slot 32: (plane count, planes, parameters).
 pub(crate) unsafe extern "win64" fn present(queue: *mut c_void, n: u32, planes: *const u8, _params: *const c_void) -> HRESULT {
     let _ours = crate::ours_at(109, "present");
+    host::timeline::mark("present", queue as u64, n as u64);
     if n == 0 {
         EMPTY_PRESENTS.hit();
         return S_OK;
@@ -200,6 +201,7 @@ pub(crate) unsafe extern "win64" fn present(queue: *mut c_void, n: u32, planes: 
 static DEFERRED_PRESENTS: host::Counter = host::Counter::new("gfx: presents kept in order behind a held submit (on the queue worker)");
 
 fn present_now(queue: *mut c_void, surface: *mut c_void, rect: RECT, k: u64) -> HRESULT {
+    host::timeline::mark("present:now", queue as u64, k);
     crate::census_presented(surface);
     let res = unsafe { typed::<ID3D12Resource>(surface) };
     let desc = unsafe { res.GetDesc() };

@@ -161,8 +161,11 @@ fn hold<R>(call: usize, objects: &[usize], timeout: u32, f: impl FnOnce() -> R, 
         s.timeout.store(timeout, Relaxed);
         s.reported.store(false, Relaxed);
         s.start.store(now_ms(), Relaxed);
+        let first = objects.first().copied().unwrap_or(0) as u64;
+        crate::timeline::mark("wait<", first, timeout as u64);
         let t = Instant::now();
         let r = f();
+        crate::timeline::mark("wait>", first, objects.len() as u64);
         if totals_on() {
             let us = t.elapsed().as_micros() as u64;
             let at = caller();
@@ -247,6 +250,7 @@ pub fn fence_signalled(fence: usize, value: u64) {
 
 /// A release of `h` by the calling thread, counted (ONYX_WAIT_TOTALS=1).
 fn set_by(h: isize) {
+    crate::timeline::mark("set", h as u64, 0);
     if !totals_on() {
         return;
     }

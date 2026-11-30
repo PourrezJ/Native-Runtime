@@ -976,6 +976,21 @@ static DIRECT_QUEUE: AtomicPtr<Obj> = AtomicPtr::new(std::ptr::null_mut());
 pub fn device() -> Option<ID3D12Device> {
     REAL_DEVICE.get().cloned()
 }
+/// A count of a path every game thread takes at a high rate, added a few at a time by each
+/// thread (`host::Counter::hit_soon`); exact in the tests, which compare counts.
+pub(crate) fn soon(c: &'static host::Counter) {
+    if cfg!(test) {
+        c.hit();
+    } else {
+        c.hit_soon();
+    }
+}
+
+/// The real device, borrowed: no reference taken (a path every game thread takes at a high
+/// rate, where each taken reference is a write of the one count they all share).
+pub(crate) fn device_ref() -> Option<&'static ID3D12Device> {
+    REAL_DEVICE.get()
+}
 /// The real direct queue: the first direct queue the game made.
 pub fn direct_queue() -> Option<ID3D12CommandQueue> {
     let p = DIRECT_QUEUE.load(Acquire);
@@ -2159,7 +2174,7 @@ unsafe extern "win64" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u3
             host::stop!("gfx: a constant buffer over 64 KiB with real constant buffers on (a null view)", return viewcache::cbv(&dev, std::ptr::null_mut(), 0, 0, h));
         }
         if home.gpu != 0 && home.gpu % 256 == 0 {
-            REAL_CBVS.hit();
+            crate::soon(&REAL_CBVS);
             return viewcache::cbv(&dev, home.resource.as_raw(), home.gpu, bytes, h);
         }
         off_256("a constant-buffer view", addr, home.gpu, &CBVS_OFF256);
@@ -2171,12 +2186,12 @@ unsafe extern "win64" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u3
         host::stop!("gfx: a constant buffer off the 4-byte line (a null view)", return viewcache::srv(&dev, std::ptr::null_mut(), Some(&raw(0, 0)), h));
     }
     if rem != 0 {
-        CBVS_OFF16.hit();
+        crate::soon(&CBVS_OFF16);
         if in_heaps(game).is_some() {
             OFF16_IN_HEAPS.hit();
         }
     }
-    CBVS.hit();
+    crate::soon(&CBVS);
     views::set_remainder(game, rem);
     views::set_facts(game, [3, 4, bytes.div_ceil(4), bytes, 0, 0x1688, 1, 0]);
     let d = raw((home.offset - rem as u64) / 4, (rem + bytes).div_ceil(4).max(1));
@@ -2262,7 +2277,7 @@ unsafe extern "win64" fn dev_create_srv(this: *mut c_void, res: *mut c_void, des
                     let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, StructureByteStride: stride, ..b } }, ..*desc };
                     return viewcache::srv(dev, real, Some(&d), h);
                 }
-                ENGINE_RAW_VIEWS.hit();
+                crate::soon(&ENGINE_RAW_VIEWS);
             }
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, pre(res).at.load(Relaxed) + b.FirstElement * elem);
             set_view_remainder(game, rem);
@@ -2350,7 +2365,7 @@ unsafe extern "win64" fn dev_create_uav(this: *mut c_void, res: *mut c_void, cou
                     let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, StructureByteStride: stride, ..b } }, ..*desc };
                     return viewcache::uav(dev, real, std::ptr::null_mut(), Some(&d), h);
                 }
-                ENGINE_RAW_VIEWS.hit();
+                crate::soon(&ENGINE_RAW_VIEWS);
             }
             let (first, n, rem) = raw_span(off, left, b.NumElements as u64 * elem, pre(res).at.load(Relaxed) + b.FirstElement * elem);
             set_view_remainder(game, rem);
@@ -3517,7 +3532,7 @@ fn view_fits(t: &ID3D12Resource, view: i32, uav: bool, addr: u64) -> bool {
 /// (PLAN section 6) becomes a view over the address's home at the home's offset.
 unsafe extern "win64" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOURCE_DESC, view: *const D3D12_SHADER_RESOURCE_VIEW_DESC, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let _ours = crate::ours_at(27, "dev_view_at");
-    VIEWS_AT.hit();
+    crate::soon(&VIEWS_AT);
     let game = h.ptr;
     views::set_remainder(h.ptr, 0);
     views::set_address(game, 0);
@@ -3554,7 +3569,7 @@ unsafe extern "win64" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOUR
                     let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: f, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, StructureByteStride: stride, ..b } }, ..v };
                     return viewcache::srv(dev, home.resource.as_raw(), Some(&d), h);
                 }
-                ENGINE_RAW_VIEWS.hit();
+                crate::soon(&ENGINE_RAW_VIEWS);
             }
             if b.NumElements as u64 * elem > left {
                 cut_note(false, &r, addr + b.FirstElement * elem, b.NumElements as u64 * elem);
@@ -3568,7 +3583,7 @@ unsafe extern "win64" fn dev_view_at(this: *mut c_void, res: *const D3D12_RESOUR
             // keeps one): the view starts m levels in.
             let v = match subchain::first_level(&unsafe { t.GetDesc() }, &r) {
                 Some(m) if m > 0 => {
-                    SUB_CHAIN_VIEWS.hit();
+                    crate::soon(&SUB_CHAIN_VIEWS);
                     subchain::shift(&v, m)
                 }
                 _ => v,
@@ -3643,7 +3658,7 @@ unsafe extern "win64" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOURC
                     let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: f, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, StructureByteStride: stride, ..b } }, ..v };
                     return viewcache::uav(dev, home.resource.as_raw(), std::ptr::null_mut(), Some(&d), h);
                 }
-                ENGINE_RAW_VIEWS.hit();
+                crate::soon(&ENGINE_RAW_VIEWS);
             }
             if b.NumElements as u64 * elem > left {
                 cut_note(true, &r, addr + b.FirstElement * elem, b.NumElements as u64 * elem);
@@ -5316,6 +5331,7 @@ unsafe extern "win64" fn dev_create_command_signature(this: *mut c_void, desc: *
 // exe: X-122
 unsafe extern "win64" fn queue_execute(this: *mut c_void, n: u32, lists: *const *mut c_void, _token: u64, _flags: u32) {
     let _ours = crate::ours_at(42, "queue_execute");
+    host::timeline::mark("exec<", this as u64, n as u64);
     host::frames::submitted();
     let game: Vec<usize> = unsafe { std::slice::from_raw_parts(lists, n as usize) }.iter().map(|&l| l as usize).collect();
     // Measured (gate6q): the game runs one closed list again once a frame without a reset.
@@ -5332,6 +5348,7 @@ unsafe extern "win64" fn queue_execute(this: *mut c_void, n: u32, lists: *const 
     // The processor may have opened a gate since the last call (the frame gate, X-442).
     sched::cpu_cells();
     submit(this as usize, &game);
+    host::timeline::mark("exec>", this as u64, n as u64);
 }
 
 /// The game's lists to the real queue.
@@ -5628,6 +5645,7 @@ fn record_table(t: &mut [usize]) {
 /// fence passed (fence slots 8, 9 and 12: `deliver_all`), so the signal is never held.
 unsafe extern "win64" fn queue_signal(this: *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
     let _ours = crate::ours_at(44, "queue_signal");
+    host::timeline::mark("qsignal", fence as u64, value);
     // The processor may have opened a gate since the last call (the frame gate, X-442).
     sched::cpu_cells();
     unsafe {
@@ -5659,6 +5677,7 @@ unsafe extern "win64" fn queue_timestamp_frequency(this: *mut c_void, out: *mut 
 
 unsafe extern "win64" fn allocator_reset(this: *mut c_void) -> HRESULT {
     let _ours = crate::ours_at(46, "allocator_reset");
+    host::timeline::mark("areset", this as u64, 0);
     host::frames::issuing();
     unsafe {
         let (v, r) = pc::<ID3D12CommandAllocator>(this);
@@ -5734,6 +5753,7 @@ struct Line([u64; 8]);
 
 unsafe extern "win64" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT {
     let _ours = crate::ours_at(50, "fence_signal");
+    host::timeline::mark("fsignal", this as u64, value);
     host::waits::fence_signalled(this as usize, value);
     unsafe {
         if value == u64::MAX {
@@ -5841,6 +5861,7 @@ unsafe extern "win64" fn list_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE
 }
 unsafe extern "win64" fn list_close(this: *mut c_void) -> HRESULT {
     let _ours = crate::ours_at(57, "list_close");
+    host::timeline::mark("close", this as u64, 0);
     cursor_unmoved(this);
     passes::closing(this); // lane I2
     rangewatch::before(this, "our timestamp writes into game memory"); // lane I2 (diag)
@@ -5854,6 +5875,7 @@ unsafe extern "win64" fn list_close(this: *mut c_void) -> HRESULT {
 }
 unsafe extern "win64" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipeline: *mut c_void) -> HRESULT {
     let _ours = crate::ours_at(58, "list_reset");
+    host::timeline::mark("reset", this as u64, alloc as u64);
     host::frames::issuing();
     states::reset(this);
     views::truth::reset(this as usize);

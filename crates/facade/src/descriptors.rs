@@ -381,7 +381,9 @@ pub(crate) fn copy(count: u32, to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_
     }
     // A whole range: its first slot is a slot of a heap of the type, and the heap has `count` from there.
     let bytes = count as usize * STEP;
-    let whole = |h: usize| Heap::with(h, |heap| heap.filter(|heap| heap.ty == ty.0 && h + bytes <= heap.end).and_then(|heap| heap.index(h).map(|i| (heap.base, heap.made, heap.set.clone(), i))));
+    // The set by its address, not a reference taken: every thread's copies into the one view heap
+    // took and let go of a reference to its set, a line they all wrote (run t-samp1).
+    let whole = |h: usize| Heap::with(h, |heap| heap.filter(|heap| heap.ty == ty.0 && h + bytes <= heap.end).and_then(|heap| heap.index(h).map(|i| (heap.base, heap.made, heap.set.as_ref().map(std::sync::Arc::as_ptr), i))));
     let (Some((dst_base, dst_made, dst_set, d0)), Some((_, src_made, _, s0))) = (whole(to.ptr), whole(from.ptr)) else {
         return eprintln!("facade: CopyDescriptorsSimple of {count} slots from {:#x} to {:#x}: not both ranges of slots in descriptor heaps of type {}: nothing is copied", from.ptr, to.ptr, ty.0);
     };
@@ -396,15 +398,51 @@ pub(crate) fn copy(count: u32, to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_
     } else {
         (0..n).for_each(|i| dmade[i].copy_from(&smade[i]));
     }
+    // Into a heap that is not shader-visible: a record of a view that has no descriptor made yet
+    // gets it here, in both cells, once (a view the game or gfx made in such a heap is copied
+    // from there again and again, and each copy into a shader-visible heap made it anew: the
+    // view cache's views, the game's staged views). A record that makes none is left to the
+    // copy into a shader-visible heap, which says why.
+    if dst_set.is_none() && ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV {
+        for i in 0..n {
+            let slot = unsafe { &*(to.ptr as *const Slot).add(i) };
+            if !keepable(slot) || slot.kind == SAMPLER || dmade[i].get().is_some() {
+                continue;
+            }
+            if let Ok(Some(d)) = crate::views::descriptor(slot) {
+                dmade[i].set(&d);
+                smade[i].set(&d);
+            }
+        }
+    }
     // Into a shader-visible heap: each slot's Vulkan descriptor too: the one its record made
     // before while its resource lives, else made from the record (and kept, here and at the source).
-    if let Some(set) = &dst_set {
+    if let Some(set) = dst_set {
+        // SAFETY: the heap lives while its handles are used (Direct3D's rule), and its set with it.
+        let set = unsafe { &*set };
         for i in 0..n {
             let slot = unsafe { &*(to.ptr as *const Slot).add(i) };
             let index = (d0 + i) as u32;
             if let Some(d) = dmade[i].get() {
-                if let Some(held) = alive(slot) {
-                    if set.write_after(index, d, crate::views::WRITTEN_KEPT, held.as_ref().map_or(0, |r| set.needs_of(r))) {
+                // The kept descriptor while its resource lives, checked and written as one step
+                // for the resource's going (`crate::views::in_batch`): its handles live until the
+                // write is made or made null. No reference to the resource is taken where the
+                // card's map holds every range (the shared count every copying thread wrote).
+                // (A reference taken is let go after: its going may make views go, `unhold`.)
+                let mut taken = None;
+                let kept = crate::views::in_batch(|| match slot.resource() {
+                    _ if slot.kind == SAMPLER => Some(set.write_after(index, d, crate::views::WRITTEN_KEPT, 0)),
+                    0 => Some(set.write_after(index, d, crate::views::WRITTEN_KEPT, 0)),
+                    n if set.card_settled() => live(n).then(|| set.write_after(index, d, crate::views::WRITTEN_KEPT, 0)),
+                    n => resource(n).map(|r| {
+                        let w = set.write_after(index, d, crate::views::WRITTEN_KEPT, set.needs_of(&r));
+                        taken = Some(r);
+                        w
+                    }),
+                });
+                drop(taken);
+                if let Some(written) = kept {
+                    if written {
                         show(set, slot, dst_base, index);
                     }
                     continue;
@@ -436,6 +474,7 @@ pub(crate) fn usable(handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
 
 /// A record's resource held while its kept descriptor is written (`Some(None)`: it names none;
 /// None: it is gone, and the descriptor is made as at first, which says so).
+#[cfg(test)]
 fn alive(slot: &Slot) -> Option<Option<ID3D12Resource>> {
     match slot.resource() {
         _ if slot.kind == SAMPLER => Some(None),
@@ -456,7 +495,53 @@ fn resources_of(number: u64) -> &'static RwLock<Option<FastMap<u64, Weak<Object>
 
 /// Whether resource `number` is listed (it lives).
 fn listed(number: u64) -> bool {
-    resources_of(number).read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&number))
+    live(number)
+}
+
+/// Resource numbers that live, a bit each, in chunks made at the first number of each: whether
+/// a number lives is one load, no lock and no write (every descriptor copy asks).
+const LIVE_CHUNK: u64 = 1 << 20;
+const LIVE_CHUNKS: usize = 1 << 14;
+static LIVE: [std::sync::atomic::AtomicPtr<AtomicU64>; LIVE_CHUNKS] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; LIVE_CHUNKS];
+
+/// The word and bit of number `n` (None past the table, or a chunk not made when `make` is false).
+fn live_bit(n: u64, make: bool) -> Option<(&'static AtomicU64, u64)> {
+    let c = (n / LIVE_CHUNK) as usize;
+    let slot = LIVE.get(c)?;
+    let mut p = slot.load(Ordering::Acquire);
+    if p.is_null() {
+        if !make {
+            return None;
+        }
+        let words: Box<[AtomicU64]> = (0..LIVE_CHUNK / 64).map(|_| AtomicU64::new(0)).collect();
+        let new = Box::into_raw(words) as *mut AtomicU64;
+        p = match slot.compare_exchange(std::ptr::null_mut(), new, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => new,
+            Err(other) => {
+                // SAFETY: ours, never shared.
+                drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(new, (LIVE_CHUNK / 64) as usize)) });
+                other
+            }
+        };
+    }
+    let i = n % LIVE_CHUNK;
+    // SAFETY: a chunk is never freed, and `i / 64` is inside it.
+    Some((unsafe { &*p.add((i / 64) as usize) }, 1 << (i % 64)))
+}
+
+/// Whether resource number `n` lives (listed and not yet gone).
+fn live(n: u64) -> bool {
+    live_bit(n, false).is_some_and(|(w, b)| w.load(Ordering::Acquire) & b != 0)
+}
+
+fn set_live(n: u64, on: bool) {
+    if let Some((w, b)) = live_bit(n, on) {
+        if on {
+            w.fetch_or(b, Ordering::AcqRel);
+        } else {
+            w.fetch_and(!b, Ordering::AcqRel);
+        }
+    }
 }
 
 /// Every listed resource's number.
@@ -479,6 +564,7 @@ impl Registered {
 }
 impl Drop for Registered {
     fn drop(&mut self) {
+        set_live(self.0, false);
         if let Some(m) = resources_of(self.0).write().unwrap_or_else(|e| e.into_inner()).as_mut() {
             m.remove(&self.0);
         }
@@ -645,9 +731,41 @@ fn shown_at(number: u64) -> std::sync::MutexGuard<'static, Option<FastMap<u64, S
     SHOWN[(number % 64) as usize].lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Each thread's notes of where resources are shown, not yet in `SHOWN`: (resource, heap's
+/// first address, slot), under a lock of the thread's own. Added to `SHOWN` once a thread has
+/// `SHOWN_LOG` of them, and all of them before a resource's slots are looked up (`unshow`): the
+/// game's threads note a new resource in a ring slot at most of their copies, and each note
+/// under a lock of `SHOWN` was where those threads queued (run t-samp2).
+type ShownLog = std::sync::Mutex<Vec<(u64, usize, u32)>>;
+const SHOWN_LOG: usize = 4096;
+static SHOWN_LOGS: std::sync::Mutex<Vec<std::sync::Arc<ShownLog>>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    static SHOWN_LOG_OF_THREAD: std::sync::Arc<ShownLog> = {
+        let l: std::sync::Arc<ShownLog> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        SHOWN_LOGS.lock().unwrap_or_else(|e| e.into_inner()).push(l.clone());
+        l
+    };
+}
+
+/// Notes into `SHOWN`.
+fn note_all(notes: &mut Vec<(u64, usize, u32)>) {
+    for (n, base, index) in notes.drain(..) {
+        shown_at(n).get_or_insert_with(Default::default).entry(n).or_default().insert((base, index));
+    }
+}
+
+/// Every thread's notes into `SHOWN`.
+fn note_logs() {
+    let all: Vec<std::sync::Arc<ShownLog>> = SHOWN_LOGS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for l in all {
+        note_all(&mut l.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
 /// Slot `index` of the shader-visible heap at `base` (its sets `set`) was given a descriptor made
 /// from `slot`. A slot already noted for the same resource (the set remembers which it was noted
-/// for last) is not noted again: the views the game writes over and over cost no lock here.
+/// for last) is not noted again: the views the game writes over and over cost no lock here. A
+/// note goes into the thread's own log (`ShownLog`) first.
 fn show(set: &crate::views::HeapSet, slot: &Slot, base: usize, index: u32) {
     let n = slot.resource();
     if n == 0 || !matches!(slot.kind, SRV | UAV) {
@@ -656,8 +774,15 @@ fn show(set: &crate::views::HeapSet, slot: &Slot, base: usize, index: u32) {
     if !set.note_shown(index, n) {
         return;
     }
-    shown_at(n).get_or_insert_with(Default::default).entry(n).or_default().insert((base, index));
-    // Gone meanwhile (its number let go before this was noted): made null now.
+    SHOWN_LOG_OF_THREAD.with(|l| {
+        let mut l = l.lock().unwrap_or_else(|e| e.into_inner());
+        l.push((n, base, index));
+        if l.len() >= SHOWN_LOG {
+            note_all(&mut l);
+        }
+    });
+    // Gone meanwhile (its number let go before this was noted): made null now. A resource going
+    // after the note finds it (`unshow` takes every log); one gone before is seen gone here.
     if !listed(n) {
         unshow(n);
     }
@@ -671,6 +796,7 @@ fn show(set: &crate::views::HeapSet, slot: &Slot, base: usize, index: u32) {
 /// 64 MiB buffer went, read through such a slot by a draw: runs q-long1, q-crumb1). A read of
 /// the slot now gives zeros, and each slot so made is counted.
 fn unshow(number: u64) {
+    note_logs();
     let Some(slots) = shown_at(number).as_mut().and_then(|m| m.remove(&number)) else { return };
     for (base, index) in slots {
         let Some(heap) = Heap::at(base).filter(|h| h.base == base) else { continue };
@@ -700,6 +826,7 @@ fn unshow(number: u64) {
 pub(crate) fn list(resource: &ID3D12Resource) {
     let n = resource.number();
     resources_of(n).write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(n, resource.0.weak());
+    set_live(n, true);
 }
 
 /// The live resource with this number, with one more reference; None when it is gone.

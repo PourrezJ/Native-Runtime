@@ -36,6 +36,7 @@ pub use overlay::place_game_window;
 extern crate win;
 mod pe;
 pub mod stills;
+pub mod timeline;
 mod timer;
 pub mod verdict;
 pub mod waits;
@@ -99,6 +100,53 @@ impl Counter {
     pub fn get(&self) -> u64 {
         self.n.load(Ordering::Relaxed)
     }
+    /// Count one, added to the shared count `SOON` at a time by the calling thread (and the
+    /// rest when the thread ends): for a count every game thread makes at a high rate, where the
+    /// one shared count is a line they all take from each other at each count. The count read
+    /// (`get`, the logs) may lack up to `SOON - 1` of each thread's.
+    pub fn hit_soon(&'static self) {
+        let me = self as *const Counter as usize;
+        let full = SOON_COUNTS.try_with(|s| {
+            let mut s = s.borrow_mut();
+            let i = match s.0.iter().position(|e| e.0 == me) {
+                Some(i) => i,
+                None => {
+                    s.0.push((me, 0));
+                    s.0.len() - 1
+                }
+            };
+            s.0[i].1 += 1;
+            (s.0[i].1 >= SOON).then(|| std::mem::take(&mut s.0[i].1))
+        });
+        match full {
+            Ok(Some(n)) => {
+                self.add(n);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.add(1);
+            }
+        }
+    }
+}
+
+/// Counts a thread adds to a counter at a time (`Counter::hit_soon`).
+const SOON: u64 = 64;
+
+/// A thread's counts not yet added (`Counter::hit_soon`): (counter's address, count).
+struct SoonCounts(Vec<(usize, u64)>);
+impl Drop for SoonCounts {
+    fn drop(&mut self) {
+        for &(c, n) in &self.0 {
+            if n > 0 {
+                // SAFETY: the addresses are of `&'static Counter`s.
+                unsafe { &*(c as *const Counter) }.add(n);
+            }
+        }
+    }
+}
+thread_local! {
+    static SOON_COUNTS: std::cell::RefCell<SoonCounts> = const { std::cell::RefCell::new(SoonCounts(Vec::new())) };
 }
 
 /// Every counter that has fired, with its count.

@@ -257,6 +257,7 @@ fn waiter(rx: Receiver<Done>) {
                 }
             }
         }
+        host::timeline::mark("card:done", d.seq, d.lists as u64);
         let now = std::time::Instant::now();
         let ran = now.duration_since(d.at.max(last_done));
         last_done = now;
@@ -301,6 +302,7 @@ impl Engine {
     fn send_done(&self, mut d: Done) {
         let tx = locked(&self.done);
         d.seq = self.sent.fetch_add(1, Ordering::AcqRel) + 1;
+        host::timeline::mark("card:sent", d.seq, d.lists as u64);
         let _ = tx.send(d);
     }
 
@@ -417,7 +419,9 @@ impl Engine {
     fn submit_any(&self, lists: &[raw::CommandBuffer], wait: &[(raw::Semaphore, raw::PipelineStageFlags)], signal: &[raw::Semaphore], tw: &[(raw::Semaphore, u64)], ts: &[(raw::Semaphore, u64)], fence: raw::Fence) {
         // Slot writes made before this submission and held for the card's address map are in
         // the sets first (`crate::views::flush_held`): the work may read them.
+        host::timeline::mark("flush<", lists.len() as u64, 0);
         crate::views::flush_held(false);
+        host::timeline::mark("flush>", lists.len() as u64, 0);
         crate::passdump::submitted(lists);
         crate::crumbs::submitted(lists);
         let timeline = !tw.is_empty() || !ts.is_empty();
@@ -639,6 +643,7 @@ impl Fence {
     /// card's side is raised once they are in the sets, by the thread that makes them, and the
     /// caller does not wait for them. The processor's side has the value at once.
     pub(crate) fn signal_now(&self, value: u64) {
+        host::timeline::mark("f:cpu", self as *const Fence as u64, value);
         {
             let mut s = locked(&self.state);
             match &self.timeline {
@@ -805,7 +810,9 @@ impl Queue {
                             // done (`Allocator::reset`) and its fences get their values after it.
                             match unsafe { e.card.device.create_fence(&raw::FenceCreateInfo::default(), None) } {
                                 Ok(f) => {
+                                    host::timeline::mark("fq:submit<", batch.lists.len() as u64, on_card.len() as u64);
                                     e.submit_timeline(&batch.lists, &on_card, &raised, f);
+                                    host::timeline::mark("fq:submit>", batch.lists.len() as u64, batch.signals.len() as u64);
                                     for (fence, value) in &batch.signals {
                                         fence.fence().promised(*value);
                                     }
@@ -816,7 +823,10 @@ impl Queue {
                             }
                         }
                         Op::Wait(fence, value) => {
-                            if let Some((semaphore, v)) = fence.fence().card_wait(value, &stopping) {
+                            host::timeline::mark("fq:wait<", fence.fence() as *const Fence as u64, value);
+                            let w = fence.fence().card_wait(value, &stopping);
+                            host::timeline::mark("fq:wait>", fence.fence() as *const Fence as u64, w.is_some() as u64);
+                            if let Some((semaphore, v)) = w {
                                 WAITS_ON_CARD.fetch_add(1, Ordering::Relaxed);
                                 waits.push((fence, semaphore, v));
                             }
@@ -824,10 +834,12 @@ impl Queue {
                         // A call runs on the processor in the queue's order: after the card's
                         // waits before it are met, as it was after a processor wait.
                         Op::Call(f) => {
+                            host::timeline::mark("fq:call<", waits.len() as u64, 0);
                             for (fence, _, v) in waits.drain(..) {
                                 fence.fence().wait(v, &stopping);
                             }
-                            f()
+                            f();
+                            host::timeline::mark("fq:call>", 0, 0);
                         }
                     }
                 }

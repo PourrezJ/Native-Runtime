@@ -124,7 +124,7 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
     let map = g.get_or_insert_with(Default::default);
     let slot = match map.get_mut(&key) {
         Some(e) => {
-            HITS.hit();
+            crate::soon(&HITS);
             e.used = now;
             e.slot
         }
@@ -136,7 +136,7 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
                 return make(dest);
             };
             make(handle(slot));
-            MADE.hit();
+            crate::soon(&MADE);
             map.insert(key, Entry { slot, used: now, _res: owned(res), _counter: owned(counter) });
             slot
         }

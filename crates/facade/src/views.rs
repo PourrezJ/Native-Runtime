@@ -13,12 +13,15 @@
 //!   is binding its sets, and a view written into the heap at any time reaches every list that
 //!   runs after.
 //! - **A shader-visible sampler heap** is likewise a set of one binding of samplers.
-//! - **A descriptor is written into the set when its slot is written**: CreateShaderResourceView,
-//!   CreateUnorderedAccessView, CreateConstantBufferView and CreateSampler at a slot of a
-//!   shader-visible heap, and CopyDescriptorsSimple into one (`crate::descriptors` calls
-//!   `HeapSet::write` with the slot's new record). A descriptor of a resource whose card address
-//!   range is not yet in the card's address map is held until it is, and written before the next
-//!   submission in any case (`HeapSet::write_after`): its writer does not wait for the card.
+//! - **A descriptor is written into the set before any work that may read it reaches the card**:
+//!   CreateShaderResourceView, CreateUnorderedAccessView, CreateConstantBufferView and
+//!   CreateSampler at a slot of a shader-visible heap, and CopyDescriptorsSimple into one
+//!   (`crate::descriptors` calls `HeapSet::write` with the slot's new record), go into the
+//!   writing thread's batch of slot writes, made a few hundred at a time and all of them before
+//!   every submission and every processor signal; each slot ends with its last write
+//!   (`HeapSet::write_after`). A descriptor of a resource whose card address range is not yet in
+//!   the card's address map is held until it is, and written before the next submission in any
+//!   case: its writer does not wait for the card nor for another writer.
 //!   A heap that is not shader-visible has no
 //!   set: its records are copied out of it, and the copy makes the Vulkan descriptor from the
 //!   record (`descriptor`), as the program will read it.
@@ -212,6 +215,10 @@ pub(crate) struct HeapSet {
     /// A view heap's slots: the resource each was last noted as showing (`crate::descriptors`'
     /// list of where each resource is shown), 0 for none.
     shown: Box<[AtomicU64]>,
+    /// Per slot, the number of its last write (`write_after` takes the next): a write waiting in
+    /// a thread's batch (`Batch`) or held for the address map is made only while it is still its
+    /// slot's last, so a slot ends with the write made last, whichever thread's batch goes first.
+    vers: Box<[std::sync::atomic::AtomicU32]>,
 }
 
 /// A view heap's slot's kind (`HeapSet::writing`): none written yet, a picture (the buffer set
@@ -303,7 +310,8 @@ impl HeapSet {
         });
         let kinds = if samplers { Box::default() } else { vec![KIND_NULL; count as usize].into_boxed_slice() };
         let shown = if samplers { Box::default() } else { (0..count).map(|_| AtomicU64::new(0)).collect() };
-        let made = HeapSet { card: card.clone(), pool, set: sets[0], buffers: sets.get(1).copied().unwrap_or_default(), count, samplers, writing: Mutex::new(kinds), log, shown };
+        let vers = (0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
+        let made = HeapSet { card: card.clone(), pool, set: sets[0], buffers: sets.get(1).copied().unwrap_or_default(), count, samplers, writing: Mutex::new(kinds), log, shown, vers };
         // Every slot of a view heap null in both sets from the start: a slot never written reads
         // zeros, as a zeroed console descriptor does, never what the pool's memory held.
         if !samplers {
@@ -343,6 +351,10 @@ impl HeapSet {
             return 0;
         }
         crate::descriptors::resource(slot.resource()).map_or(0, |r| self.needs_of(&r))
+    }
+    /// Whether the card's address map holds every range made (no write waits for it).
+    pub(crate) fn card_settled(&self) -> bool {
+        self.card.addresses_settled()
     }
     /// `needs` of a view of resource `r`.
     pub(crate) fn needs_of(&self, r: &ID3D12Resource) -> u64 {
@@ -409,14 +421,22 @@ impl HeapSet {
         self.write_after(index, d, how, 0)
     }
 
-    /// Slot `index` given the descriptor `d` (`apply`), once the card's address map holds the
-    /// ranges made up to `needs` (`needs`; 0: at once). A write that must wait is held, in the
-    /// order of the writes (`Held`): every later write of the same slot is held behind it, so a
-    /// slot ends with its last write; the held writes are made as soon as the map holds their
-    /// ranges (a thread of ours waits for that), and in any case before the next submission to
-    /// the card and before the processor signals a fence (`flush_held`), which are the only
-    /// ways work on the card can be told to read what the processor wrote. So the writer never
-    /// waits for the card's map. False when it is not written (of the wrong kind of heap, said).
+    /// Slot `index` given the descriptor `d` (`apply_all`), once the card's address map holds the
+    /// ranges made up to `needs` (`needs`; 0: at once), and in any case before the next
+    /// submission to the card and before the processor signals a fence (`flush_held`), which are
+    /// the only ways work on the card can be told to read what the processor wrote.
+    /// - A write with nothing to wait for goes into its thread's batch (`Batch`), which its thread
+    ///   makes once it holds `BATCH` writes, with one lock of the set and one Vulkan call for all
+    ///   of them, and every flush makes whatever any thread's batch holds: the game's threads
+    ///   write views by the hundred thousand a second into the one view heap, and a lock and a
+    ///   Vulkan call for each write was where they queued (runs t-samp1, t-cc1).
+    /// - A write that must wait is held, in the order of the writes (`Held`): every later write of
+    ///   the same slot is held behind it; the held writes are made as soon as the map holds their
+    ///   ranges (a thread of ours waits for that).
+    /// Each write takes its slot's next number (`vers`) and is made only while it is the slot's
+    /// last, so a slot ends with its last write whichever batch or held queue is made first. So
+    /// the writer never waits for the card's map nor for another writer. False when it is not
+    /// written (of the wrong kind of heap, said).
     pub(crate) fn write_after(&self, index: u32, d: Descriptor, how: u8, needs: u64) -> bool {
         if index >= self.count {
             return false;
@@ -425,16 +445,21 @@ impl HeapSet {
             once("a descriptor of the wrong kind of heap", || format!("{d:?} into a {} heap", if self.samplers { "sampler" } else { "view" }));
             return false;
         }
+        let set = self as *const HeapSet as usize;
+        let ver = self.vers[index as usize].fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
         if needs == 0 && HELD_N.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            return self.apply(index, d, how);
+            batched(Write { set, index, ver, d, how });
+            return true;
         }
-        let key = (self as *const HeapSet as usize, index);
+        let key = (set, index);
         let mut h = held();
         let needs = if needs != 0 && self.card.settled_to(needs) { 0 } else { needs };
         if needs == 0 && !h.slots.contains_key(&key) {
-            return self.apply(index, d, how);
+            drop(h);
+            batched(Write { set, index, ver, d, how });
+            return true;
         }
-        h.writes.push_back(Held { set: key.0, index, d, how, needs, signal: None });
+        h.writes.push_back(Held { set: key.0, index, d, how, needs, signal: None, ver });
         *h.slots.entry(key).or_insert(0) += 1;
         HELD_N.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         HELD_EVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -443,72 +468,203 @@ impl HeapSet {
         true
     }
 
-    /// Slot `index` given the descriptor `d` now (made from a record now or before; its handles
-    /// live), in the set of its kind; in the other set the null descriptor, when the slot held
-    /// something else of that set's kind before (one write, two or three descriptors, in one
-    /// update). False when it is not written (of the wrong kind of heap, said). `how`: one of
-    /// `WRITTEN_*`, for the diagnostic's log.
-    fn apply(&self, index: u32, d: Descriptor, how: u8) -> bool {
-        if index >= self.count {
-            return false;
+    /// The writes `ws` of this set made now, each only while it is its slot's last write
+    /// (`vers`; older ones are passed over): one lock of the set and one Vulkan call for all of
+    /// them. Each slot's descriptor goes into the set of its kind; in the other set the null
+    /// descriptor, when the slot held something else of that set's kind before. The handles of
+    /// each live (a write naming a view or buffer about to go is made null first: `unhold`).
+    fn apply_all(&self, ws: &[Write]) {
+        let mut kinds = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply_locked(&mut kinds, ws);
+    }
+
+    fn apply_locked(&self, kinds: &mut [u8], ws: &[Write]) {
+        use std::sync::atomic::Ordering::Acquire;
+        // The infos first, so that the writes can point into them (no vector grows after).
+        let mut images: Vec<raw::DescriptorImageInfo> = Vec::with_capacity(ws.len());
+        let mut buffers: Vec<raw::DescriptorBufferInfo> = Vec::with_capacity(ws.len());
+        let mut texels: Vec<raw::BufferView> = Vec::with_capacity(ws.len());
+        // (index, the descriptor's kind of write, its info's place, null in pictures, null in buffers)
+        let mut plan: Vec<(u32, u8, usize, bool, bool, raw::DescriptorType)> = Vec::with_capacity(ws.len());
+        for w in ws {
+            if w.index >= self.count || self.vers[w.index as usize].load(Acquire) != w.ver {
+                continue;
+            }
+            if self.samplers != matches!(w.d, Descriptor::Sampler(_)) {
+                once("a descriptor of the wrong kind of heap", || format!("{:?} into a {} heap", w.d, if self.samplers { "sampler" } else { "view" }));
+                continue;
+            }
+            if let Some(log) = &self.log {
+                log.cells[w.index as usize].set(&w.d);
+                log.when[w.index as usize].store(run_ms() << 8 | w.how as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            // (0: picture info, 1: buffer info, 2: texel view, 3: none)
+            let (what, at, ty, kind) = match w.d {
+                Descriptor::Image(ty, view) => {
+                    images.push(raw::DescriptorImageInfo { sampler: raw::Sampler::null(), image_view: view, image_layout: raw::ImageLayout::GENERAL });
+                    (0u8, images.len() - 1, ty, KIND_PICTURE)
+                }
+                Descriptor::Sampler(sm) => {
+                    images.push(raw::DescriptorImageInfo { sampler: sm, image_view: raw::ImageView::null(), image_layout: raw::ImageLayout::UNDEFINED });
+                    (0, images.len() - 1, raw::DescriptorType::SAMPLER, KIND_NONE)
+                }
+                Descriptor::Buffer(ty, buffer, offset, range) => {
+                    buffers.push(raw::DescriptorBufferInfo { buffer, offset, range });
+                    (1, buffers.len() - 1, ty, KIND_BUFFER)
+                }
+                Descriptor::Texel(ty, view) => {
+                    texels.push(view);
+                    (2, texels.len() - 1, ty, KIND_BUFFER)
+                }
+                // A null view of any kind: null in both sets, a read through either kind gives zeros.
+                Descriptor::Null(ty) => (3, 0, ty, KIND_NULL),
+            };
+            if self.samplers {
+                plan.push((w.index, what, at, false, false, ty));
+                continue;
+            }
+            let was = std::mem::replace(&mut kinds[w.index as usize], kind);
+            // The other set's null descriptor, unless the slot's last write left it there already.
+            let (pictures_null, buffers_null) = (matches!(was, KIND_BUFFER | KIND_NULL), matches!(was, KIND_PICTURE | KIND_NULL));
+            plan.push((w.index, what, at, kind != KIND_PICTURE && !pictures_null, kind != KIND_BUFFER && !buffers_null, ty));
         }
-        if let Some(log) = &self.log {
-            log.cells[index as usize].set(&d);
-            log.when[index as usize].store(run_ms() << 8 | how as u64, std::sync::atomic::Ordering::Relaxed);
+        if plan.is_empty() {
+            return;
         }
-        TALLY.add(&TALLY.descriptors);
-        if self.samplers != matches!(d, Descriptor::Sampler(_)) {
-            once("a descriptor of the wrong kind of heap", || format!("{d:?} into a {} heap", if self.samplers { "sampler" } else { "view" }));
-            return false;
-        }
-        // The null descriptors of each set, and the slot's descriptor.
+        TALLY.descriptors.fetch_add(plan.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let null_picture = [raw::DescriptorImageInfo { sampler: raw::Sampler::null(), image_view: raw::ImageView::null(), image_layout: raw::ImageLayout::GENERAL }];
         let null_buffer = [raw::DescriptorBufferInfo { buffer: raw::Buffer::null(), offset: 0, range: raw::WHOLE_SIZE }];
-        let (images, buffers, texels);
-        let at = |set: raw::DescriptorSet| raw::WriteDescriptorSet::default().dst_set(set).dst_binding(0).dst_array_element(index);
-        let (w, kind) = match d {
-            Descriptor::Image(ty, view) => {
-                images = [raw::DescriptorImageInfo { sampler: raw::Sampler::null(), image_view: view, image_layout: raw::ImageLayout::GENERAL }];
-                (Some(at(self.set).descriptor_type(ty).image_info(&images)), KIND_PICTURE)
+        let at = |set: raw::DescriptorSet, index: u32| raw::WriteDescriptorSet::default().dst_set(set).dst_binding(0).dst_array_element(index);
+        let mut all: Vec<raw::WriteDescriptorSet> = Vec::with_capacity(plan.len() * 2);
+        for &(index, what, i, null_pictures, null_buffers, ty) in &plan {
+            match what {
+                0 => all.push(at(self.set, index).descriptor_type(ty).image_info(std::slice::from_ref(&images[i]))),
+                1 => all.push(at(self.buffers, index).descriptor_type(ty).buffer_info(std::slice::from_ref(&buffers[i]))),
+                2 => all.push(at(self.buffers, index).descriptor_type(ty).texel_buffer_view(std::slice::from_ref(&texels[i]))),
+                _ => {}
             }
-            Descriptor::Sampler(s) => {
-                images = [raw::DescriptorImageInfo { sampler: s, image_view: raw::ImageView::null(), image_layout: raw::ImageLayout::UNDEFINED }];
-                (Some(at(self.set).descriptor_type(raw::DescriptorType::SAMPLER).image_info(&images)), KIND_NONE)
+            if null_pictures {
+                all.push(at(self.set, index).descriptor_type(raw::DescriptorType::SAMPLED_IMAGE).image_info(&null_picture));
             }
-            Descriptor::Buffer(ty, buffer, offset, range) => {
-                buffers = [raw::DescriptorBufferInfo { buffer, offset, range }];
-                (Some(at(self.buffers).descriptor_type(ty).buffer_info(&buffers)), KIND_BUFFER)
-            }
-            Descriptor::Texel(ty, view) => {
-                texels = [view];
-                (Some(at(self.buffers).descriptor_type(ty).texel_buffer_view(&texels)), KIND_BUFFER)
-            }
-            // A null view of any kind: null in both sets, a read through either kind gives zeros.
-            Descriptor::Null(_) => (None, KIND_NULL),
-        };
-        let null_in_pictures = at(self.set).descriptor_type(raw::DescriptorType::SAMPLED_IMAGE).image_info(&null_picture);
-        let null_in_buffers = at(self.buffers).descriptor_type(raw::DescriptorType::STORAGE_BUFFER).buffer_info(&null_buffer);
-        let mut kinds = self.writing.lock().unwrap_or_else(|e| e.into_inner());
-        if self.samplers {
-            unsafe { self.card.device.update_descriptor_sets(&[w.expect("a sampler")], &[]) };
-            return true;
-        }
-        let was = std::mem::replace(&mut kinds[index as usize], kind);
-        // The other set's null descriptor, unless the slot's last write left it there already.
-        let (pictures_null, buffers_null) = (matches!(was, KIND_BUFFER | KIND_NULL), matches!(was, KIND_PICTURE | KIND_NULL));
-        let mut all: [raw::WriteDescriptorSet; 3] = [Default::default(), Default::default(), Default::default()];
-        let mut n = 0;
-        for (want, write) in [(w.is_some(), w.unwrap_or_default()), (kind != KIND_PICTURE && !pictures_null, null_in_pictures), (kind != KIND_BUFFER && !buffers_null, null_in_buffers)] {
-            if want {
-                all[n] = write;
-                n += 1;
+            if null_buffers {
+                all.push(at(self.buffers, index).descriptor_type(raw::DescriptorType::STORAGE_BUFFER).buffer_info(&null_buffer));
             }
         }
-        if n > 0 {
-            unsafe { self.card.device.update_descriptor_sets(&all[..n], &[]) };
+        if !all.is_empty() {
+            unsafe { self.card.device.update_descriptor_sets(&all, &[]) };
         }
-        true
     }
+}
+
+/// One slot write not yet made: the set (its address; a set going takes its writes out first),
+/// the slot, its number (`HeapSet::vers`), the descriptor and how it was made.
+#[derive(Clone, Copy)]
+struct Write {
+    set: usize,
+    index: u32,
+    ver: u32,
+    d: Descriptor,
+    how: u8,
+}
+
+/// Writes a thread makes at once, in one call (`batched`).
+const BATCH: usize = 256;
+
+/// One thread's slot writes not yet made, under a lock of its own: its thread adds to it, and
+/// whoever must see every write made (a flush) or none naming what goes (`unhold`) takes it.
+type Batch = Mutex<Vec<Write>>;
+
+/// Every thread's batch.
+static BATCHES: Mutex<Vec<Arc<Batch>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static BATCH_OF_THREAD: Arc<Batch> = {
+        let b: Arc<Batch> = Arc::new(Mutex::new(Vec::with_capacity(BATCH)));
+        BATCHES.lock().unwrap_or_else(|e| e.into_inner()).push(b.clone());
+        b
+    };
+}
+
+/// The writes of `ws` made, by set (in their order; a batch is mostly one set's).
+fn apply_writes(ws: &[Write]) {
+    let mut from = 0;
+    while from < ws.len() {
+        let set = ws[from].set;
+        let to = ws[from..].iter().position(|w| w.set != set).map_or(ws.len(), |n| from + n);
+        // SAFETY: a set takes its writes out of every batch under the batch's lock before it goes.
+        unsafe { &*(set as *const HeapSet) }.apply_all(&ws[from..to]);
+        from = to;
+    }
+}
+
+thread_local! {
+    /// The calling thread's batch while `in_batch` holds its lock (null: not held).
+    static BATCH_HELD: std::cell::Cell<*mut Vec<Write>> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// `w` into the calling thread's batch; the batch made once full. Under the batch's lock
+/// throughout, so that a view or buffer going (`unhold`) is never named by a write made after.
+fn batched(w: Write) {
+    let add = |b: &mut Vec<Write>| {
+        b.push(w);
+        if b.len() >= BATCH {
+            apply_writes(b);
+            b.clear();
+        }
+    };
+    let held = BATCH_HELD.with(|h| h.get());
+    if !held.is_null() {
+        // SAFETY: `in_batch` holds the lock of this thread's batch and gave its vector.
+        return add(unsafe { &mut *held });
+    }
+    BATCH_OF_THREAD.with(|b| add(&mut b.lock().unwrap_or_else(|e| e.into_inner())))
+}
+
+/// `f` with the calling thread's batch locked: what it checks and what it writes (`batched`
+/// from there) are one step for a view or buffer going (`unhold` waits for the lock), so a
+/// write of a view found alive is never added after its handles were let go.
+pub(crate) fn in_batch<R>(f: impl FnOnce() -> R) -> R {
+    if !BATCH_HELD.with(|h| h.get()).is_null() {
+        return f();
+    }
+    BATCH_OF_THREAD.with(|b| {
+        let mut g = b.lock().unwrap_or_else(|e| e.into_inner());
+        BATCH_HELD.with(|h| h.set(&mut *g as *mut Vec<Write>));
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                BATCH_HELD.with(|h| h.set(std::ptr::null_mut()));
+            }
+        }
+        let _reset = Reset;
+        f()
+    })
+}
+
+/// `f` on every thread's batch, each under its lock; the calling thread's without it where
+/// `in_batch` holds it already (a resource let go inside may make its views go: `unhold`).
+fn each_batch(mut f: impl FnMut(&mut Vec<Write>)) {
+    let all: Vec<Arc<Batch>> = BATCHES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let held = BATCH_HELD.with(|h| h.get());
+    let mine = if held.is_null() { None } else { BATCH_OF_THREAD.try_with(|b| Arc::as_ptr(b)).ok() };
+    for b in all {
+        if Some(Arc::as_ptr(&b)) == mine {
+            // SAFETY: this thread holds its batch's lock (`in_batch`) and gave its vector.
+            f(unsafe { &mut *held });
+        } else {
+            f(&mut b.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+}
+
+/// Every thread's batch made now.
+pub(crate) fn flush_batches() {
+    each_batch(|b| {
+        if !b.is_empty() {
+            apply_writes(b);
+            b.clear();
+        }
+    });
 }
 
 /// A slot write held until the card's address map holds its resource's range
@@ -523,6 +679,8 @@ struct Held {
     /// Not a write: a fence's timeline raised to its value from the processor once every write
     /// held before it is made (`signal_after_held`; `set` is 0).
     signal: Option<(raw::Semaphore, u64)>,
+    /// The write's number (`HeapSet::vers`).
+    ver: u32,
 }
 
 /// The held writes in the order they were made, and per (set, slot) how many of them there are.
@@ -606,7 +764,7 @@ fn apply_settled(card: &vk::Card, h: &mut HeldWrites) {
         }
         // SAFETY: a set takes its held writes out under this lock before it goes (`Drop`).
         let set = unsafe { &*(w.set as *const HeapSet) };
-        set.apply(w.index, w.d, w.how);
+        set.apply_all(&[Write { set: w.set, index: w.index, ver: w.ver, d: w.d, how: w.how }]);
         HELD_N.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
@@ -616,6 +774,9 @@ fn apply_settled(card: &vk::Card, h: &mut HeldWrites) {
 /// signals a fence, since either may let work on the card read the slots (the writes came
 /// before it). With none held, nothing.
 pub(crate) fn flush_held(at_signal: bool) {
+    // Every thread's batch first: a held write of a slot is later than its batched ones, or
+    // passed over when it is not (`HeapSet::vers`).
+    flush_batches();
     if HELD_N.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
@@ -637,6 +798,8 @@ pub(crate) fn flush_held(at_signal: bool) {
 /// held: its timeline raised to `value` once they are made (work on the card waiting for it may
 /// read them), the signaller not waiting. False when none is held: the caller raises it itself.
 pub(crate) fn signal_after_held(semaphore: raw::Semaphore, value: u64) -> bool {
+    // The batched writes are made here, by the signaller: they need no wait for the card.
+    flush_batches();
     if HELD_N.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return false;
     }
@@ -644,7 +807,7 @@ pub(crate) fn signal_after_held(semaphore: raw::Semaphore, value: u64) -> bool {
     if h.writes.is_empty() {
         return false;
     }
-    h.writes.push_back(Held { set: 0, index: 0, d: Descriptor::Null(raw::DescriptorType::SAMPLED_IMAGE), how: 0, needs: 0, signal: Some((semaphore, value)) });
+    h.writes.push_back(Held { set: 0, index: 0, d: Descriptor::Null(raw::DescriptorType::SAMPLED_IMAGE), how: 0, needs: 0, signal: Some((semaphore, value)), ver: 0 });
     HELD_N.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     SIGNALS_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     drop(h);
@@ -660,22 +823,31 @@ pub(crate) static SIGNALS_HELD: AtomicU64 = AtomicU64::new(0);
 /// slot showing a resource that went reads zeros (`crate::descriptors`'s rule at a release).
 fn unhold(images: &[u64], texels: &[u64], buffer: Option<raw::Buffer>) {
     use raw::Handle;
+    let gone = |d: &Descriptor| match *d {
+        Descriptor::Image(_, v) => images.contains(&v.as_raw()),
+        Descriptor::Texel(_, v) => texels.contains(&v.as_raw()),
+        Descriptor::Buffer(_, b, _, _) => Some(b) == buffer,
+        _ => false,
+    };
+    let null = |d: &Descriptor| match *d {
+        Descriptor::Image(t, _) | Descriptor::Texel(t, _) | Descriptor::Buffer(t, ..) => Descriptor::Null(t),
+        _ => Descriptor::Null(raw::DescriptorType::SAMPLED_IMAGE),
+    };
+    // Every thread's batch, each under its lock: a writer adds under it (`batched`), so no write
+    // naming them is added after this look.
+    each_batch(|b| {
+        for w in b.iter_mut() {
+            if gone(&w.d) {
+                w.d = null(&w.d);
+            }
+        }
+    });
     if HELD_N.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
     for w in held().writes.iter_mut() {
-        let gone = match w.d {
-            Descriptor::Image(_, v) => images.contains(&v.as_raw()),
-            Descriptor::Texel(_, v) => texels.contains(&v.as_raw()),
-            Descriptor::Buffer(_, b, _, _) => Some(b) == buffer,
-            _ => false,
-        };
-        if gone {
-            let ty = match w.d {
-                Descriptor::Image(t, _) | Descriptor::Texel(t, _) | Descriptor::Buffer(t, ..) => t,
-                _ => raw::DescriptorType::SAMPLED_IMAGE,
-            };
-            w.d = Descriptor::Null(ty);
+        if gone(&w.d) {
+            w.d = null(&w.d);
             w.needs = 0;
         }
     }
@@ -683,6 +855,9 @@ fn unhold(images: &[u64], texels: &[u64], buffer: Option<raw::Buffer>) {
 
 impl Drop for HeapSet {
     fn drop(&mut self) {
+        // Its writes out of every thread's batch (they name its sets).
+        let me = self as *const HeapSet as usize;
+        each_batch(|b| b.retain(|w| w.set != me));
         if HELD_N.load(std::sync::atomic::Ordering::Acquire) != 0 {
             let me = self as *const HeapSet as usize;
             let mut h = held();
@@ -761,7 +936,7 @@ fn buffer_range(buffer: &ID3D12Resource, first: u64, count: u32, bytes: u64, lin
     let b = buffer.buffer().ok_or("a buffer view of a resource with no buffer on the card")?;
     let size = unsafe { buffer.GetDesc() }.Width;
     let offset = first * bytes;
-    let card = crate::card::shared()?;
+    let card = crate::card::shared_ref()?;
     let kind = line;
     let line = line_of(&card, line, bytes);
     if offset % line != 0 {
@@ -1043,7 +1218,7 @@ fn swizzle(field: u32, base: [raw::ComponentSwizzle; 4]) -> raw::ComponentSwizzl
 /// X32_TYPELESS_G8X24_UINT give it; A8_UNORM's one channel is alpha.
 pub(crate) fn image_view(t: &crate::card::Texture, a: ViewAsk) -> Result<(raw::ImageView, raw::Format), String> {
     use raw::ComponentSwizzle as C;
-    let card = crate::card::shared()?;
+    let card = crate::card::shared_ref()?;
     let aspects = t.aspects();
     let (levels_all, layers_all) = t.counts();
     let depth = aspects != raw::ImageAspectFlags::COLOR;
@@ -1122,7 +1297,7 @@ fn texel_view(res: &ID3D12Resource, format: DXGI_FORMAT, first: u64, count: u32,
     let info = crate::formats::info(format).filter(|i| i.block == (1, 1)).ok_or_else(|| format!("a typed buffer view of DXGI format {}, which is not in the table of formats", format.0))?;
     let channels = if matches!(format.0, 5..=8) { 3 } else { 1 };
     let (buffer, offset, range) = buffer_range(res, first, count, info.bytes as u64, Line::Texel { written, channels })?;
-    let card = crate::card::shared()?;
+    let card = crate::card::shared_ref()?;
     let range = range.min(card.limits.max_texel_buffer_elements as u64 * info.bytes as u64);
     use raw::Handle;
     let mut all = buffer_views().lock().unwrap_or_else(|e| e.into_inner());
@@ -1250,7 +1425,7 @@ mod tests {
     /// A slot write that waits for the card's address map (`write_after` with a count of ranges
     /// not yet settled) does not hold its writer; a later write of the same slot with nothing to
     /// wait for goes behind it, so the slot ends with the later one; a slot with no held write is
-    /// written at once; and `flush_held` (at every submission and processor signal) leaves
+    /// written at the next flush of the threads' batches; and `flush_held` (at every submission and processor signal) leaves
     /// nothing of the set held, each slot with its last write.
     #[test]
     fn a_write_waiting_for_the_address_map_is_held_its_slots_later_writes_go_behind_it_and_a_flush_makes_them() {
@@ -1274,7 +1449,9 @@ mod tests {
         assert!(set.write_after(3, null, WRITTEN_MADE, 0), "a later write of a held slot is taken");
         assert!(set.write_after(5, buf, WRITTEN_MADE, needs));
         assert!(set.write_after(4, buf, WRITTEN_MADE, 0));
-        assert_eq!(kind(4), KIND_BUFFER, "a slot with no held write is written at once");
+        assert_eq!(kind(4), KIND_NULL, "a write with nothing to wait for waits in its thread's batch");
+        flush_batches();
+        assert_eq!(kind(4), KIND_BUFFER, "a slot with no held write is written at the batches' flush");
         // A processor's signal meanwhile: raised behind the held writes, or by its caller when
         // none is held any more.
         let timeline = card.timeline(0).unwrap();
@@ -1291,6 +1468,52 @@ mod tests {
         assert_eq!(kind(5), KIND_BUFFER, "the held write is in the set");
         assert_eq!(kind(3), KIND_NULL, "the slot ends with its last write, made after the held one");
         drop(set);
+        unsafe {
+            card.device.destroy_buffer(buffer, None);
+            card.free(memory, ty, needs_memory.size);
+        }
+    }
+
+    /// Slot writes wait in their thread's batch; a flush makes every thread's, and a slot ends
+    /// with the write made last even where the batch holding an earlier write of it is made
+    /// after (each write is made only while it is its slot's last); a set going takes its
+    /// writes out of every batch, and a view going makes the writes naming it null.
+    #[test]
+    fn batched_slot_writes_end_with_each_slots_last_write_whichever_batch_is_made_first() {
+        let Ok(s) = shared() else { return println!("skipped: no card with the views' layouts") };
+        let card = s.card.clone();
+        // In a box, as a heap holds it: its writes name it by its address.
+        let set = Box::new(HeapSet::new(false, 8).unwrap());
+        let (buffer, needs_memory) = card.buffer(256, vk::Import::No).unwrap();
+        let ty = card.memory_type(needs_memory.memory_type_bits, raw::MemoryPropertyFlags::DEVICE_LOCAL).unwrap();
+        let memory = card.allocate_type(ty, needs_memory.size).unwrap();
+        unsafe { card.device.bind_buffer_memory(buffer, memory, 0) }.unwrap();
+        let buf = Descriptor::Buffer(raw::DescriptorType::STORAGE_BUFFER, buffer, 0, 256);
+        let null = Descriptor::Null(raw::DescriptorType::STORAGE_BUFFER);
+        let kind = |i: usize| set.writing.lock().unwrap()[i];
+        // This thread's batch is listed before the other thread's: made first by a flush.
+        assert!(set.write_made(1, buf, WRITTEN_MADE));
+        let addr = &*set as *const HeapSet as usize;
+        std::thread::spawn(move || {
+            let set = unsafe { &*(addr as *const HeapSet) };
+            assert!(set.write_made(2, buf, WRITTEN_MADE), "the other thread's write, first");
+        })
+        .join()
+        .unwrap();
+        assert!(set.write_made(2, null, WRITTEN_MADE), "this thread's write of the same slot, after");
+        flush_batches();
+        assert_eq!(kind(1), KIND_BUFFER);
+        assert_eq!(kind(2), KIND_NULL, "the slot ends with its last write, though the batch with the earlier one was made after");
+        // A buffer going: a write naming it, not yet made, is made null.
+        assert!(set.write_made(3, buf, WRITTEN_MADE));
+        unhold(&[], &[], Some(buffer));
+        flush_batches();
+        assert_eq!(kind(3), KIND_NULL, "a write naming a buffer that went is made null");
+        // A set going: its writes leave every batch.
+        assert!(set.write_made(4, buf, WRITTEN_MADE));
+        drop(set);
+        assert!(BATCHES.lock().unwrap().iter().all(|b| b.lock().unwrap().iter().all(|w| w.set != addr)), "no batch names a set that went");
+        flush_batches();
         unsafe {
             card.device.destroy_buffer(buffer, None);
             card.free(memory, ty, needs_memory.size);
