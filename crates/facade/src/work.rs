@@ -254,6 +254,33 @@ pub(crate) struct Engine {
 static HOOKS: std::sync::RwLock<&'static [fn()]> = std::sync::RwLock::new(&[]);
 static STEP: Mutex<()> = Mutex::new(());
 
+thread_local! {
+    /// This thread holds `STEP` (a hook or what it calls may ask to hold submissions again).
+    static IN_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `STEP` held by this thread (none taken when it holds it already).
+pub(crate) struct Step(Option<MutexGuard<'static, ()>>);
+
+impl Step {
+    pub(crate) fn take() -> Step {
+        if IN_STEP.with(|s| s.get()) {
+            return Step(None);
+        }
+        let g = locked(&STEP);
+        IN_STEP.with(|s| s.set(true));
+        Step(Some(g))
+    }
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        if self.0.take().is_some() {
+            IN_STEP.with(|s| s.set(false));
+        }
+    }
+}
+
 pub(crate) fn before_submission(f: fn()) {
     let mut h = HOOKS.write().unwrap_or_else(|e| e.into_inner());
     if h.contains(&f) {
@@ -465,7 +492,7 @@ impl Engine {
     fn submit_any(&self, lists: &[raw::CommandBuffer], wait: &[(raw::Semaphore, raw::PipelineStageFlags)], signal: &[raw::Semaphore], tw: &[(raw::Semaphore, u64)], ts: &[(raw::Semaphore, u64)], fence: raw::Fence) {
         // The hooks (`before_submission`) and this submission as one step.
         let hooks = *HOOKS.read().unwrap_or_else(|e| e.into_inner());
-        let _step = (!hooks.is_empty()).then(|| locked(&STEP));
+        let _step = (!hooks.is_empty()).then(|| Step::take());
         for f in hooks {
             f();
         }

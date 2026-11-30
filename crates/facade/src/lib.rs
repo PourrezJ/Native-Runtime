@@ -157,14 +157,23 @@ pub mod onyx {
     pub fn map_tiles_now(resource: &crate::Win32::Graphics::Direct3D12::ID3D12Resource, runs: &[(u32, u32, &crate::Win32::Graphics::Direct3D12::ID3D12Heap, u32)]) -> Result<(), String> {
         crate::Win32::Graphics::Direct3D12::map_tiles_now(resource, runs)
     }
-    /// The processor's writes to `[at, at+len)` tracked from now on (`win::writes::track`).
-    pub fn track_writes(at: usize, len: usize) -> Result<(), String> {
-        win::writes::track(at, len)
+    /// No submission reaches the card until the guard is dropped (the calling thread's own,
+    /// made while it holds one, excepted): what is done meanwhile is one step for the card.
+    pub fn hold_submissions() -> impl Drop {
+        crate::work::Step::take()
     }
-    /// The pages of `[at, at+len)` written since last asked, appended to `out` as runs
-    /// (`win::writes::take`); the number of pages.
-    pub fn take_written(at: usize, len: usize, out: &mut Vec<(usize, usize)>) -> Result<usize, String> {
-        win::writes::take(at, len, out)
+    /// The bytes behind an address of ours, through the memory file holding them, whatever the
+    /// pages' protections (`win::memory::read_behind`, `write_behind`).
+    pub fn read_behind(at: usize, out: &mut [u8]) -> Result<(), String> {
+        win::memory::read_behind(at, out)
+    }
+    pub fn write_behind(at: usize, bytes: &[u8]) -> Result<(), String> {
+        win::memory::write_behind(at, bytes)
+    }
+    /// Faults caught on every thread (the run's report, and the access hook vectored handlers
+    /// hang on): what the program does at its start.
+    pub fn catch_faults() {
+        win::fault::install()
     }
     /// Returns once the card has done all work given to it before the call.
     pub fn drain() -> Result<(), String> {

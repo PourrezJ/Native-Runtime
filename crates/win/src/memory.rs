@@ -291,6 +291,30 @@ pub fn lend(base: usize) -> Result<Lease, String> {
     Ok(Lease { file: b.file, offset: b.offset, len: a.size as u64, arena })
 }
 
+/// The bytes behind `[at, at+out.len())` read through the memory file holding them, whatever
+/// the pages' protections (one private allocation or view with a file behind it).
+pub fn read_behind(at: usize, out: &mut [u8]) -> Result<(), String> {
+    let (file, offset) = behind(at, out.len())?;
+    file.read_exact_at(out, offset).map_err(|e| format!("{:#x} bytes at {at:#x} unread from its file: {e}", out.len()))
+}
+
+/// `bytes` written behind `[at, at+bytes.len())` through the memory file holding them, whatever
+/// the pages' protections.
+pub fn write_behind(at: usize, bytes: &[u8]) -> Result<(), String> {
+    let (file, offset) = behind(at, bytes.len())?;
+    file.write_all_at(bytes, offset).map_err(|e| format!("{:#x} bytes at {at:#x} unwritten to its file: {e}", bytes.len()))
+}
+
+fn behind(at: usize, len: usize) -> Result<(Arc<File>, u64), String> {
+    let t = TABLE.lock().unwrap();
+    let (base, a) = containing(&t, at).ok_or_else(|| format!("{at:#x} is in no allocation"))?;
+    let b = a.backing.as_ref().ok_or_else(|| format!("the allocation at {base:#x} has no memory file behind it"))?;
+    if at + len > base + a.size {
+        return Err(format!("{len:#x} bytes at {at:#x} run past the allocation at {base:#x}"));
+    }
+    Ok((b.file.clone(), b.offset + (at - base) as u64))
+}
+
 /// Each page's protection (0: reserved, not committed). A range none of whose pages was ever
 /// committed keeps no list: the runtime's memory crate reserves every free range of the address
 /// space for a moment (its fence around a card heap's placement), a hundred terabytes at a
