@@ -128,7 +128,7 @@ pub(crate) fn piece_ranges() -> Vec<(usize, usize)> {
 
 const POOL_TARGETS: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0);
 static POOL_TO_CARD: host::Counter = host::Counter::new("mem: write-only pool resources the card writes, homed in a card heap (the pool in PC memory)");
-static KEPT_IN_PC: host::Counter = host::Counter::new("mem: placeholder-area resources kept in PC memory opened for the card (ONYX_MEM_POOL_IN_PC=1: no fenced heaps)");
+static KEPT_IN_PC: host::Counter = host::Counter::new("mem: placeholder-area resources kept in PC memory opened for the card (ONYX_MEM_AREA_ON_CARD=0, or unset with the pool in PC memory: no fenced heaps)");
 static MADE: host::Counter = host::Counter::new("mem: placeholder-area resources made");
 static TO_CARD: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a card heap (targets, shader-written)");
 static IN_PIECE: host::Counter = host::Counter::new("mem: placeholder-area resources homed in a piece on the card");
@@ -194,7 +194,7 @@ fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Resourc
     // resource and views them past their own length up to the arena's end (X-703, gate5g), which
     // a card heap of the buffer's own size refuses.
     let target = flags.0 & targets.0 != 0 && !buffer;
-    let card_written = buffer && wants_card_home(flags, crate::card::in_pc(), va, len);
+    let card_written = buffer && wants_card_home(flags, !crate::card::on_card(crate::card::OnCard::Area), va, len);
     let target = target || card_written;
     if card_written {
         card_written_made(va, len);
@@ -232,7 +232,7 @@ fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Resourc
             return ResourceHome::PcMemory;
         }
     }
-    if crate::card::in_pc() {
+    if !crate::card::on_card(crate::card::OnCard::Area) {
         KEPT_IN_PC.hit();
         return ResourceHome::PcMemory;
     }
@@ -510,8 +510,7 @@ pub(crate) fn card_only(what: &str) -> bool {
 }
 
 pub(crate) fn graphics_heap_goes_to_card() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ONYX_MEM_GRAPHICS_HEAP_ON_CARD").as_deref() != Ok("0"))
+    crate::card::on_card(crate::card::OnCard::GraphicsHeap)
 }
 
 /// Whether the graphics heap at `base` has moved its card-read parts onto the card.
@@ -536,9 +535,6 @@ fn while_fenced() {
 }
 
 fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), String> {
-    if crate::card::in_pc() {
-        return Err("ONYX_MEM_POOL_IN_PC=1: no fenced card heaps".into());
-    }
     let dev = crate::card::device0().ok_or("no device yet")?;
     let ty = crate::card::upload_heap_type(&dev);
     if ty != D3D12_HEAP_TYPE_GPU_UPLOAD {
@@ -568,10 +564,17 @@ fn to_upload(va: usize, len: usize) -> Result<(ID3D12Heap, ID3D12Resource), Stri
     // it during the walk. A narrowing, not a closing: one made during CreateHeap itself (the
     // driver's one-time wait at the first fenced heap is 15 s on the card) still can; placement
     // before the game holds the range closes that (w-r3o).
+    // On Linux the place is named instead (`onyx::place_next`): no fence (a walk that reserves
+    // every free range of the size, and the driver's mapping then finds no other place at all).
+    #[cfg(windows)]
     let fenced = crate::card::fence(len, va, len);
+    #[cfg(not(windows))]
+    let fenced: Vec<usize> = Vec::new();
     #[cfg(test)]
     while_fenced();
     free_range(va, len);
+    #[cfg(not(windows))]
+    windows::onyx::place_next(va, len);
     let made = crate::card::make_heap(&dev, ty, len, D3D12_HEAP_FLAG_NONE);
     let release = |fenced: Vec<usize>| {
         for f in fenced {

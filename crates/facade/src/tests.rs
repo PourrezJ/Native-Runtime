@@ -679,6 +679,186 @@ fn buffers_live_in_the_cards_memory_and_are_mapped_addressed_and_sized() {
     }
 }
 
+/// A page protected to be told of its first touch: the access reaches the vectored handler
+/// (read or write, the address), which opens the page and continues it; the access then runs.
+#[test]
+fn an_access_to_a_protected_page_reaches_the_vectored_handler_which_continues_it() {
+    static SEEN: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    unsafe extern "system" fn opened(p: *mut EXCEPTION_POINTERS) -> i32 {
+        unsafe {
+            let r = &*(*p).ExceptionRecord;
+            if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || (*(*p).ContextRecord).Rip == 0 {
+                return 0;
+            }
+            let (write, at) = (r.ExceptionInformation[0], r.ExceptionInformation[1]);
+            let page = at & !(PAGE - 1);
+            if page != BASE.load(Ordering::Relaxed) && page != BASE.load(Ordering::Relaxed) + PAGE {
+                return 0;
+            }
+            SEEN.lock().unwrap().push((write, at));
+            let mut old = PAGE_PROTECTION_FLAGS(0);
+            VirtualProtect(page as _, PAGE, PAGE_READWRITE, &mut old).unwrap();
+            -1
+        }
+    }
+    static BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    unsafe {
+        win::fault::install();
+        let r = VirtualAlloc(None, LINE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+        BASE.store(r, Ordering::Relaxed);
+        *((r + PAGE + 8) as *mut u64) = 0x1234;
+        let mut old = PAGE_PROTECTION_FLAGS(0);
+        VirtualProtect(r as _, 2 * PAGE, PAGE_NOACCESS, &mut old).unwrap();
+        let token = AddVectoredExceptionHandler(1, Some(opened));
+        assert!(!token.is_null());
+        // A read of the second page, then a write to the first.
+        assert_eq!(std::ptr::read_volatile((r + PAGE + 8) as *const u64), 0x1234);
+        std::ptr::write_volatile((r + 16) as *mut u64, 7);
+        assert_eq!(*(r as *const u64).add(2), 7);
+        assert_eq!(*SEEN.lock().unwrap(), [(0, r + PAGE + 8), (1, r + 16)]);
+        VirtualFree(r as _, 0, MEM_RELEASE).unwrap();
+    }
+}
+
+/// A measurement (cardmem), run alone: `cargo test -p facade --offline card_read_rates --
+/// --ignored --nocapture`. How fast the card reads 256 MiB of its own memory, of system memory its
+/// driver allocated (an upload heap), and of the process's own memory given to it by file (a
+/// dma-buf of a memory file's 4 KiB pages, as the game's memory is given): once whole, and as
+/// 16,384 copies of 4 KiB scattered over it (a page each, in a shuffled order). Wall time of one
+/// submission of each, the best of three; the figures are printed, nothing is asserted.
+#[test]
+#[ignore]
+fn card_read_rates() {
+    unsafe {
+        let dev = device();
+        let dev3: ID3D12Device3 = dev.cast().unwrap();
+        let len = 256usize << 20;
+        let own = committed(&dev, D3D12_HEAP_TYPE_DEFAULT, len as u64);
+        let driver = committed(&dev, D3D12_HEAP_TYPE_UPLOAD, len as u64);
+        let at = VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+        written(at as *mut u8, len);
+        let heap = dev3.OpenExistingHeapFromAddress::<ID3D12Heap>(at as _).unwrap();
+        let mut given: Option<ID3D12Resource> = None;
+        dev.CreatePlacedResource(&heap, 0, &buffer_of(len as u64, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER), D3D12_RESOURCE_STATE_COMMON, None, &mut given).unwrap();
+        let given = given.unwrap();
+        let dst = committed(&dev, D3D12_HEAP_TYPE_DEFAULT, len as u64);
+        let card = dev.card();
+        let mut order: Vec<u64> = (0..(len / 0x4000) as u64).map(|i| i * 0x4000).collect();
+        // A fixed shuffle (no randomness source needed).
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for i in (1..order.len()).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            order.swap(i, (x % (i as u64 + 1)) as usize);
+        }
+        for (name, src) in [("the card's own memory", &own), ("system memory its driver allocated", &driver), ("the process's memory given by file", &given)] {
+            let (s, d) = (src.buffer().unwrap().raw(), dst.buffer().unwrap().raw());
+            let time = |regions: &[vk::ash::vk::BufferCopy]| {
+                (0..3)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        card.run(|list| card.device.cmd_copy_buffer(list, s, d, regions)).unwrap();
+                        t.elapsed().as_secs_f64()
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            let whole = time(&[vk::ash::vk::BufferCopy { src_offset: 0, dst_offset: 0, size: len as u64 }]);
+            let pages: Vec<vk::ash::vk::BufferCopy> = order.iter().map(|&o| vk::ash::vk::BufferCopy { src_offset: o, dst_offset: o, size: 0x1000 }).collect();
+            let scattered = time(&pages);
+            eprintln!("cardmem: {name}: whole {:.0} MB/s ({:.1} ms); 4 KiB pages scattered {:.0} MB/s ({:.1} ms)", len as f64 / 1e6 / whole, whole * 1e3, (pages.len() * 0x1000) as f64 / 1e6 / scattered, scattered * 1e3);
+        }
+        drop((given, heap));
+        VirtualFree(at as _, 0, MEM_RELEASE).unwrap();
+    }
+}
+
+/// The card's bytes `[off, off+len)` of `from`, copied into a read-back buffer by the card.
+unsafe fn card_bytes(dev: &ID3D12Device, from: &ID3D12Resource, off: u64, len: usize) -> Vec<u8> {
+    unsafe {
+        let back = committed(dev, D3D12_HEAP_TYPE_READBACK, len as u64);
+        let (src, dst) = (from.buffer().unwrap().raw(), back.buffer().unwrap().raw());
+        let card = dev.card();
+        card.run(|list| card.device.cmd_copy_buffer(list, src, dst, &[vk::ash::vk::BufferCopy { src_offset: off, dst_offset: 0, size: len as u64 }])).unwrap();
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).unwrap();
+        let v = std::slice::from_raw_parts(p as *const u8, len).to_vec();
+        back.Unmap(0, None);
+        v
+    }
+}
+
+/// An overlay (`onyx::overlay_next`): a GPU upload heap's card memory mapped over part of
+/// private memory already opened for the card, as the memory crate moves the ranges of the
+/// game's pool the card writes. The processor then reads and writes the card's memory at those
+/// addresses (the very bytes the card reads through the new heap's buffer); the pages under it
+/// keep what they held, and the allocation around it is untouched; when the heap goes, the pages
+/// are the processor's again. Refused: a range off the line, outside one committed private
+/// allocation, or over another overlay.
+#[test]
+fn a_card_heap_laid_over_private_memory_is_what_the_processor_sees_there_until_it_goes() {
+    unsafe {
+        let dev = device();
+        if dev.card().placed_alignment().is_none() {
+            eprintln!("skipped: {} cannot place a mapping", dev.card().name());
+            return;
+        }
+        let dev3: ID3D12Device3 = dev.cast().unwrap();
+        let (at, len) = (0x5601_2000_0000usize, 64 * LINE); // an address no other test uses
+        assert_eq!(VirtualAlloc(Some(at as _), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize, at);
+        written(at as *mut u8, len);
+        // The whole allocation opened for the card first (the pool's slow form).
+        let opened = dev3.OpenExistingHeapFromAddress::<ID3D12Heap>(at as _).unwrap();
+        let mut whole: Option<ID3D12Resource> = None;
+        dev.CreatePlacedResource(&opened, 0, &buffer_of(len as u64, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER), D3D12_RESOURCE_STATE_COMMON, None, &mut whole).unwrap();
+        let whole = whole.unwrap();
+        // Refusals: off the line, past the allocation, outside any allocation.
+        assert!(!crate::onyx::overlay_next(at + 0x1000, LINE));
+        assert!(!crate::onyx::overlay_next(at + len - LINE, 2 * LINE));
+        assert!(!crate::onyx::overlay_next(0x5601_3000_0000, LINE));
+        // Over 16 lines from line 8: the bytes there kept, as the memory crate carries them.
+        let (o, olen) = (at + 8 * LINE, 16 * LINE);
+        let before = std::slice::from_raw_parts(o as *const u8, olen).to_vec();
+        assert!(crate::onyx::overlay_next(o, olen));
+        let ty = D3D12_HEAP_TYPE_GPU_UPLOAD;
+        let mut heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: olen as u64, Properties: D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() }, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS }, &mut heap).unwrap();
+        let heap = heap.unwrap();
+        let mut card: Option<ID3D12Resource> = None;
+        dev.CreatePlacedResource(&heap, 0, &buffer_of(olen as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut card).unwrap();
+        let card = card.unwrap();
+        let mut p = std::ptr::null_mut();
+        card.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut p)).unwrap();
+        assert_eq!(p as usize, o, "the card's memory is mapped over the range asked");
+        assert!(crate::onyx::overlaid(o + LINE, 1) && !crate::onyx::overlaid(at, 8 * LINE));
+        assert!(!crate::onyx::overlay_next(o + LINE, LINE), "not over another overlay");
+        // A fresh heap is zeroed: the processor sees the card's memory, not the pages under it.
+        assert!(std::slice::from_raw_parts(o as *const u8, LINE).iter().all(|&b| b == 0));
+        std::ptr::copy_nonoverlapping(before.as_ptr(), o as *mut u8, olen);
+        // The processor's writes at the address are what the card reads through the new buffer.
+        let mark: Vec<u8> = (0..olen).map(|i| (i * 7 + 3) as u8).collect();
+        std::ptr::copy_nonoverlapping(mark.as_ptr(), o as *mut u8, olen);
+        assert!(card_bytes(&dev, &card, 0, olen) == mark, "the card reads what the processor wrote over the range");
+        // The pages under it keep their bytes, and the rest of the allocation is as it was.
+        assert!(card_bytes(&dev, &whole, (o - at) as u64, olen) == before, "the pages under the overlay are untouched");
+        assert!(card_bytes(&dev, &whole, 0, 8 * LINE).iter().enumerate().all(|(i, &b)| b == pattern(i)));
+        let m = ask(o);
+        assert_eq!((m.AllocationBase as usize, m.State), (at, MEM_COMMIT), "the allocation stays whole");
+        // Gone: the pages under it are the processor's again.
+        // (Card memory goes once the work recorded before it has run: other tests' lists may
+        // hold it a moment.)
+        drop((card, heap));
+        let t = std::time::Instant::now();
+        while crate::onyx::overlaid(o, olen) && t.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!crate::onyx::overlaid(o, olen), "the overlay ends with its heap");
+        assert!(std::slice::from_raw_parts(o as *const u8, olen) == &before[..], "the file's pages are mapped back");
+        drop((whole, opened));
+        VirtualFree(at as _, 0, MEM_RELEASE).unwrap();
+    }
+}
+
 #[test]
 fn the_processors_own_memory_is_opened_as_a_heap_or_refused_as_documented() {
     unsafe {

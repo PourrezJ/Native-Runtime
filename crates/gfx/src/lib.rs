@@ -2251,6 +2251,7 @@ unsafe extern "win64" fn dev_create_srv(this: *mut c_void, res: *mut c_void, des
             let b = (*desc).Anonymous.Buffer;
             let elem = srv_elem(&*desc);
             views::set_address(game, pre(res).at.load(Relaxed) + b.FirstElement * elem);
+            mem::pool_viewed((pre(res).at.load(Relaxed) + b.FirstElement * elem) as usize, (b.NumElements as u64 * elem) as usize);
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             // Engine runs: the title's own view (typed, structured or raw) where its start lies on
             // its element's line in the real buffer.
@@ -2279,7 +2280,9 @@ static POOL_UAVS: host::Counter = host::Counter::new("gfx: unordered-access buff
 
 /// The census of unordered-access views into the write-only pool: each distinct range once (the
 /// first 16 logged), and the bytes they cover, as a gauge (MB).
-fn pool_uav(va: u64, len: u64) {
+fn pool_uav(va: u64, len: u64, res: (u64, Option<D3D12_RESOURCE_DESC>)) {
+    // The pool kept in PC memory: what the card writes there may take card memory first.
+    mem::pool_written(va as usize, len as usize);
     if !mem::region_at(va as usize).is_some_and(|r| r.home == mem::Home::WriteOnlyPool) {
         return;
     }
@@ -2289,7 +2292,7 @@ fn pool_uav(va: u64, len: u64) {
     let m = g.get_or_insert_with(Default::default);
     if m.insert(va, len).is_none() {
         if m.len() <= 16 {
-            host::log!("gfx: an unordered-access view into the write-only pool at {va:#x}, {len} bytes");
+            host::log!("gfx: an unordered-access view into the write-only pool at {va:#x}, {len} bytes, on a resource at {:#x} of {} bytes, flags {:#x}", res.0, res.1.map_or(0, |d| d.Width), res.1.map_or(0, |d| d.Flags.0));
         }
         // Bytes covered, overlaps counted once.
         let (mut end, mut bytes) = (0u64, 0u64);
@@ -2338,7 +2341,7 @@ unsafe extern "win64" fn dev_create_uav(this: *mut c_void, res: *mut c_void, cou
             let b = (*desc).Anonymous.Buffer;
             let elem = uav_elem(&*desc);
             views::set_address(game, pre(res).at.load(Relaxed) + b.FirstElement * elem);
-            pool_uav(pre(res).at.load(Relaxed) + b.FirstElement * elem, b.NumElements as u64 * elem);
+            pool_uav(pre(res).at.load(Relaxed) + b.FirstElement * elem, b.NumElements as u64 * elem, (pre(res).at.load(Relaxed), rd));
             let (real, off, left) = part_at(res, b.FirstElement * elem);
             if engine::on() && !structured_on_host_raw(buffer_format((*desc).Format, b.StructureByteStride), b.StructureByteStride, b.Flags.0 & 1 != 0) {
                 if let Some(first) = title_first(off, left, elem, b.NumElements, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0) {
@@ -3246,6 +3249,14 @@ fn is_split(res: *mut c_void) -> bool {
 
 /// Where byte `off` of a game resource is: (the real resource, the offset in it, bytes left there).
 fn part_at(res: *mut c_void, off: u64) -> (*mut c_void, u64, u64) {
+    // A range of the pool moved onto card memory after the resource was made (mem's overlays):
+    // its home now, by address. The overlay's buffer lives for the run.
+    let va = pre(res).at.load(Relaxed).wrapping_add(off);
+    if mem::overlaid(va as usize) {
+        if let Some(h) = mem::buffer_home(va, mem::Access::Unknown) {
+            return (h.resource.as_raw(), h.offset, h.contiguous);
+        }
+    }
     if is_split(res) {
         let ps = pre(res).parts.get().unwrap();
         let Some(p) = ps.iter().find(|p| (p.offset..p.offset + p.len).contains(&off)) else {
@@ -3607,6 +3618,10 @@ unsafe extern "win64" fn dev_uav_at(this: *mut c_void, res: *const D3D12_RESOURC
     views::set_facts(game, uav_facts(Some(r), Some(&v)));
     views::set_owner(game, OWNER_AT | unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) } as usize, v.ViewDimension.0 as u32);
     let addr = unsafe { std::ptr::read_unaligned((view as *const u8).add(0x28) as *const u64) };
+    if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER && addr != 0 {
+        let (b, elem) = (unsafe { v.Anonymous.Buffer }, uav_elem(&v));
+        mem::pool_written((addr + b.FirstElement * elem) as usize, (b.NumElements as u64 * elem) as usize);
+    }
     let at = outside_class_at_remake(home_at(&r, addr, mem::Access::Write), v.Format, false);
     if matches!(at, AtHome::NoTexture) && addr != 0 && r.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
         pending::keep(game, r, unsafe { std::ptr::read_unaligned(view as *const [u64; 6]) }, true);
@@ -5075,6 +5090,9 @@ unsafe extern "win64" fn dev_create_at(this: *mut c_void, va: u64, desc: *const 
         hr
     };
     let by_stream = streamed.is_some();
+    // Its home lookups mark nothing of the pool (mem's `pool_written`): its parts are found by
+    // address again where the pool moved (`part_at`).
+    let making = mem::making();
     let hr = match streamed {
         Some(t) => {
             STREAMED.hit();
@@ -5161,6 +5179,7 @@ unsafe extern "win64" fn dev_create_at(this: *mut c_void, va: u64, desc: *const 
         },
         },
     };
+    drop(making);
     if hr.is_err() {
         host::log!("gfx: resource at {va:#x} failed {hr:?}: dim {} {}x{}x{} format {} flags {:#x} layout {}", d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.Format.0, d.Flags.0, layout.0);
         return hr;

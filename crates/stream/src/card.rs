@@ -1971,6 +1971,23 @@ impl D3dCard {
             host::meter::gauge(heap_gauge(kind, "coming back"), mb(waiting, unit));
             host::meter::gauge(heap_gauge(kind, "coming back, past the copy fence, waiting for a card mark"), mb(on_mark, unit));
         }
+        // (cardmem) Card memory of streamed textures by whether the game still holds the texture's
+        // object: one stream keeps after gfx let the game's object go is a copy nothing of the
+        // game's can reach any more (until the address is described again).
+        let (mut live, mut gone, mut n_gone) = (0u64, 0u64, 0u64);
+        for t in self.textures.values() {
+            // A texture made whole holds its own memory: its console size stands for it.
+            let tiles: u64 = if !t.reserved && t.small.is_none() { t.len } else { t.heaps.values().flatten().chain(t.packed_heap.iter().flatten()).map(|r| r.2).sum::<u64>() * tile + t.small.map_or(0, |r| r.2 * 4096) };
+            if only_ours(&t.res) {
+                gone += tiles;
+                n_gone += 1;
+            } else {
+                live += tiles;
+            }
+        }
+        host::meter::gauge("stream: card memory of streamed textures the game still holds MB", (live >> 20) as f64);
+        host::meter::gauge("stream: card memory of streamed textures the game let go (stream's copy only) MB", (gone >> 20) as f64);
+        host::meter::gauge("stream: streamed textures the game let go, kept by stream", n_gone as f64);
     }
 
     /// Before a take that may give up to `n` window tiles card memory (a DirectStorage arrival, a

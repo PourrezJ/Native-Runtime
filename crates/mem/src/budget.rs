@@ -171,6 +171,9 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
         for (name, v) in gauges(&f, streamed, &info, w) {
             host::meter::gauge(name, v);
         }
+        if crate::written::on() {
+            host::meter::gauge("mem: write-only pool ranges the card writes on card memory MB", (crate::written::moved_bytes() >> 20) as f64);
+        }
         // (lane I2) The shared segment each second: system memory the card reaches. Ours there is
         // the PC memory mem opened for the card; the rest is the runtime's and driver's own (upload
         // and read-back heaps among them) and what Windows demoted from the card over its budget.

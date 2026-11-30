@@ -159,17 +159,18 @@ pub type PVECTORED_EXCEPTION_HANDLER = Option<unsafe extern "system" fn(exceptio
 static HANDLERS: Mutex<Vec<(usize, unsafe extern "system" fn(*mut EXCEPTION_POINTERS) -> i32)>> = Mutex::new(Vec::new());
 static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
-/// NOT YET WORKING ON LINUX: the handler is only recorded. Faults are not yet delivered to it:
-/// nothing here turns a Linux signal (SIGSEGV, SIGTRAP) into an EXCEPTION_POINTERS and calls
-/// the list, so a page a crate protects to be told of its first touch (mem's watch, census
-/// and residue) is not reported: the touch ends the process as any stray access does. What is
-/// done: `handler` is put in the list (`first` non-zero: before the others, as on Windows) and
-/// a non-null token comes back, so the registering code runs as written; `vectored_handlers`
-/// gives the list to the fault machinery when it is written. A null handler gives null.
+/// The handler is put in the list (`first` non-zero: before the others, as on Windows) and a
+/// non-null token comes back; a null handler gives null. Access violations only are delivered
+/// (`delivered`, through `win::fault`'s access hook): a page a crate protects to be told of its
+/// first touch (mem's watch, census and residue) reaches its handler, which sees the record's
+/// code, the read or write and the address, and the context's instruction address (the other
+/// registers read zero, and a change to them is not applied). Any other fault, or one no handler
+/// continues, ends the run with `win::fault`'s report.
 pub unsafe fn AddVectoredExceptionHandler(first: u32, handler: PVECTORED_EXCEPTION_HANDLER) -> *mut c_void {
     let Some(handler) = handler else {
         return std::ptr::null_mut();
     };
+    win::fault::set_access_hook(delivered);
     let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut list = HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
     let at = if first != 0 { 0 } else { list.len() };
@@ -177,8 +178,27 @@ pub unsafe fn AddVectoredExceptionHandler(first: u32, handler: PVECTORED_EXCEPTI
     token as *mut c_void
 }
 
-/// The handlers registered so far, first to be called first. Not a Windows function: the seam
-/// for the signal handler that will deliver faults (see `AddVectoredExceptionHandler`).
+/// An access violation at `at` (a write or a read) by the instruction at `rip`, handed to the
+/// handlers in order: true when one continues it (-1).
+fn delivered(at: usize, write: bool, rip: usize) -> bool {
+    // No lock: the faulting thread may hold the list's (a handler being added); it is then passed.
+    // Nothing allocated here either (the faulting code may be in the allocator): the first 16.
+    let Ok(list) = HANDLERS.try_lock() else { return false };
+    let mut handlers = [None; 16];
+    for (i, h) in list.iter().take(16).enumerate() {
+        handlers[i] = Some(h.1);
+    }
+    drop(list);
+    let mut record = EXCEPTION_RECORD { ExceptionCode: crate::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION, ExceptionAddress: rip as *mut c_void, NumberParameters: 2, ..Default::default() };
+    record.ExceptionInformation[0] = write as usize;
+    record.ExceptionInformation[1] = at;
+    let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+    context.Rip = rip as u64;
+    let mut p = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context };
+    handlers.into_iter().flatten().any(|h| unsafe { h(&mut p) } == -1)
+}
+
+/// The handlers registered so far, first to be called first. Not a Windows function.
 pub fn vectored_handlers() -> Vec<unsafe extern "system" fn(*mut EXCEPTION_POINTERS) -> i32> {
     HANDLERS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|h| h.1).collect()
 }

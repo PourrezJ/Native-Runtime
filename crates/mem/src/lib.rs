@@ -49,6 +49,8 @@ mod streaming;
 pub mod census;
 mod watch;
 mod viewed;
+mod written;
+pub use written::{making, overlaid, pool_viewed, pool_written};
 
 pub use budget::set_streamed;
 pub use card::{attach_device, write_only_heaps, WINDOW};

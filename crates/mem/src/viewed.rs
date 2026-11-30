@@ -19,6 +19,8 @@ static STALE: host::Counter = host::Counter::new("mem: pages of the write-only p
 /// A view at a GPU address over `[va, va+len)`: its pages in placeholder regions are noted.
 pub fn viewed(va: u64, len: u64) {
     let (va, len) = (va as usize, len.max(1) as usize);
+    // Its lines of the write-only pool keep their home (written.rs).
+    crate::written::touched(va, len, "a view at an address");
     // The write-only placeholder area only (row G's region): the streaming windows remap their
     // pages all the time by design, and stream follows those maps itself.
     // ponytail: a global lock and a region lookup per view made at an address; drop once a run shows 0.

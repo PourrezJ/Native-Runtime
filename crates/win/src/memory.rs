@@ -752,11 +752,20 @@ fn released(base: usize, size: usize) {
 ///   any address, and below that only when nothing above is free. Under a fence that is the
 ///   hole left in it; with no fence it is where Windows too puts an allocation first: low.
 pub unsafe fn held_for_mapping(len: usize, r: Requirements) -> usize {
-    let mut t = TABLE.lock().unwrap();
     let align = if r.alignment == 0 { LINE } else { r.alignment };
+    // A place asked by this thread (`overlay_next`, `place_next`) for exactly this length.
+    let (o, ol, over) = OVERLAY.with(|x| x.replace((0, 0, false)));
+    let asked = o != 0 && ol == len && o % align == 0;
+    if asked && over {
+        OVERLAYS.lock().unwrap().insert(o, len);
+        return o;
+    }
+    let mut t = TABLE.lock().unwrap();
     let (start, end) = RELEASED.with(|x| x.get());
     let fits = start != 0 && start + len <= end && start % align == 0 && start >= r.lowest && (r.highest_end == 0 || start + len - 1 <= r.highest_end);
-    let at = if fits && unsafe { reserve(start, len) } == start {
+    let at = if asked && unsafe { reserve(o, len) } == o {
+        o
+    } else if fits && unsafe { reserve(start, len) } == start {
         RELEASED.with(|x| x.set((0, 0)));
         start
     } else {
@@ -775,6 +784,71 @@ pub unsafe fn held_for_mapping(len: usize, r: Requirements) -> usize {
     at
 }
 
+thread_local! {
+    /// The overlay this thread asked for its next `held_for_mapping` (`overlay_next`): (start,
+    /// length); (0, 0): none.
+    static OVERLAY: std::cell::Cell<(usize, usize, bool)> = const { std::cell::Cell::new((0, 0, false)) };
+}
+
+/// Card mappings laid over private memory of ours (`overlay_next`): start -> length.
+static OVERLAYS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// The next `held_for_mapping` of this thread, for exactly `len` bytes, answers `[at, at+len)`:
+/// a range inside private memory of ours, whose pages a mapping of the card's memory is to
+/// replace for the processor (an overlay). The allocation stays whole in the table, as the
+/// game made it, and its file keeps its pages (a lease on them, the card's dma-buf of them, still
+/// holds them): only what the processor sees at those addresses changes, from the call that
+/// maps there on. When that mapping ends (`unmap_view` of `at`) the file's pages are mapped there
+/// again. False, and nothing asked, unless the range lies on the 64 KiB line inside one private
+/// allocation whose pages are all committed and backed by its file, and over no other overlay.
+pub fn overlay_next(at: usize, len: usize) -> bool {
+    // (0 bytes: whatever this thread asked and no mapping took is forgotten.)
+    OVERLAY.with(|x| x.set((0, 0, false)));
+    if len == 0 || at % LINE != 0 || len % LINE != 0 {
+        return false;
+    }
+    let t = TABLE.lock().unwrap();
+    let Some((base, a)) = containing(&t, at) else { return false };
+    let first = (at - base) / PAGE;
+    let ok = a.kind == Kind::Private && a.backing.is_some() && at + len <= base + a.size && !a.pages.any_reserved(first..first + len / PAGE);
+    drop(t);
+    if !ok || OVERLAYS.lock().unwrap().range(..at + len).next_back().is_some_and(|(&s, &l)| s + l > at) {
+        return false;
+    }
+    OVERLAY.with(|x| x.set((at, len, true)));
+    true
+}
+
+/// The next `held_for_mapping` of this thread, for exactly `len` bytes, takes `[at, at+len)` when
+/// that range is free then (a caller that has just freed the place it wants a heap at says so,
+/// rather than leave it to be found: the memory crate's moves onto the card). Elsewhere, or not
+/// free: as `held_for_mapping` chooses. False for a range off the 64 KiB line.
+pub fn place_next(at: usize, len: usize) -> bool {
+    OVERLAY.with(|x| x.set((0, 0, false)));
+    if len == 0 || at % LINE != 0 || len % LINE != 0 {
+        return false;
+    }
+    OVERLAY.with(|x| x.set((at, len, false)));
+    true
+}
+
+/// Whether `[at, at+len)` meets a card mapping laid over our memory (`overlay_next`).
+pub fn overlaid(at: usize, len: usize) -> bool {
+    OVERLAYS.lock().unwrap().range(..at + len).next_back().is_some_and(|(&s, &l)| s + l > at)
+}
+
+/// An overlay's end: the file's pages of the allocation under `[at, at+len)` mapped there again,
+/// with the allocation's protection (their bytes are what they were when the overlay began).
+unsafe fn overlay_end(at: usize, len: usize) -> bool {
+    use std::os::fd::AsRawFd;
+    let t = TABLE.lock().unwrap();
+    let Some((base, a)) = containing(&t, at) else { return false };
+    let Some(b) = a.backing.as_ref() else { return false };
+    let bits = prot(a.pages.at((at - base) / PAGE)).unwrap_or(3);
+    let p = unsafe { mmap(at as *mut c_void, len, bits, MAP_SHARED | MAP_FIXED, b.file.as_raw_fd(), (b.offset + (at - base) as u64) as i64) } as usize;
+    p == at
+}
+
 /// The allocation that starts at `base`: its size; None when no allocation of ours starts
 /// there (Windows' own question is VirtualQuery's AllocationBase and a walk of its regions).
 pub fn allocation_size(base: usize) -> Option<usize> {
@@ -783,6 +857,9 @@ pub fn allocation_size(base: usize) -> Option<usize> {
 
 /// A view unmapped. `preserve`: its range becomes a placeholder again; else it is free.
 pub unsafe fn unmap_view(at: usize, preserve: bool) -> bool {
+    if let Some(len) = OVERLAYS.lock().unwrap().remove(&at) {
+        return unsafe { overlay_end(at, len) };
+    }
     let mut t = TABLE.lock().unwrap();
     let Some(len) = t.get(&at).filter(|a| a.kind == Kind::View).map(|a| a.size) else {
         crate::fail(crate::ERROR_INVALID_ADDRESS);

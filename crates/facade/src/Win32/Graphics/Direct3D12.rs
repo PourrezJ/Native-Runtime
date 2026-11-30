@@ -1110,14 +1110,20 @@ impl ID3D12Device3 {
 ///   `GetCustomHeapProperties`) is a default heap's memory; write-combined in L0 an upload
 ///   heap's; write-back in L0 a read-back heap's; either of those two in L1 a GPU upload heap's.
 /// Anything else is no heap Direct3D makes: E_INVALIDARG.
+///
+/// `ONYX_UPLOAD_ON_CARD=1` (a measuring switch, off unless set): upload heaps, and the custom
+/// heaps that are theirs, take the card's own memory the processor writes (`Place::CardWritable`,
+/// as a GPU upload heap), so the card reads what the processor wrote there from its own memory.
 fn place_of(p: &D3D12_HEAP_PROPERTIES) -> Result<vk::Place> {
+    static UPLOAD_ON_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let upload = if *UPLOAD_ON_CARD.get_or_init(|| std::env::var("ONYX_UPLOAD_ON_CARD").as_deref() == Ok("1")) { vk::Place::CardWritable } else { vk::Place::System };
     Ok(match (p.Type, p.CPUPageProperty, p.MemoryPoolPreference) {
         (D3D12_HEAP_TYPE_DEFAULT, ..) => vk::Place::Card,
-        (D3D12_HEAP_TYPE_UPLOAD, ..) => vk::Place::System,
+        (D3D12_HEAP_TYPE_UPLOAD, ..) => upload,
         (D3D12_HEAP_TYPE_READBACK, ..) => vk::Place::SystemCached,
         (D3D12_HEAP_TYPE_GPU_UPLOAD, ..) => vk::Place::CardWritable,
         (D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_MEMORY_POOL_L1 | D3D12_MEMORY_POOL_L0) => vk::Place::Card,
-        (D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_MEMORY_POOL_L0) => vk::Place::System,
+        (D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE, D3D12_MEMORY_POOL_L0) => upload,
         (D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0) => vk::Place::SystemCached,
         (D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE | D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L1) => vk::Place::CardWritable,
         _ => return Err(Error::new(E_INVALIDARG, format!("heap type {} with page property {} in pool {} is no heap Direct3D makes", p.Type.0, p.CPUPageProperty.0, p.MemoryPoolPreference.0))),

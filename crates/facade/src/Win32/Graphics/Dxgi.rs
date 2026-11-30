@@ -183,6 +183,10 @@ impl IDXGIAdapter3 {
         }
         let heaps = behind(&self.0).0.budget();
         let of = |f: fn(&vk::HeapUse) -> u64| heaps.iter().filter(|h| h.device_local == local).map(f).sum::<u64>();
+        // (cardmem) The driver's figure is all the process holds, its own allocations too; beside
+        // it, what was allocated through us: the difference is the driver's (programs, page tables).
+        let (ours_local, ours_other) = behind(&self.0).0.allocated();
+        host::meter::gauge(if local { "facade: card memory allocated through vk::Card MB" } else { "facade: system memory allocated or imported through vk::Card MB" }, ((if local { ours_local } else { ours_other }) >> 20) as f64);
         unsafe { *pvideomemoryinfo = DXGI_QUERY_VIDEO_MEMORY_INFO { Budget: of(|h| h.budget), CurrentUsage: of(|h| h.usage), AvailableForReservation: 0, CurrentReservation: 0 } };
         Ok(())
     }

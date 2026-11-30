@@ -61,10 +61,11 @@ pub(crate) fn pool_bytes() -> (usize, bool) {
 
 /// `ONYX_MEM_POOL_IN_PC=1`: the write-only pool stays the game's own PC memory, opened as a
 /// heap for the card at its first bind (the slow form, every bind counted): no fence and so no
-/// driver wait at boot (15-30 s), and 2.2 GB of the card left to what it renders. Nothing else
-/// is fenced either (the graphics heap, the placeholder area's pieces, the uncached commits stay
-/// PC memory opened for the card): the driver's wait comes at the first fenced heap, whichever
-/// it is (gate5e: the graphics heap's move waited past the game's 18 s watchdog). The buffer
+/// driver wait at boot (15-30 s), and 2.2 GB of the card left to what it renders. Unless their
+/// own switches say otherwise (`on_card`), nothing else is fenced either (the graphics heap, the
+/// placeholder area's pieces, the uncached commits stay PC memory opened for the card): on
+/// Windows the driver's wait comes at the first fenced heap, whichever it is (gate5e: the
+/// graphics heap's move waited past the game's 18 s watchdog). The buffer
 /// over opened memory takes unordered access (the game's views into the pool, gate5a); an upload
 /// heap's does not. Tests set it with `set_in_pc`.
 ///
@@ -83,6 +84,35 @@ pub(crate) fn in_pc() -> bool {
 #[cfg(test)]
 pub(crate) fn set_in_pc() {
     let _ = IN_PC.set(true);
+}
+
+/// The card-read classes other than the pool that can go onto card heaps at the game's address,
+/// each with its own switch, so one class is placed without the others (cardmem runs: where the
+/// memory the card reads lives is measured class by class).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnCard {
+    /// The graphics heap's card-read parts (`resources::graphics_heap_mapped`).
+    GraphicsHeap,
+    /// The write-only placeholder area's processor-written pieces (`resources::made`).
+    Area,
+    /// The write-only uncached commits (`commit_on_card`).
+    Uncached,
+}
+
+/// Whether class `c` goes onto card heaps: its switch `=1` yes, `=0` no; unset, as the pool
+/// goes (`in_pc`: with the pool in PC memory nothing is fenced, see there).
+pub(crate) fn on_card(c: OnCard) -> bool {
+    static SET: [std::sync::OnceLock<bool>; 3] = [const { std::sync::OnceLock::new() }; 3];
+    let var = match c {
+        OnCard::GraphicsHeap => "ONYX_MEM_GRAPHICS_HEAP_ON_CARD",
+        OnCard::Area => "ONYX_MEM_AREA_ON_CARD",
+        OnCard::Uncached => "ONYX_MEM_UNCACHED_ON_CARD",
+    };
+    *SET[c as usize].get_or_init(|| match std::env::var(var).as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => !in_pc(),
+    })
 }
 
 /// The game's write-only pool request: an address at the top of the window. With the device
@@ -276,7 +306,7 @@ pub(crate) fn commit_on_card_at(base: usize) -> bool {
 /// `ONYX_MEM_UNCACHED_ON_CARD=0` is the fallback that keeps PC memory.
 pub(crate) fn commit_on_card(size: usize, below_4g: bool) -> Option<usize> {
     let made = (|| {
-        if std::env::var("ONYX_MEM_UNCACHED_ON_CARD").as_deref() == Ok("0") || in_pc() {
+        if !on_card(OnCard::Uncached) {
             return None;
         }
         let dev = device0()?;

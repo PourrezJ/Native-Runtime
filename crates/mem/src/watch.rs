@@ -26,17 +26,21 @@ use windows::Win32::System::Memory::*;
 
 use crate::MapEvent;
 
-const PARTS: [(&str, &str); 3] = [
+const PARTS: [(&str, &str); 4] = [
     ("graphics heap part (tables and constants)", "tables"),
     ("graphics heap part (write-combined)", "write-combined"),
     ("graphics heap part (cached)", "cached"),
+    // The write-only pool's ranges the card writes, on card memory (written.rs): watched whole.
+    ("write-only pool", "pool on card"),
 ];
+/// The part of the pool's ranges on the card (`card_part`).
+pub(crate) const POOL_ON_CARD: usize = 3;
 const SYS_PAGE: usize = 4096;
 const SOURCES: [&str; 3] = ["game", "ours", "other"];
 
-static RANGES: [(AtomicUsize, AtomicUsize); 3] = [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 3];
+static RANGES: [(AtomicUsize, AtomicUsize); 4] = [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 4];
 /// 4 KiB pages first touched this second: [part][read 0, write 1][source].
-static TOUCHED: [[[AtomicU64; 3]; 2]; 3] = [const { [const { [const { AtomicU64::new(0) }; 3] }; 2] }; 3];
+static TOUCHED: [[[AtomicU64; 3]; 2]; 4] = [const { [const { [const { AtomicU64::new(0) }; 3] }; 2] }; 4];
 static LOGGED: AtomicU64 = AtomicU64::new(0);
 /// Ranges now on card memory, watched whole: (address, length).
 static CARD: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
@@ -87,13 +91,38 @@ pub(crate) fn moving(va: usize, len: usize) {
     }
 }
 
-/// `[va, va+len)` now lives in a card heap mapped there: watch it whole from now on.
-pub(crate) fn moved(va: usize, len: usize) {
-    if !on() || (0..3).all(|i| va + len <= RANGES[i].0.load(Ordering::Acquire) || va >= RANGES[i].1.load(Ordering::Acquire)) {
+/// `[va, va+len)` of part `i`, whose region is `[base, base+size)`, now lives in card memory
+/// mapped there: watch it whole from now on (the pool's ranges the card writes, written.rs).
+pub(crate) fn card_part(i: usize, base: usize, size: usize, va: usize, len: usize) {
+    if !on() {
         return;
     }
+    static HANDLER: Once = Once::new();
+    HANDLER.call_once(|| unsafe {
+        crate::residue::our_image();
+        game_image();
+        AddVectoredExceptionHandler(1, Some(touched));
+    });
+    RANGES[i].0.store(base, Ordering::Release);
+    RANGES[i].1.store(base + size, Ordering::Release);
     CARD.lock().unwrap().push((va, len));
     arm_card(va, len);
+    start_seconds();
+}
+
+/// `[va, va+len)` now lives in a card heap mapped there: watch it whole from now on.
+pub(crate) fn moved(va: usize, len: usize) {
+    if !on() {
+        return;
+    }
+    // The parts in it (a move can come before any page is mapped into a part, so before `arm`).
+    let parts: Vec<(usize, crate::Region)> = crate::regions().into_iter().filter(|r| r.base < va + len && r.base + r.size > va).filter_map(|r| PARTS[..3].iter().position(|p| p.0 == r.what).map(|i| (i, r))).collect();
+    if parts.is_empty() {
+        return;
+    }
+    for (i, r) in parts {
+        card_part(i, r.base, r.size, r.base.max(va), (r.base + r.size).min(va + len) - r.base.max(va));
+    }
 }
 
 fn arm_card(va: usize, len: usize) {
@@ -146,7 +175,7 @@ unsafe extern "system" fn touched(p: *mut EXCEPTION_POINTERS) -> i32 {
         return 0; // EXCEPTION_CONTINUE_SEARCH
     }
     let at = r.ExceptionInformation[1];
-    let Some(i) = (0..3).find(|&i| at >= RANGES[i].0.load(Ordering::Acquire) && at < RANGES[i].1.load(Ordering::Acquire)) else {
+    let Some(i) = (0..4).find(|&i| at >= RANGES[i].0.load(Ordering::Acquire) && at < RANGES[i].1.load(Ordering::Acquire)) else {
         return 0;
     };
     let write = r.ExceptionInformation[0] == 1;
@@ -185,10 +214,11 @@ fn start_seconds() {
 
 /// Take this second's counts: the line, and the gauges (KB a frame, all sources).
 pub(crate) fn second(frames: u64) -> String {
-    static GAUGES: [[&str; 2]; 3] = [
+    static GAUGES: [[&str; 2]; 4] = [
         ["mem: watch: tables reads KB/frame", "mem: watch: tables writes KB/frame"],
         ["mem: watch: write-combined reads KB/frame", "mem: watch: write-combined writes KB/frame"],
         ["mem: watch: cached reads KB/frame", "mem: watch: cached writes KB/frame"],
+        ["mem: watch: pool on card reads KB/frame", "mem: watch: pool on card writes KB/frame"],
     ];
     let per = frames.max(1) as f64;
     let kb = |pages: u64| (pages * SYS_PAGE as u64) as f64 / 1024.0 / per;

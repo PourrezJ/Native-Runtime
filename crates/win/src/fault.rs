@@ -102,16 +102,36 @@ pub fn callers(stack: &[usize], most: usize) -> Vec<usize> {
     stack.iter().copied().filter(|&v| unsafe { !crate::unwind::RtlLookupFunctionEntry(v, std::ptr::null_mut(), 0).is_null() }).take(most).collect()
 }
 
+/// The access hook (`set_access_hook`): 0, or a `fn(address, write, rip) -> bool`.
+static ACCESS_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `hook(address touched, whether a write, the instruction's address)` is asked first at every
+/// access violation: true when it made the access allowed (a page it had protected to be told of
+/// its first touch), and the instruction then runs again; false, and the fault is reported as
+/// any other. It runs in the signal handler, on the faulting thread: it must not take a lock the
+/// faulting code may hold. The handlers our own crates register by Windows' name
+/// (AddVectoredExceptionHandler, the facade's) are reached this way; the game's are not.
+pub fn set_access_hook(hook: fn(usize, bool, usize) -> bool) {
+    ACCESS_HOOK.store(hook as usize, SeqCst);
+}
+
 unsafe extern "C" fn caught(signal: i32, info: *const [usize; 4], context: *const [usize; 64]) {
+    // The saved registers start at word 5 of the context: r8..r15, rdi, rsi, rbp, rbx, rdx,
+    // rax, rcx, rsp, rip, eflags, cs/gs/fs, the page fault's error code (bit 1: a write).
+    let r = unsafe { &(&(*context))[5..] };
+    let (rsp, rip) = (r[15], r[16]);
+    let hook = ACCESS_HOOK.load(SeqCst);
+    if signal == 11 && hook != 0 {
+        let hook: fn(usize, bool, usize) -> bool = unsafe { std::mem::transmute(hook) };
+        if hook(unsafe { (&(*info))[2] }, r[19] & 2 != 0, rip) {
+            return;
+        }
+    }
     static ONCE: AtomicBool = AtomicBool::new(false);
     if ONCE.swap(true, SeqCst) {
         // A second fault while reporting the first: nothing more can be said.
         unsafe { _exit(128 + signal) };
     }
-    // The saved registers start at word 5 of the context: r8..r15, rdi, rsi, rbp, rbx, rdx,
-    // rax, rcx, rsp, rip.
-    let r = unsafe { &(&(*context))[5..] };
-    let (rsp, rip) = (r[15], r[16]);
     // First a line made with no allocation and no lock (the report below allocates, and a fault
     // on an exhausted stack or in the allocator would lose it): the signal, the place, the
     // address touched, the stack pointer and the thread.

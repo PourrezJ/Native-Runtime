@@ -589,10 +589,22 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
     slow_bind(region.what, access);
     match region.home {
         Home::Plain | Home::WriteOnlyPool => {
+            if region.home == Home::WriteOnlyPool {
+                crate::written::touched(va, 1, "a lookup");
+            }
             let r = opened(|h| &mut h.regions, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64, &dev)?;
             Some(at(&r, (va - region.base) as u64, (region.base + region.size - va) as u64, pc_class(va)))
         }
         Home::Placeholder | Home::Part => {
+            // `ONYX_MEM_STREAMING_SECTION_OPENED=0` (a measuring switch): the streaming pool's
+            // section (its 6 GB of pages, whose graphics bytes the card reads from stream's copies)
+            // is not given to the card for the few binds that reach it: they get no home.
+            if region.what == "streaming pool view" && !streaming_section_opened() {
+                if STREAMING_REFUSED.hit() <= 16 {
+                    host::log!("mem: a {access:?} bind into the streaming pool's pages at {va:#x} refused a home (ONYX_MEM_STREAMING_SECTION_OPENED=0)");
+                }
+                return None;
+            }
             let (sec, off, left) = crate::state().pages.view_at(va)?;
             let (handle, pages) = {
                 let s = crate::state();
@@ -602,6 +614,12 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
             Some(at(&r, off, left as u64, pc_class(va)))
         }
     }
+}
+
+static STREAMING_REFUSED: host::Counter = host::Counter::new("mem: binds into the streaming pool's pages refused a home (ONYX_MEM_STREAMING_SECTION_OPENED=0)");
+fn streaming_section_opened() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ONYX_MEM_STREAMING_SECTION_OPENED").as_deref() != Ok("0"))
 }
 
 static OWN_VIEWS: host::Counter = host::Counter::new("mem: page sections opened for the card through a view of ours kept mapped (Wine: its Direct3D 12 unmaps its own view after the open)");

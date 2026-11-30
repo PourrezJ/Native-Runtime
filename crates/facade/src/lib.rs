@@ -126,6 +126,25 @@ mod tiles;
 mod views;
 mod work;
 
+/// What Linux gives the runtime beyond Windows' names (no Windows call says it).
+pub mod onyx {
+    /// The next heap of the calling thread that is mapped for the processor, of exactly `len`
+    /// bytes, is mapped over `[at, at+len)` of private memory of ours, its pages replaced for the
+    /// processor by the card's memory (`win::memory::overlay_next`, which says when it refuses).
+    pub fn overlay_next(at: usize, len: usize) -> bool {
+        win::memory::overlay_next(at, len)
+    }
+    /// The next heap of the calling thread mapped for the processor, of exactly `len` bytes, is
+    /// mapped at `at` when that range is free then (`win::memory::place_next`).
+    pub fn place_next(at: usize, len: usize) -> bool {
+        win::memory::place_next(at, len)
+    }
+    /// Whether `[at, at+len)` meets such a mapping.
+    pub fn overlaid(at: usize, len: usize) -> bool {
+        win::memory::overlaid(at, len)
+    }
+}
+
 pub mod Foundation;
 pub mod Media {
     pub mod SpeechSynthesis;
