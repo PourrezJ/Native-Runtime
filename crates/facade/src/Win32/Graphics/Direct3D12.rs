@@ -3042,7 +3042,7 @@ impl ID3D12Fence {
     /// The fence gets `value` now, from the processor's side: the events waiting for a value
     /// it then has are set.
     pub unsafe fn Signal(&self, value: u64) -> crate::core::Result<()> {
-        self.fence().signal(value);
+        self.fence().signal_now(value);
         Ok(())
     }
 }

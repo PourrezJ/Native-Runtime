@@ -132,6 +132,9 @@ pub struct Enabled {
     pub stencil_export: bool,
     /// VK_EXT_shader_image_atomic_int64: 64-bit atomics on R64_UINT storage pictures.
     pub image_int64_atomics: bool,
+    /// VK_EXT_texel_buffer_alignment (promoted to Vulkan 1.3): a typed buffer view may start
+    /// at the alignments of `Facts::texel_alignment` rather than minTexelBufferOffsetAlignment.
+    pub texel_buffer_alignment: bool,
     /// VK_KHR_maintenance5: among its additions the one-channel alpha format
     /// VK_FORMAT_A8_UNORM_KHR (Direct3D's A8_UNORM, whose one channel is alpha when sampled,
     /// written, blended and cleared).
@@ -163,6 +166,13 @@ pub struct Facts {
     pub subgroup_operations: vk::SubgroupFeatureFlags,
     pub min_subgroup_size: u32,
     pub max_subgroup_size: u32,
+    /// The stages a pipeline may require a subgroup size of (Vulkan 1.3's
+    /// requiredSubgroupSizeStages; empty when the card is older).
+    pub required_subgroup_size_stages: vk::ShaderStageFlags,
+    /// Typed buffer views' start (Vulkan 1.3's texel buffer alignment): for storage views and for
+    /// uniform views, the alignment in bytes and whether a single texel's size suffices where
+    /// smaller (zeros, false when the card is older).
+    pub texel_alignment: [(u64, bool); 2],
     /// Vulkan 1.2's: a buffer's card address (enabled on the device when true), layer and
     /// viewport written by a vertex program, and arrays of descriptors indexed freely at run
     /// time, partly bound and updated after binding, for every kind of descriptor.
@@ -421,6 +431,8 @@ impl Card {
         let mut divisor = vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR::default();
         let mut clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
         let int64_named = has(ash::ext::shader_image_atomic_int64::NAME);
+        let tba_named = has(ash::ext::texel_buffer_alignment::NAME);
+        let mut tba = vk::PhysicalDeviceTexelBufferAlignmentFeaturesEXT::default();
         let mut int64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
         let m5_named = v13 && has(ash::khr::maintenance5::NAME);
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
@@ -459,6 +471,9 @@ impl Card {
             }
             if clip_named {
                 f = f.push_next(&mut clip);
+            }
+            if tba_named {
+                f = f.push_next(&mut tba);
             }
             if int64_named {
                 f = f.push_next(&mut int64);
@@ -544,6 +559,8 @@ impl Card {
             subgroup_operations: p11.subgroup_supported_operations,
             min_subgroup_size: p13.min_subgroup_size,
             max_subgroup_size: p13.max_subgroup_size,
+            required_subgroup_size_stages: p13.required_subgroup_size_stages,
+            texel_alignment: [(p13.storage_texel_buffer_offset_alignment_bytes, on(p13.storage_texel_buffer_offset_single_texel_alignment)), (p13.uniform_texel_buffer_offset_alignment_bytes, on(p13.uniform_texel_buffer_offset_single_texel_alignment))],
             buffer_device_address: on(f12.buffer_device_address),
             shader_output_layer: on(f12.shader_output_layer),
             shader_output_viewport_index: on(f12.shader_output_viewport_index),
@@ -596,6 +613,7 @@ impl Card {
         let mut on_bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default().fragment_shader_barycentric(on(bary.fragment_shader_barycentric));
         let mut on_divisor = vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR::default().vertex_attribute_instance_rate_divisor(on(divisor.vertex_attribute_instance_rate_divisor)).vertex_attribute_instance_rate_zero_divisor(on(divisor.vertex_attribute_instance_rate_zero_divisor));
         let mut on_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(on(clip.depth_clip_enable));
+        let mut on_tba = vk::PhysicalDeviceTexelBufferAlignmentFeaturesEXT::default().texel_buffer_alignment(true);
         let mut on_int64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default().shader_image_int64_atomics(on(int64.shader_image_int64_atomics));
         let mut on_m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
         let mut on_fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
@@ -653,6 +671,11 @@ impl Card {
             names.push(ash::ext::depth_clip_enable::NAME.as_ptr());
             info = info.push_next(&mut on_clip);
             enabled.depth_clip = true;
+        }
+        if tba_named && on(tba.texel_buffer_alignment) {
+            names.push(ash::ext::texel_buffer_alignment::NAME.as_ptr());
+            info = info.push_next(&mut on_tba);
+            enabled.texel_buffer_alignment = true;
         }
         if int64_named && on(int64.shader_image_int64_atomics) {
             names.push(ash::ext::shader_image_atomic_int64::NAME.as_ptr());
@@ -1092,6 +1115,37 @@ impl Card {
         // With nothing to run and nothing to signal but the fence, no batch at all: the fence then follows all earlier work.
         let batches = if lists.is_empty() && wait.is_empty() && signal.is_empty() { &batches[..0] } else { &batches[..] };
         said("submit", unsafe { self.device.queue_submit(self.queue, batches, fence) })
+    }
+
+    /// `lists` in one batch that first waits for each timeline semaphore of `waits` to reach its
+    /// value (every stage) and then raises each of `signals` to its value, and `fence` (null:
+    /// none) after it; with nothing to run, wait for or signal, the fence alone.
+    pub fn submit_timeline(&self, lists: &[vk::CommandBuffer], waits: &[(vk::Semaphore, u64)], signals: &[(vk::Semaphore, u64)], fence: vk::Fence) -> Res<()> {
+        let (ws, wv): (Vec<_>, Vec<_>) = waits.iter().copied().unzip();
+        let (ss, sv): (Vec<_>, Vec<_>) = signals.iter().copied().unzip();
+        let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; ws.len()];
+        let mut values = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
+        let batch = vk::SubmitInfo::default().command_buffers(lists).wait_semaphores(&ws).wait_dst_stage_mask(&stages).signal_semaphores(&ss).push_next(&mut values);
+        let batches = [batch];
+        let _held = self.queue_lock();
+        let batches = if lists.is_empty() && waits.is_empty() && signals.is_empty() { &batches[..0] } else { &batches[..] };
+        said("submit", unsafe { self.device.queue_submit(self.queue, batches, fence) })
+    }
+
+    /// A timeline semaphore at `initial` (a Direct3D fence's card side).
+    pub fn timeline(&self, initial: u64) -> Res<vk::Semaphore> {
+        let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(initial);
+        said("a timeline semaphore", unsafe { self.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None) })
+    }
+
+    /// A timeline semaphore raised to `value` from the processor.
+    pub fn signal_timeline(&self, semaphore: vk::Semaphore, value: u64) -> Res<()> {
+        said("a semaphore's signal", unsafe { self.device.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(semaphore).value(value)) })
+    }
+
+    /// A timeline semaphore's value now.
+    pub fn timeline_value(&self, semaphore: vk::Semaphore) -> Res<u64> {
+        said("a semaphore's value", unsafe { self.device.get_semaphore_counter_value(semaphore) })
     }
 
     /// Whether sparse resources can be made and bound here: sparse binding on the card and its

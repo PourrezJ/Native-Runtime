@@ -64,7 +64,16 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use vk::ash::vk as raw;
 
 mod draw;
+mod sync;
 pub(crate) use draw::Draw;
+
+/// Queue Waits given to the card (a timeline wait on the next submissions), not held on a
+/// processor thread until the other queue's work was done.
+pub(crate) static WAITS_ON_CARD: AtomicU64 = AtomicU64::new(0);
+
+/// Resources' and heaps' card objects dropped only once the card was past work given before
+/// their release (`Engine::after_card`).
+pub(crate) static RELEASED_AFTER_CARD: AtomicU64 = AtomicU64::new(0);
 
 /// DXGI's word for a device the card has dropped.
 const DXGI_ERROR_DEVICE_REMOVED: crate::core::HRESULT = crate::core::HRESULT(0x887A_0005u32 as i32);
@@ -177,8 +186,10 @@ struct Done {
     scratch: Vec<raw::CommandBuffer>,
     /// The number of a submission of first moves that is then done (0: none).
     first: u64,
-    /// The ticket of an ExecuteCommandLists that is then done (0: none).
-    ticket: u64,
+    /// The tickets of the ExecuteCommandLists calls that are then done.
+    tickets: Vec<u64>,
+    /// Its place in the order fences are waited for (`Engine::send_done`).
+    seq: u64,
 }
 
 pub(crate) struct Engine {
@@ -199,6 +210,11 @@ pub(crate) struct Engine {
     tickets: AtomicU64,
     running: Mutex<std::collections::HashSet<u64>>,
     ran: Condvar,
+    /// Fences sent to the waiter, in order.
+    sent: AtomicU64,
+    /// What goes once the card has done every ExecuteCommandLists up to a ticket: (the ticket,
+    /// what to drop).
+    deferred: Mutex<std::collections::VecDeque<(u64, Box<dyn Send>)>>,
 }
 
 /// The engine over the process's card, started at the first ask.
@@ -209,7 +225,7 @@ pub(crate) fn engine() -> Result<&'static Engine> {
         let pool = unsafe { card.device.create_command_pool(&raw::CommandPoolCreateInfo::default().queue_family_index(card.family).flags(raw::CommandPoolCreateFlags::TRANSIENT), None) }.map_err(|e| format!("vk: a command pool: {e:?}"))?;
         let (tx, rx) = channel();
         std::thread::Builder::new().name("facade: the card's fences".into()).spawn(move || waiter(rx)).map_err(|e| format!("no thread to wait for the card: {e}"))?;
-        Ok(Engine { card, firsts: Mutex::new(Vec::new()), first_made: AtomicU64::new(0), first_done: Mutex::new(0), first_reached: Condvar::new(), scratch: Mutex::new(pool), done: Mutex::new(tx), removed: Mutex::new(None), tickets: AtomicU64::new(0), running: Mutex::new(Default::default()), ran: Condvar::new() })
+        Ok(Engine { card, firsts: Mutex::new(Vec::new()), first_made: AtomicU64::new(0), first_done: Mutex::new(0), first_reached: Condvar::new(), scratch: Mutex::new(pool), done: Mutex::new(tx), removed: Mutex::new(None), tickets: AtomicU64::new(0), running: Mutex::new(Default::default()), ran: Condvar::new(), sent: AtomicU64::new(0), deferred: Mutex::new(Default::default()) })
     })
     .as_ref()
     .map_err(|e| Error::new(E_FAIL, e))
@@ -245,14 +261,75 @@ fn waiter(rx: Receiver<Done>) {
         for (fence, value) in d.signals {
             fence.fence().signal(value);
         }
-        if d.ticket != 0 {
-            locked(&e.running).remove(&d.ticket);
+        if !d.tickets.is_empty() {
+            let mut running = locked(&e.running);
+            for t in &d.tickets {
+                running.remove(t);
+            }
+            drop(running);
             e.ran.notify_all();
         }
+        e.release_passed();
     }
 }
 
 impl Engine {
+    /// `d` to the waiter, numbered in the order it is sent (the order it is waited for).
+    fn send_done(&self, mut d: Done) {
+        let tx = locked(&self.done);
+        d.seq = self.sent.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = tx.send(d);
+    }
+
+    /// `what` dropped once the card has done every ExecuteCommandLists made so far (those a
+    /// queue holds behind a Wait too): at once when it has. What a resource or heap holds on the card (its buffer, picture and memory) goes
+    /// this way: a resource let go while work given to the card may still read it (a list
+    /// submitted before its owner's fence was waited for) is kept until that work is done, as
+    /// Windows keeps an allocation until the last command buffer naming it has run; its
+    /// address could otherwise be taken by a new resource that the work then reads (the
+    /// card's fault in a picture made two seconds before: run q-bis1).
+    pub(crate) fn after_card(&self, what: Box<dyn Send>) {
+        // Every ExecuteCommandLists made so far, those a queue still holds behind a Wait too.
+        let at = self.tickets.load(Ordering::Acquire);
+        if self.before_all_running() > at || locked(&self.removed).is_some() {
+            return drop(what);
+        }
+        locked(&self.deferred).push_back((at, what));
+        // The last of them may have been done before the push: looked at again.
+        self.release_passed();
+    }
+
+    /// The lowest ticket the card has not yet done (u64::MAX: none).
+    fn before_all_running(&self) -> u64 {
+        locked(&self.running).iter().copied().min().unwrap_or(u64::MAX)
+    }
+
+    /// What waited for tickets the card has now done, dropped.
+    fn release_passed(&self) {
+        let low = self.before_all_running();
+        let gone: Vec<Box<dyn Send>> = {
+            let mut q = locked(&self.deferred);
+            let mut out = Vec::new();
+            while q.front().is_some_and(|(at, _)| *at < low) {
+                out.push(q.pop_front().unwrap().1);
+            }
+            out
+        };
+        if gone.is_empty() {
+            return;
+        }
+        RELEASED_AFTER_CARD.fetch_add(gone.len() as u64, Ordering::Relaxed);
+        // Dropped on a thread of their own: a picture's drop may wait for its first move's
+        // fence, which the waiter (this caller, often) is the one to see.
+        static RELEASER: OnceLock<Mutex<Sender<Vec<Box<dyn Send>>>>> = OnceLock::new();
+        let tx = RELEASER.get_or_init(|| {
+            let (tx, rx) = channel::<Vec<Box<dyn Send>>>();
+            let _ = std::thread::Builder::new().name("facade: releases".into()).spawn(move || rx.into_iter().for_each(drop));
+            Mutex::new(tx)
+        });
+        let _ = locked(tx).send(gone);
+    }
+
     /// The card stopped taking work (`lost`), for a caller outside this module.
     pub(crate) fn lost_now(&self, why: String) {
         self.lost(why)
@@ -268,6 +345,7 @@ impl Engine {
                 None => format!("{why}; the card says nothing of why (no VK_EXT_device_fault)"),
             };
             eprintln!("facade: the card takes no more work: {why}");
+            eprintln!("facade: at the loss, {}", crate::descriptors::stale_said());
             for line in crate::crumbs::in_flight(&self.card, 48).unwrap_or_default() {
                 eprintln!("facade: in flight at the loss: {line}");
             }
@@ -297,10 +375,24 @@ impl Engine {
     /// `wait` are signalled and signals `signal` and `fence` (null: none) when it is done.
     /// A failure is the card's loss: said, and kept.
     pub(crate) fn submit(&self, lists: &[raw::CommandBuffer], wait: &[(raw::Semaphore, raw::PipelineStageFlags)], signal: &[raw::Semaphore], fence: raw::Fence) {
+        self.submit_any(lists, wait, signal, &[], &[], fence)
+    }
+
+    /// `submit` waiting for timeline semaphores at their values (every stage) and raising
+    /// others to theirs (a queue's Waits and Signals on fences, `Fence::card_wait`).
+    pub(crate) fn submit_timeline(&self, lists: &[raw::CommandBuffer], waits: &[(raw::Semaphore, u64)], signals: &[(raw::Semaphore, u64)], fence: raw::Fence) {
+        self.submit_any(lists, &[], &[], waits, signals, fence)
+    }
+
+    /// One of `submit` (binary semaphores) and `submit_timeline` (timeline ones): not both.
+    fn submit_any(&self, lists: &[raw::CommandBuffer], wait: &[(raw::Semaphore, raw::PipelineStageFlags)], signal: &[raw::Semaphore], tw: &[(raw::Semaphore, u64)], ts: &[(raw::Semaphore, u64)], fence: raw::Fence) {
+        crate::passdump::submitted(lists);
+        let timeline = !tw.is_empty() || !ts.is_empty();
         let mut firsts = locked(&self.firsts);
         if firsts.is_empty() {
             drop(firsts);
-            if let Err(e) = self.card.submit(lists, wait, signal, fence) {
+            let r = if timeline { self.card.submit_timeline(lists, tw, ts, fence) } else { self.card.submit(lists, wait, signal, fence) };
+            if let Err(e) = r {
                 self.lost(e);
             }
             return;
@@ -328,8 +420,19 @@ impl Engine {
         };
         // Two submissions with nothing between them (the queue is held): the first moves with
         // their fence, then the caller's lists with the caller's.
-        let (semaphores, stages): (Vec<_>, Vec<_>) = wait.iter().copied().unzip();
-        let nothing = lists.is_empty() && wait.is_empty() && signal.is_empty();
+        let (mut semaphores, mut stages): (Vec<_>, Vec<_>) = wait.iter().copied().unzip();
+        let mut signals = signal.to_vec();
+        let (mut wait_values, mut signal_values) = (Vec::new(), Vec::new());
+        for &(t, v) in tw {
+            semaphores.push(t);
+            stages.push(raw::PipelineStageFlags::ALL_COMMANDS);
+            wait_values.push(v);
+        }
+        for &(t, v) in ts {
+            signals.push(t);
+            signal_values.push(v);
+        }
+        let nothing = lists.is_empty() && semaphores.is_empty() && signals.is_empty();
         let r = {
             let _queue = self.card.queue_lock();
             unsafe { d.queue_submit(self.card.queue, &[raw::SubmitInfo::default().command_buffers(&[cb])], own) }.and_then(|()| {
@@ -338,7 +441,12 @@ impl Engine {
                 } else if nothing {
                     unsafe { d.queue_submit(self.card.queue, &[], fence) }
                 } else {
-                    unsafe { d.queue_submit(self.card.queue, &[raw::SubmitInfo::default().command_buffers(lists).wait_semaphores(&semaphores).wait_dst_stage_mask(&stages).signal_semaphores(signal)], fence) }
+                    let mut values = raw::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
+                    let mut batch = raw::SubmitInfo::default().command_buffers(lists).wait_semaphores(&semaphores).wait_dst_stage_mask(&stages).signal_semaphores(&signals);
+                    if timeline {
+                        batch = batch.push_next(&mut values);
+                    }
+                    unsafe { d.queue_submit(self.card.queue, &[batch], fence) }
                 }
             })
         };
@@ -350,7 +458,7 @@ impl Engine {
         }
         self.first_made.store(number, Ordering::Relaxed);
         drop(firsts);
-        let _ = locked(&self.done).send(Done { fence: own, signals: Vec::new(), scratch: vec![cb], first: number, ticket: 0 });
+        let _ = self.send_done(Done { fence: own, signals: Vec::new(), scratch: vec![cb], first: number, tickets: Vec::new(), seq: 0 });
     }
 
     /// A ticket for an ExecuteCommandLists: running from now until the card has done its lists.
@@ -420,18 +528,52 @@ struct FenceState {
     value: u64,
     /// Events to set when the value reaches theirs: (value, a handle of `win`'s table).
     events: Vec<(u64, isize)>,
+    /// The highest value a signal already given to the card (or made here) brings the fence to:
+    /// a queue's Wait for a value up to it is the card's own wait on the timeline (`Timeline`).
+    promised: u64,
+    /// The fence was set lower than a value it had or was promised (Direct3D allows it; a
+    /// timeline only rises): from then on its waits are the processor's.
+    fell: bool,
 }
 
-/// A Direct3D fence: a number, events set when it reaches a value, and threads waiting for one.
+/// A fence's card side: a timeline semaphore that queues' signals raise on the card and that
+/// their waits wait for there, so a queue's Wait for another queue's Signal holds the card's
+/// work, not a thread of the processor until the card has finished the other queue's work.
+struct Timeline {
+    card: Arc<vk::Card>,
+    semaphore: raw::Semaphore,
+}
+
+impl Drop for Timeline {
+    fn drop(&mut self) {
+        // Destroyed once the card is past what was given it before (a wait may still name it).
+        struct Gone(Arc<vk::Card>, raw::Semaphore);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                unsafe { self.0.device.destroy_semaphore(self.1, None) };
+            }
+        }
+        let gone = Gone(self.card.clone(), self.semaphore);
+        match engine() {
+            Ok(e) => e.after_card(Box::new(gone)),
+            Err(_) => drop(gone),
+        }
+    }
+}
+
+/// A Direct3D fence: a number, events set when it reaches a value, and threads waiting for one;
+/// on the card, its timeline (`Timeline`; none where the card has no timeline semaphores).
 #[derive(Default)]
 pub(crate) struct Fence {
     state: Mutex<FenceState>,
     reached: Condvar,
+    timeline: Option<Timeline>,
 }
 
 impl Fence {
     pub(crate) fn new(value: u64) -> Fence {
-        Fence { state: Mutex::new(FenceState { value, events: Vec::new() }), reached: Condvar::new() }
+        let timeline = crate::card::shared().ok().and_then(|card| card.timeline(value).ok().map(|semaphore| Timeline { card, semaphore }));
+        Fence { state: Mutex::new(FenceState { value, events: Vec::new(), promised: value, fell: false }), reached: Condvar::new(), timeline }
     }
 
     /// GetCompletedValue: the value last signalled.
@@ -440,7 +582,8 @@ impl Fence {
     }
 
     /// The fence gets `value` (Direct3D takes any, a lower one too): the events waiting for
-    /// a value it now has are set, and the waiting threads look again.
+    /// a value it now has are set, and the waiting threads look again. (The card's side of a
+    /// queue's signal is raised by the card; this is its processor side.)
     pub(crate) fn signal(&self, value: u64) {
         let ready: Vec<isize> = {
             let mut s = locked(&self.state);
@@ -452,6 +595,74 @@ impl Fence {
         self.reached.notify_all();
         for event in ready {
             unsafe { win::files::SetEvent(event) };
+        }
+    }
+
+    /// ID3D12Fence::Signal: the fence gets `value` from the processor, on the card's side too.
+    pub(crate) fn signal_now(&self, value: u64) {
+        {
+            let mut s = locked(&self.state);
+            match &self.timeline {
+                Some(t) if !s.fell && value > s.promised => {
+                    if t.card.signal_timeline(t.semaphore, value).is_err() {
+                        s.fell = true;
+                    }
+                    s.promised = value;
+                }
+                // At or below a value already promised: the card's side stays (it rises to the
+                // promise); below the value it has, the fence falls.
+                _ => {
+                    if value < s.value || value < s.promised {
+                        s.fell = true;
+                    }
+                }
+            }
+        }
+        self.signal(value);
+    }
+
+    /// A queue's Signal to `value`, about to be given to the card: the semaphore value its
+    /// submission raises the fence's timeline to (None: the processor's side alone, as for a
+    /// fence that fell, or a value at or below one already promised: a timeline only rises).
+    /// The promise is made once the submission is on the card's queue (`promised`): a wait
+    /// given to the card before its signal would hold that queue, the signal's too.
+    fn to_signal(&self, value: u64) -> Option<(raw::Semaphore, u64)> {
+        let t = self.timeline.as_ref()?;
+        let mut s = locked(&self.state);
+        if s.fell || value <= s.promised {
+            if value < s.promised {
+                s.fell = true;
+            }
+            return None;
+        }
+        Some((t.semaphore, value))
+    }
+
+    /// A signal to `value` is on the card's queue: waits up to it may be the card's.
+    fn promised(&self, value: u64) {
+        let mut s = locked(&self.state);
+        s.promised = s.promised.max(value);
+        drop(s);
+        self.reached.notify_all();
+    }
+
+    /// A queue's Wait for `value`: None when the fence has it, else the card's wait to give the
+    /// queue's next submissions: once a signal that brings it there has been given to the card
+    /// (or made here), its timeline at `value`. A fence with no timeline, or one that fell, is
+    /// waited for here until it has the value, and needs nothing more (None). Looked at ten
+    /// times a second for `stop`.
+    fn card_wait(&self, value: u64, stop: &AtomicBool) -> Option<(raw::Semaphore, u64)> {
+        let mut s = locked(&self.state);
+        loop {
+            if s.value >= value || stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(t) = &self.timeline {
+                if !s.fell && s.promised >= value {
+                    return Some((t.semaphore, value));
+                }
+            }
+            s = self.reached.wait_timeout(s, std::time::Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 
@@ -490,6 +701,38 @@ enum Op {
     Call(Box<dyn FnOnce() + Send>),
 }
 
+/// What one submission takes of a queue's calls (`batch`).
+#[derive(Default)]
+struct Batch {
+    lists: Vec<raw::CommandBuffer>,
+    tickets: Vec<u64>,
+    signals: Vec<(ID3D12Fence, u64)>,
+}
+
+/// The calls already sent from `first` on that one submission can take: the lists of every
+/// ExecuteCommandLists in a row, then the Signals after them (each fence gets its value when
+/// all the card was given before it is done, as a Signal of its own would give it); the first
+/// call it cannot take is given back (a Wait, a call, or lists after a Signal, which must not
+/// hold that Signal back). Each submission costs the kernel a look at every buffer the card may
+/// touch (thousands here), and each fence a wake of the thread that waits for the card: a
+/// game frame's tens of list parts and signals were as many submissions.
+fn batch(first: Op, mut more: impl FnMut() -> Option<Op>) -> (Batch, Option<Op>) {
+    let mut b = Batch::default();
+    let mut op = Some(first);
+    while let Some(o) = op.take() {
+        match o {
+            Op::Run(lists, ticket) if b.signals.is_empty() => {
+                b.lists.extend(lists);
+                b.tickets.push(ticket);
+            }
+            Op::Signal(fence, value) => b.signals.push((fence, value)),
+            other => return (b, Some(other)),
+        }
+        op = more();
+    }
+    (b, None)
+}
+
 /// A Direct3D command queue: a thread that hands its calls to the card in their order.
 pub(crate) struct Queue {
     tx: Mutex<Option<Sender<Op>>>,
@@ -506,25 +749,46 @@ impl Queue {
         let thread = std::thread::Builder::new()
             .name("facade: a command queue".into())
             .spawn(move || {
-                for op in rx {
+                let mut next: Option<Op> = None;
+                // The card's waits this queue's submissions carry: each until its fence has the
+                // value (every later submission of the queue waits, as Direct3D's Wait holds
+                // all the queue's later work).
+                let mut waits: Vec<(ID3D12Fence, raw::Semaphore, u64)> = Vec::new();
+                while let Some(op) = next.take().or_else(|| rx.recv().ok()) {
+                    waits.retain(|(f, _, v)| f.fence().completed() < *v);
                     match op {
-                        // With a fence of its own, so the ticket is known done (`Allocator::reset`).
-                        Op::Run(lists, ticket) => match unsafe { e.card.device.create_fence(&raw::FenceCreateInfo::default(), None) } {
-                            Ok(f) => {
-                                e.submit(&lists, &[], &[], f);
-                                let _ = locked(&e.done).send(Done { fence: f, signals: Vec::new(), scratch: Vec::new(), first: 0, ticket });
+                        Op::Run(..) | Op::Signal(..) => {
+                            let (batch, after) = batch(op, || rx.try_recv().ok());
+                            next = after;
+                            let on_card: Vec<(raw::Semaphore, u64)> = waits.iter().map(|w| (w.1, w.2)).collect();
+                            let raised: Vec<(raw::Semaphore, u64)> = batch.signals.iter().filter_map(|(f, v)| f.fence().to_signal(*v)).collect();
+                            // One submission with a fence of its own, so its tickets are known
+                            // done (`Allocator::reset`) and its fences get their values after it.
+                            match unsafe { e.card.device.create_fence(&raw::FenceCreateInfo::default(), None) } {
+                                Ok(f) => {
+                                    e.submit_timeline(&batch.lists, &on_card, &raised, f);
+                                    for (fence, value) in &batch.signals {
+                                        fence.fence().promised(*value);
+                                    }
+                                    let _ = e.send_done(Done { fence: f, signals: batch.signals, scratch: Vec::new(), first: 0, tickets: batch.tickets, seq: 0 });
+                                }
+                                Err(err) => e.lost(format!("vk: a fence: {err:?}")),
                             }
-                            Err(err) => e.lost(format!("vk: a fence: {err:?}")),
-                        },
-                        Op::Signal(fence, value) => match unsafe { e.card.device.create_fence(&raw::FenceCreateInfo::default(), None) } {
-                            Ok(f) => {
-                                e.submit(&[], &[], &[], f);
-                                let _ = locked(&e.done).send(Done { fence: f, signals: vec![(fence, value)], scratch: Vec::new(), first: 0, ticket: 0 });
+                        }
+                        Op::Wait(fence, value) => {
+                            if let Some((semaphore, v)) = fence.fence().card_wait(value, &stopping) {
+                                WAITS_ON_CARD.fetch_add(1, Ordering::Relaxed);
+                                waits.push((fence, semaphore, v));
                             }
-                            Err(err) => e.lost(format!("vk: a fence: {err:?}")),
-                        },
-                        Op::Wait(fence, value) => fence.fence().wait(value, &stopping),
-                        Op::Call(f) => f(),
+                        }
+                        // A call runs on the processor in the queue's order: after the card's
+                        // waits before it are met, as it was after a processor wait.
+                        Op::Call(f) => {
+                            for (fence, _, v) in waits.drain(..) {
+                                fence.fence().wait(v, &stopping);
+                            }
+                            f()
+                        }
                     }
                 }
             })
@@ -617,6 +881,11 @@ pub(crate) struct Allocator {
     /// The tickets of the ExecuteCommandLists calls that gave the card a command buffer of its
     /// pool since its last Reset (`Engine::ticket`).
     tickets: Arc<Mutex<Vec<u64>>>,
+    /// The resources its lists name in what they record (targets, copies, resolves, clears,
+    /// barriers, indirect arguments), by object: held until the allocator's Reset, when the card
+    /// is done with them, so a resource let go after its list was recorded and before it ran
+    /// keeps its picture or buffer (and the address they hold) for that run.
+    held: Mutex<std::collections::HashMap<usize, ID3D12Resource>>,
 }
 
 /// Allocator resets (and allocators let go) while the card still ran lists recorded with them:
@@ -653,7 +922,7 @@ impl Allocator {
     pub(crate) fn new() -> Result<Allocator> {
         let card = engine()?.card.clone();
         let pool = unsafe { card.device.create_command_pool(&raw::CommandPoolCreateInfo::default().queue_family_index(card.family), None) }.map_err(|e| crate::card::failed(format!("vk: a command pool: {e:?}")))?;
-        Ok(Allocator { card, pool: Mutex::new(Pool { pool, free: Vec::new(), used: Vec::new(), recording: 0 }), upload: Mutex::new(Upload::default()), tickets: Default::default() })
+        Ok(Allocator { card, pool: Mutex::new(Pool { pool, free: Vec::new(), used: Vec::new(), recording: 0 }), upload: Mutex::new(Upload::default()), tickets: Default::default(), held: Default::default() })
     }
 
     /// `bytes` written into the allocator's upload memory: the buffer and offset where they are.
@@ -726,6 +995,9 @@ impl Allocator {
             return Err(Error::new(E_FAIL, "ID3D12CommandAllocator::Reset: a command list is recording with this allocator"));
         }
         self.settle("ID3D12CommandAllocator::Reset");
+        // The card is done with every list of it: what they named may go.
+        let held = std::mem::take(&mut *locked(&self.held));
+        drop(held);
         unsafe { self.card.device.reset_command_pool(p.pool, raw::CommandPoolResetFlags::empty()) }.map_err(|e| crate::card::failed(format!("vk: a command pool's reset: {e:?}")))?;
         let used = std::mem::take(&mut p.used);
         p.free.extend(used);
@@ -803,6 +1075,8 @@ struct Recording {
     bound: State,
     /// What of it has been given to Vulkan, and the rendering scope begun (`draw.rs`).
     applied: draw::Applied,
+    /// Diag `ONYX_PASS_DUMP` (`crate::passdump`): this recording's part of the frame caught.
+    dump: crate::passdump::ListDump,
 }
 
 /// A command list: what it records goes into a command buffer of its allocator.
@@ -921,13 +1195,23 @@ fn pool_of(a: &ID3D12CommandAllocator) -> Result<&Allocator> {
 }
 
 impl List {
+    /// `resources` named by what the list records: held by its allocator until its Reset.
+    pub(super) fn hold<'r>(&self, resources: impl IntoIterator<Item = &'r ID3D12Resource>) {
+        let r = locked(&self.state);
+        let Some(a) = r.allocator.as_ref().and_then(|a| pool_of(a).ok()) else { return };
+        let mut held = locked(&a.held);
+        for res in resources {
+            held.entry(crate::core::Interface::as_raw(res) as usize).or_insert_with(|| res.clone());
+        }
+    }
+
     /// A list, open and recording with `allocator`, as Direct3D makes one, with `initial` as
     /// its pipeline.
     pub(crate) fn new(allocator: ID3D12CommandAllocator, initial: Option<ID3D12PipelineState>) -> Result<List> {
         let card = engine()?.card.clone();
         let cb = pool_of(&allocator)?.begin()?;
         let tickets = Some(pool_of(&allocator)?.tickets.clone());
-        Ok(List { card, state: Mutex::new(Recording { allocator: Some(allocator), tickets, cb, open: true, bound: State { pipeline: initial, ..Default::default() }, applied: Default::default() }) })
+        Ok(List { card, state: Mutex::new(Recording { allocator: Some(allocator), tickets, cb, open: true, bound: State { pipeline: initial, ..Default::default() }, applied: Default::default(), dump: Default::default() }) })
     }
 
     /// What the list's state calls have set (a copy). Read by this crate's tests until draws
@@ -1021,8 +1305,10 @@ impl List {
                 Some(unsafe { *handles.add(i) })
             }
         };
-        let targets = (0..count as usize).map(|i| handle(i).and_then(crate::descriptors::read)).collect();
+        let targets: Vec<Option<crate::descriptors::Slot>> = (0..count as usize).map(|i| handle(i).and_then(crate::descriptors::read)).collect();
         let depth = depth.and_then(crate::descriptors::read);
+        let named: Vec<ID3D12Resource> = targets.iter().flatten().chain(depth.iter()).filter_map(|s| crate::descriptors::resource(s.resource())).collect();
+        self.hold(&named);
         self.set(|s| {
             s.targets = targets;
             s.depth = depth;
@@ -1068,6 +1354,10 @@ impl List {
             return Err(Error::new(E_FAIL, "ID3D12GraphicsCommandList::Close: the list is closed already"));
         }
         draw::end_rendering(&self.card, &mut r);
+        if crate::passdump::armed() {
+            let cb = r.cb;
+            crate::passdump::close(&self.card, cb, &mut r.dump);
+        }
         r.open = false;
         if let Some(a) = r.allocator.take() {
             if let Ok(p) = pool_of(&a) {
@@ -1092,6 +1382,9 @@ impl List {
         // A list starts its recording anew with nothing set, as Direct3D's does, but the pipeline given.
         r.bound = State { pipeline: initial, ..Default::default() };
         r.applied = Default::default();
+        r.dump = Default::default();
+        let cb = r.cb;
+        r.dump.begun(cb);
         Ok(())
     }
 
@@ -1116,6 +1409,9 @@ impl List {
     /// The first half of a split transition (BEGIN_ONLY) does nothing: the move is made at
     /// its second half.
     pub(crate) fn resource_barrier(&self, list: &[D3D12_RESOURCE_BARRIER]) {
+        self.hold(list.iter().filter(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION).filter_map(|b| unsafe { b.Anonymous.Transition.pResource.as_ref() }));
+        let dumped = crate::passdump::armed();
+        let mut seen = Vec::new();
         self.record(|card, cb| {
             let mut moves = Vec::new();
             for b in list {
@@ -1125,6 +1421,10 @@ impl List {
                 let t = unsafe { &b.Anonymous.Transition };
                 let Some(texture) = t.pResource.as_ref().and_then(|r| r.texture()) else { continue };
                 let (from, to) = (fitting(layout_of_state(t.StateBefore), texture.aspects()), fitting(layout_of_state(t.StateAfter), texture.aspects()));
+                if dumped {
+                    let (level, layer, _) = crate::formats::subresource(texture.desc(), t.Subresource).unwrap_or((0, 0, 0));
+                    seen.push(((*t.pResource).clone().expect("a texture"), level, layer, t.StateBefore.0, t.StateAfter.0, to));
+                }
                 if from == to {
                     continue;
                 }
@@ -1135,6 +1435,23 @@ impl List {
             }
             unsafe { barriers(card, cb, true, &moves) };
         });
+        if dumped {
+            self.dumped(|card, cb, d, _| {
+                for (r, level, layer, before, after, to) in &seen {
+                    crate::passdump::barrier(card, cb, d, r, *level, *layer, *before, *after, true, *to);
+                }
+            });
+        }
+    }
+
+    /// Diag `ONYX_PASS_DUMP`: `f` given the open list's command buffer and its part of the frame.
+    fn dumped(&self, f: impl FnOnce(&vk::Card, raw::CommandBuffer, &mut crate::passdump::ListDump, Option<&ID3D12PipelineState>)) {
+        let mut r = locked(&self.state);
+        if r.open {
+            draw::end_rendering(&self.card, &mut r);
+            let Recording { cb, dump, bound, .. } = &mut *r;
+            f(&self.card, *cb, dump, bound.pipeline.as_ref());
+        }
     }
 
     /// Barrier (enhanced barriers): a texture barrier is the texture's move between the two
@@ -1142,16 +1459,59 @@ impl List {
     /// old contents are let go); every group, buffers' and global ones too, orders all reads
     /// and writes before it against all after it.
     pub(crate) fn barrier(&self, groups: &[D3D12_BARRIER_GROUP]) {
+        for g in groups.iter().filter(|g| g.NumBarriers > 0) {
+            let n = g.NumBarriers as usize;
+            match g.Type.0 {
+                1 => self.hold(unsafe { std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, n) }.iter().filter_map(|b| b.pResource.as_ref())),
+                2 => self.hold(unsafe { std::slice::from_raw_parts(g.Anonymous.pBufferBarriers, n) }.iter().filter_map(|b| b.pResource.as_ref())),
+                _ => {}
+            }
+        }
+        let dumped = crate::passdump::armed();
+        let mut seen = Vec::new();
         self.record(|card, cb| {
             let mut moves = Vec::new();
+            // Each barrier's sync and access, of every kind, ordered by one Vulkan barrier.
+            let mesh = card.mesh.is_some();
+            let mut scope = sync::Scope::default();
             for g in groups {
-                if g.Type != D3D12_BARRIER_TYPE_TEXTURE || g.NumBarriers == 0 {
+                if g.NumBarriers == 0 {
                     continue;
                 }
-                for b in unsafe { std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, g.NumBarriers as usize) } {
-                    let Some(texture) = b.pResource.as_ref().and_then(|r| r.texture()) else { continue };
+                let n = g.NumBarriers as usize;
+                match g.Type.0 {
+                    0 => {
+                        for b in unsafe { std::slice::from_raw_parts(g.Anonymous.pGlobalBarriers, n) } {
+                            scope.add(b.SyncBefore.0 as u32, b.SyncAfter.0 as u32, b.AccessBefore.0 as u32, b.AccessAfter.0 as u32, mesh);
+                        }
+                        continue;
+                    }
+                    2 => {
+                        for b in unsafe { std::slice::from_raw_parts(g.Anonymous.pBufferBarriers, n) } {
+                            scope.add(b.SyncBefore.0 as u32, b.SyncAfter.0 as u32, b.AccessBefore.0 as u32, b.AccessAfter.0 as u32, mesh);
+                        }
+                        continue;
+                    }
+                    1 => {}
+                    // A kind of group Direct3D does not have: every stage and access, as before.
+                    _ => {
+                        scope.add(1, 1, 0, 0, mesh);
+                        continue;
+                    }
+                }
+                for b in unsafe { std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, n) } {
                     let discard = b.Flags.0 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 != 0;
+                    // A layout move reads and writes the picture in the barrier itself: from
+                    // UNDEFINED (or a discard) nothing before it is kept.
+                    let before = if discard || b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED { 0x8000_0000 } else { b.AccessBefore.0 as u32 };
+                    scope.add(b.SyncBefore.0 as u32, b.SyncAfter.0 as u32, before, b.AccessAfter.0 as u32, mesh);
+                    let Some(texture) = b.pResource.as_ref().and_then(|r| r.texture()) else { continue };
                     let (from, to) = (if discard { raw::ImageLayout::UNDEFINED } else { fitting(layout_of(b.LayoutBefore), texture.aspects()) }, fitting(layout_of(b.LayoutAfter), texture.aspects()));
+                    if dumped {
+                        let s = &b.Subresources;
+                        let (level, layer) = if s.NumMipLevels == 0 { crate::formats::subresource(texture.desc(), s.IndexOrFirstMipLevel).map_or((0, 0), |(l, a, _)| (l, a)) } else { (s.IndexOrFirstMipLevel, s.FirstArraySlice) };
+                        seen.push(((*b.pResource).clone().expect("a texture"), level, layer, b.LayoutBefore.0, b.LayoutAfter.0, to));
+                    }
                     if from == to || to == raw::ImageLayout::UNDEFINED {
                         continue;
                     }
@@ -1164,17 +1524,25 @@ impl List {
                         (s.IndexOrFirstMipLevel < levels && s.FirstArraySlice < layers && !aspects.is_empty()).then(|| raw::ImageSubresourceRange { aspect_mask: aspects, base_mip_level: s.IndexOrFirstMipLevel, level_count: s.NumMipLevels.min(levels - s.IndexOrFirstMipLevel), base_array_layer: s.FirstArraySlice, layer_count: s.NumArraySlices.max(1).min(layers - s.FirstArraySlice) })
                     };
                     match whole_planes(texture, range) {
-                        Some(range) => moves.push(moved(texture.image(), range, from, to)),
+                        Some(range) => moves.push(moved(texture.image(), range, from, to).src_access_mask(sync::accesses(before)).dst_access_mask(sync::accesses(b.AccessAfter.0 as u32))),
                         None => eprintln!("facade: Barrier names subresources {s:?} that the texture has not: left out"),
                     }
                 }
             }
-            unsafe { barriers(card, cb, true, &moves) };
+            unsafe { scope.record(card, cb, &moves, mesh) };
         });
+        if dumped {
+            self.dumped(|card, cb, d, _| {
+                for (r, level, layer, before, after, to) in &seen {
+                    crate::passdump::barrier(card, cb, d, r, *level, *layer, *before, *after, false, *to);
+                }
+            });
+        }
     }
 
     /// CopyBufferRegion: `bytes` from one buffer to another.
     pub(crate) fn copy_buffer(&self, dst: &ID3D12Resource, dst_offset: u64, src: &ID3D12Resource, src_offset: u64, bytes: u64) {
+        self.hold([dst, src]);
         let (Some(d), Some(s)) = (dst.buffer(), src.buffer()) else {
             return eprintln!("facade: CopyBufferRegion between resources that are not both buffers on the card: nothing is copied");
         };
@@ -1192,6 +1560,7 @@ impl List {
     /// textures, or between a texture and a buffer laid out as a footprint says. Both
     /// pictures are in the layout their Direct3D state gives them for a copy (GENERAL).
     pub(crate) fn copy_texture_region(&self, dst: &D3D12_TEXTURE_COPY_LOCATION, at: (u32, u32, u32), src: &D3D12_TEXTURE_COPY_LOCATION, src_box: Option<&D3D12_BOX>) {
+        self.hold(dst.pResource.as_ref().into_iter().chain(src.pResource.as_ref()));
         let (Some(d), Some(s)) = (dst.pResource.as_ref(), src.pResource.as_ref()) else { return };
         let general = raw::ImageLayout::GENERAL;
         let offset = |x: u32, y: u32, z: u32| raw::Offset3D { x: x as i32, y: y as i32, z: z as i32 };
@@ -1248,6 +1617,7 @@ impl List {
     /// CopyResource: all of one resource to another of the same kind and size: a buffer's
     /// bytes, or every subresource of a texture.
     pub(crate) fn copy_resource(&self, dst: &ID3D12Resource, src: &ID3D12Resource) {
+        self.hold([dst, src]);
         match ((dst.buffer(), src.buffer()), (dst.texture(), src.texture())) {
             ((Some(d), Some(s)), _) => {
                 let bytes = unsafe { dst.GetDesc() }.Width.min(unsafe { src.GetDesc() }.Width);
@@ -1320,6 +1690,7 @@ impl List {
     /// The format given must be the two's (a resolve in another format, which Direct3D allows
     /// for typeless textures, is not written and is said).
     pub(crate) fn resolve(&self, dst: &ID3D12Resource, dst_sub: u32, src: &ID3D12Resource, src_sub: u32, format: crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
+        self.hold([dst, src]);
         let (Some(d), Some(s)) = (dst.texture(), src.texture()) else {
             return eprintln!("facade: ResolveSubresource between resources that are not two textures: nothing is resolved");
         };
@@ -1350,6 +1721,7 @@ impl List {
         let Some((resource, desc)) = crate::descriptors::target(view, crate::descriptors::RTV) else {
             return eprintln!("facade: ClearRenderTargetView of a handle that holds no render-target view: nothing is cleared");
         };
+        self.hold([&resource]);
         let Some(texture) = resource.texture() else { return };
         if !rects.is_empty() {
             return owed!("ID3D12GraphicsCommandList::ClearRenderTargetView of rectangles");
@@ -1392,6 +1764,7 @@ impl List {
         let Some((resource, desc)) = crate::descriptors::target(view, crate::descriptors::DSV) else {
             return eprintln!("facade: ClearDepthStencilView of a handle that holds no depth-stencil view: nothing is cleared");
         };
+        self.hold([&resource]);
         let Some(texture) = resource.texture() else { return };
         if !rects.is_empty() {
             return owed!("ID3D12GraphicsCommandList::ClearDepthStencilView of rectangles");
@@ -1495,5 +1868,29 @@ fn depth_stencil_range(texture: &crate::card::Texture, desc: Option<&D3D12_DEPTH
             6 => range(0, a.Texture2DMSArray.FirstArraySlice, a.Texture2DMSArray.ArraySize),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    /// A queue's calls in a row go to the card as one submission: lists then signals; a wait,
+    /// a call, or lists after a signal start the next.
+    #[test]
+    fn runs_then_signals_are_one_submission_and_a_wait_ends_it() {
+        let dev = crate::tests::device();
+        let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let cb = |n: u64| raw::CommandBuffer::from_raw(n);
+        use raw::Handle;
+        let mut sent = vec![Op::Run(vec![cb(2)], 2), Op::Signal(fence.clone(), 1), Op::Signal(fence.clone(), 2), Op::Run(vec![cb(3)], 3), Op::Wait(fence.clone(), 5)].into_iter();
+        let (b, after) = batch(Op::Run(vec![cb(1)], 1), || sent.next());
+        assert_eq!((b.lists, b.tickets, b.signals.iter().map(|s| s.1).collect::<Vec<_>>()), (vec![cb(1), cb(2)], vec![1, 2], vec![1, 2]));
+        assert!(matches!(after, Some(Op::Run(_, 3))), "lists after a signal are the next submission's");
+        let (b, after) = batch(after.unwrap(), || sent.next());
+        assert_eq!((b.tickets, b.signals.len()), (vec![3], 0));
+        assert!(matches!(after, Some(Op::Wait(_, 5))), "a wait is not taken");
+        let (b, after) = batch(Op::Signal(fence, 7), || None);
+        assert_eq!((b.lists.len(), b.signals.len(), after.is_none()), (0, 1, true), "nothing more sent: the batch ends");
     }
 }

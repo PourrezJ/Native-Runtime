@@ -17,7 +17,7 @@ struct Live {
     card: Option<D3dCard>,
     /// Range ids by (address, length, a texture's): a range is one bound span or one texture
     /// level's (or tail's) bytes.
-    ids: HashMap<(u64, u64, bool), u64>,
+    ids: Ids,
     /// Textures described before the device, described when it comes.
     early: Vec<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1)>,
     /// The last id given (ids are never given twice: the table shrinks).
@@ -230,7 +230,39 @@ fn forget(l: &mut Live) {
     for &id in &gone {
         l.pool.forget(id);
     }
-    l.ids.retain(|_, id| !gone.contains(id) || c.has_range(*id));
+    l.ids.forget(&gone, |id| c.has_range(id));
+}
+
+/// Range ids by (address, length, a texture's), and each id's key: an id is given once and
+/// names one key, so a forgotten id's entry is found by the id, not by a walk of the table
+/// (the walk, on every texture replaced, was the wire lock's largest hold in the world load).
+#[derive(Default)]
+struct Ids {
+    by_key: HashMap<(u64, u64, bool), u64>,
+    by_id: HashMap<u64, (u64, u64, bool)>,
+}
+
+impl Ids {
+    /// The key's id: the one it has, else the next of `next` (ids are never given twice).
+    fn id(&mut self, key: (u64, u64, bool), next: &mut u64) -> u64 {
+        let by_id = &mut self.by_id;
+        *self.by_key.entry(key).or_insert_with(|| {
+            *next += 1;
+            by_id.insert(*next, key);
+            *next
+        })
+    }
+    /// The ids `gone` leave the table, except those `kept` says still name a range.
+    fn forget(&mut self, gone: &std::collections::HashSet<u64>, kept: impl Fn(u64) -> bool) {
+        for &id in gone {
+            if kept(id) {
+                continue;
+            }
+            if let Some(key) = self.by_id.remove(&id) {
+                self.by_key.remove(&key);
+            }
+        }
+    }
 }
 
 fn report(l: &mut Live) {
@@ -404,7 +436,7 @@ fn live(g: &mut Option<Live>) -> Option<&mut Live> {
         let w = mem::pool_windows()?;
         host::log!("stream: pool windows: processor {:#x}, GPU {:#x}, {} GiB each, {} pages", w.cpu, w.gpu, w.window >> 30, w.pages);
         gfx::on_gpu_use(w.gpu as u64, (w.gpu + w.window) as u64, on_gpu_use);
-        *g = Some(Live { pool: Pool::new(w.gpu as u64, w.window as u64, w.pages), cpu: w.cpu as u64, gpu: w.gpu as u64, window: w.window as u64, card: None, ids: HashMap::new(), early: Vec::new(), next_id: 0 });
+        *g = Some(Live { pool: Pool::new(w.gpu as u64, w.window as u64, w.pages), cpu: w.cpu as u64, gpu: w.gpu as u64, window: w.window as u64, card: None, ids: Ids::default(), early: Vec::new(), next_id: 0 });
     }
     let l = g.as_mut()?;
     if let Some(c) = l.card.as_mut() {
@@ -466,11 +498,7 @@ fn on_gpu_use(u: gfx::GpuUse) {
         gfx::GpuUse::Buffer { va, len } => {
             let mut g = wire_lock!();
             let Some(l) = live(&mut g) else { return };
-            let next = &mut l.next_id;
-            let id = *l.ids.entry((va, len, false)).or_insert_with(|| {
-                *next += 1;
-                *next
-            });
+            let id = l.ids.id((va, len, false), &mut l.next_id);
             match l.card.as_mut() {
                 Some(c) => l.pool.describe(id, va, len, &at, c),
                 None => l.pool.describe(id, va, len, &at, &mut NoCard),
@@ -533,12 +561,7 @@ fn describe_texture(l: &mut Live, va: u64, desc: windows::Win32::Graphics::Direc
         return;
     }
     let (ids, next) = (&mut l.ids, &mut l.next_id);
-    let ranges = c.texture_with(va, &desc, &mut |gpu, len| {
-        *ids.entry((gpu, len, true)).or_insert_with(|| {
-            *next += 1;
-            *next
-        })
-    }, premade);
+    let ranges = c.texture_with(va, &desc, &mut |gpu, len| ids.id((gpu, len, true), next), premade);
     // A replaced texture's ranges go before the new ones are described (an id the new
     // texture took again is described afresh).
     forget(l);
@@ -1083,6 +1106,20 @@ fn pass(t: u64) {
 #[cfg(test)]
 mod tests {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// An id is given once a key; a forgotten id leaves with its key unless it still names a
+    /// range, and its key then takes a new id.
+    #[test]
+    fn range_ids_are_forgotten_by_id() {
+        let (mut ids, mut next) = (super::Ids::default(), 0);
+        let (a, b, c) = ((0x1000, 64, false), (0x2000, 64, true), (0x3000, 64, true));
+        assert_eq!((ids.id(a, &mut next), ids.id(b, &mut next), ids.id(c, &mut next), ids.id(a, &mut next)), (1, 2, 3, 1));
+        let gone: std::collections::HashSet<u64> = [1, 2].into_iter().collect();
+        ids.forget(&gone, |id| id == 2);
+        assert_eq!((ids.by_key.len(), ids.by_id.len()), (2, 2));
+        assert_eq!((ids.id(b, &mut next), ids.id(c, &mut next)), (2, 3), "kept ids stay");
+        assert_eq!(ids.id(a, &mut next), 4, "a forgotten key takes a new id");
+    }
 
     /// Handed conversions pass their tickets in order, whatever they did (here: no pool, so
     /// each does nothing), and the gate reaches the last ticket on the copy queue; the caller

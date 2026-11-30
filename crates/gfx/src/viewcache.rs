@@ -108,6 +108,10 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
         }
     };
     let from = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.heaps[(slot / CHUNK) as usize].1 + (slot % CHUNK) as usize * c.incr };
+    // The copy outside the lock (on Linux a copy into a shader-visible heap writes the Vulkan
+    // descriptor: every thread's views queued behind it). The entry stays: it was used at this
+    // present, and its resources are the caller's too, so `frame_done` lets go of neither.
+    drop(g);
     unsafe { dev.CopyDescriptorsSimple(1, dest, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
 }
 

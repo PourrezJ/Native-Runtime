@@ -170,6 +170,12 @@ fn pixel_program() -> Vec<u8> {
 /// texture at heap slot `t` (set 2 binding 2: a float 2D picture) sampled with the sampler at
 /// slot `s` (set 3) at its middle.
 fn compute_program() -> Vec<u8> {
+    compute_program_reading(false)
+}
+
+/// `compute_program`, the texture read by a fetch of texel (0, 0) of level 0 (`fetch`: HLSL's
+/// Load, SPIR-V's OpImageFetch) in place of its sample.
+fn compute_program_reading(fetch: bool) -> Vec<u8> {
     let mut a = Asm::new();
     let (main, srv, uav, heap, ubo, tex, smp) = (a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id());
     let (void, fn_t, uint, float, v2f, v4f, v4u, c0, c1, c2) = (a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id(), a.id());
@@ -208,6 +214,14 @@ fn compute_program() -> Vec<u8> {
     a.op(CONSTANT, &[float, f0, 0]);
     a.op(CONSTANT, &[float, f255, 255.0f32.to_bits()]);
     a.op(CONSTANT_COMPOSITE, &[v2f, uv, half, half]);
+    // (For a fetch: an integer texel coordinate.)
+    let (int, v2i, i0, xy) = (a.id(), a.id(), a.id(), a.id());
+    if fetch {
+        a.op(TYPE_INT, &[int, 32, 1]);
+        a.op(TYPE_VECTOR, &[v2i, int, 2]);
+        a.op(CONSTANT, &[int, i0, 0]);
+        a.op(CONSTANT_COMPOSITE, &[v2i, xy, i0, i0]);
+    }
     a.op(TYPE_RUNTIME_ARRAY, &[rt_u, uint]);
     a.op(TYPE_STRUCT, &[sb, rt_u]);
     a.op(TYPE_STRUCT, &[sb_ro, rt_u]);
@@ -263,7 +277,13 @@ fn compute_program() -> Vec<u8> {
     a.op(ACCESS_CHAIN, &[p_smp, sp, smp, s]);
     a.op(LOAD, &[smp_t, sv, sp]);
     a.op(SAMPLED_IMAGE, &[si_t, sampled, iv, sv]);
-    a.op(IMAGE_SAMPLE_EXPLICIT_LOD, &[v4f, colour, sampled, uv, 2, f0]);
+    if fetch {
+        // OpImageFetch: the image itself (not sampled), Lod 0.
+        a.op(95, &[v4f, colour, iv, xy, 2, i0]);
+        let _ = sampled;
+    } else {
+        a.op(IMAGE_SAMPLE_EXPLICIT_LOD, &[v4f, colour, sampled, uv, 2, f0]);
+    }
     a.op(COMPOSITE_EXTRACT, &[float, red, colour, 0]);
     a.op(FMUL, &[float, red255, red, f255]);
     a.op(CONVERT_F_TO_U, &[uint, redu, red255]);
@@ -635,6 +655,270 @@ fn a_uniform_read_of_a_reserved_buffers_unmapped_tile_reads_zero_and_the_card_go
         back.Map(0, None, Some(&mut p)).unwrap();
         assert_eq!(std::slice::from_raw_parts(p as *const u32, 2), [1, 107], "on {}: the unmapped tile's word reads 0 (+1), the mapped one's 105 (+2); in {took:?}", dev.card().name());
         assert!(took < std::time::Duration::from_secs(1), "the card ran the program at once (no queue reset): {took:?}");
+    }
+}
+
+/// A program's sampling of a reserved texture's unmapped tiles reads zeros, as Direct3D's read
+/// of a NULL tile does, and the card goes on: level 0 of a texture none of whose tiles is mapped
+/// (two by two tiles), and a texture all in its mip tail with the tail unmapped. Each sample
+/// goes through a heap's view, as the game's do.
+#[test]
+fn a_sample_of_a_reserved_textures_unmapped_tiles_reads_zero_and_the_card_goes_on() {
+    unsafe {
+        let dev = device();
+        if !dev.card().sparse() {
+            return println!("skipped: {} binds no sparse memory", dev.card().name());
+        }
+        for (w, levels, format, layers, what) in [
+            (256u64, 1u16, RGBA8, 1u16, "level 0 of 2x2 unmapped tiles"),
+            (64, 1, RGBA8, 1, "a texture all in its unmapped mip tail"),
+            (256, 0, RGBA8, 1, "every level, the tail too, none mapped"),
+            (1024, 0, 71, 1, "BC1, every level"),
+            (1024, 0, 98, 1, "BC7, every level"),
+            (512, 0, 41, 1, "R32_FLOAT, every level"),
+            (512, 1, RGBA8, 4, "an array of four slices"),
+        ] {
+            let desc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..super::graphics::texture_of(w, w as u32, layers, levels, format, D3D12_RESOURCE_FLAG_NONE) };
+            let mut r: Option<ID3D12Resource> = None;
+            if let Err(e) = dev.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, None, &mut r) {
+                println!("{what}: no such reserved texture here ({})", e.message());
+                continue;
+            }
+            let picture = r.unwrap();
+            let t = std::time::Instant::now();
+            let red = sampled_red(&dev, &picture);
+            let fetched = read_red(&dev, &picture, true);
+            let took = t.elapsed();
+            assert_eq!(fetched, 0, "on {}, {what}: an unmapped tile fetches as zero", dev.card().name());
+            dev.GetDeviceRemovedReason().unwrap_or_else(|e| panic!("on {}, {what}: the card was lost ({}) after {took:?}", dev.card().name(), e.message()));
+            assert_eq!(red, 0, "on {}, {what}: an unmapped tile samples as zero", dev.card().name());
+            assert!(took < std::time::Duration::from_secs(1), "{what}: the card ran the program at once (no queue reset): {took:?}");
+        }
+        // Made castable, as stream's are, and read through a view of another format of its size.
+        for (w, format, view, what) in [(256u64, RGBA8, 41, "RGBA8 read as R32_FLOAT"), (512, 71, 71, "BC1 castable, read as itself")] {
+            let desc = D3D12_RESOURCE_DESC1 { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: w, Height: w as u32, DepthOrArraySize: 1, MipLevels: 0, Format: DXGI_FORMAT(format), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..Default::default() };
+            let cast = [DXGI_FORMAT(view), DXGI_FORMAT(format)];
+            let mut r: Option<ID3D12Resource> = None;
+            if let Err(e) = dev.cast::<ID3D12Device10>().unwrap().CreateReservedResource2(&D3D12_RESOURCE_DESC { Dimension: desc.Dimension, Alignment: 0, Width: desc.Width, Height: desc.Height, DepthOrArraySize: 1, MipLevels: 0, Format: desc.Format, SampleDesc: desc.SampleDesc, Layout: desc.Layout, Flags: D3D12_RESOURCE_FLAG_NONE }, D3D12_BARRIER_LAYOUT_COMMON, None, None, Some(&cast), &mut r) {
+                println!("{what}: not made here ({})", e.message());
+                continue;
+            }
+            let picture = r.unwrap();
+            for fetch in [false, true] {
+                let red = read_red_as(&dev, &picture, fetch, Some(view));
+                dev.GetDeviceRemovedReason().unwrap_or_else(|e| panic!("on {}, {what} (fetch {fetch}): the card was lost ({})", dev.card().name(), e.message()));
+                assert_eq!(red, 0, "{what}");
+            }
+        }
+        // Tiles mapped, sampled, then unmapped again (the streaming's give-back) and sampled.
+        let desc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..super::graphics::texture_of(256, 256, 1, 0, RGBA8, D3D12_RESOURCE_FLAG_NONE) };
+        let mut r: Option<ID3D12Resource> = None;
+        dev.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, None, &mut r).unwrap();
+        let reserved = r.unwrap();
+        let mut tiles = 0u32;
+        dev.GetResourceTiling(&reserved, Some(&mut tiles), None, None, None, 0, std::ptr::null_mut());
+        let mut heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: tiles as u64 * 0x1_0000, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Alignment: 0, Flags: D3D12_HEAP_FLAG_DENY_BUFFERS | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES }, &mut heap).unwrap();
+        let heap = heap.unwrap();
+        let rig = Rig::new(&dev);
+        let (at, size) = (D3D12_TILED_RESOURCE_COORDINATE::default(), D3D12_TILE_REGION_SIZE { NumTiles: tiles, ..Default::default() });
+        rig.queue.UpdateTileMappings(&reserved, 1, Some(&at), Some(&size), &heap, 1, None, Some(&0), Some(&tiles), D3D12_TILE_MAPPING_FLAG_NONE);
+        let _ = sampled_red(&dev, &reserved);
+        dev.GetDeviceRemovedReason().unwrap();
+        let null = D3D12_TILE_RANGE_FLAG_NULL;
+        rig.queue.UpdateTileMappings(&reserved, 1, None, None, None::<&ID3D12Heap>, 1, Some(&null), None, None, D3D12_TILE_MAPPING_FLAG_NONE);
+        drop(heap);
+        let t = std::time::Instant::now();
+        let red = sampled_red(&dev, &reserved);
+        dev.GetDeviceRemovedReason().unwrap_or_else(|e| panic!("on {}, tiles unmapped after use: the card was lost ({}) after {:?}", dev.card().name(), e.message(), t.elapsed()));
+        assert_eq!(red, 0, "tiles unmapped after use sample as zero");
+    }
+}
+
+/// The red (0 to 255) the compute program samples at the middle of `picture`'s level 0,
+/// through a shader-visible heap's view and a point sampler.
+unsafe fn sampled_red(dev: &ID3D12Device, picture: &ID3D12Resource) -> u32 {
+    unsafe { read_red(dev, picture, false) }
+}
+
+/// `sampled_red`, or with `fetch` the red of texel (0, 0) fetched (`compute_program_reading`).
+unsafe fn read_red(dev: &ID3D12Device, picture: &ID3D12Resource, fetch: bool) -> u32 {
+    unsafe { read_red_as(dev, picture, fetch, None) }
+}
+
+/// `read_red` through a view in `format` (None: the picture's own, every level).
+unsafe fn read_red_as(dev: &ID3D12Device, picture: &ID3D12Resource, fetch: bool, format: Option<i32>) -> u32 {
+    unsafe {
+        let mut rig = Rig::new(dev);
+        let root = root(dev, &[constants(0, 4), root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 3), root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 4)], &[]);
+        let cs = compute_program_reading(fetch);
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() };
+        let pipeline: ID3D12PipelineState = dev.CreateComputePipelineState(&desc).unwrap();
+        drop(ManuallyDrop::into_inner(desc.pRootSignature));
+        let data = uploaded(dev, &[9, 9, 9, 9, 1000, 9]);
+        let (views, start) = visible(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16);
+        let raw_view = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT(39), ViewDimension: D3D12_SRV_DIMENSION(1), Shader4ComponentMapping: 0x1688, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 4, NumElements: 2, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAGS(1) } } };
+        dev.CreateShaderResourceView(&data, Some(&raw_view), slot(start, 5));
+        match format {
+            None => dev.CreateShaderResourceView(picture, None, slot(start, 7)),
+            Some(f) => {
+                let v = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT(f), ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D, Shader4ComponentMapping: 0x1688, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: u32::MAX, PlaneSlice: 0, ResourceMinLODClamp: 0.0 } } };
+                dev.CreateShaderResourceView(picture, Some(&v), slot(start, 7))
+            }
+        }
+        let (samplers, sstart) = visible(dev, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 4);
+        dev.CreateSampler(&D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(0), AddressU: D3D12_TEXTURE_ADDRESS_MODE(3), AddressV: D3D12_TEXTURE_ADDRESS_MODE(3), AddressW: D3D12_TEXTURE_ADDRESS_MODE(3), MaxLOD: 1000.0, ..Default::default() }, slot(sstart, 2));
+        let indices = uploaded(dev, &[5, 7, 2, 0]);
+        let mut out: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buffer_of(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut out).unwrap();
+        let out = out.unwrap();
+        let list = &rig.list;
+        let v = list.vtable();
+        (v.SetDescriptorHeaps)(list.as_raw(), 2, [views.as_raw(), samplers.as_raw()].as_ptr());
+        (v.SetComputeRootSignature)(list.as_raw(), root.as_raw());
+        list.SetPipelineState(&pipeline);
+        (v.SetComputeRoot32BitConstants)(list.as_raw(), 0, 1, [234u32].as_ptr() as _, 0);
+        (v.SetComputeRootShaderResourceView)(list.as_raw(), 1, indices.GetGPUVirtualAddress());
+        (v.SetComputeRootUnorderedAccessView)(list.as_raw(), 2, out.GetGPUVirtualAddress());
+        (v.Dispatch)(list.as_raw(), 1, 1, 1);
+        let back = committed(dev, D3D12_HEAP_TYPE_READBACK, 256);
+        list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.CopyBufferRegion(&back, 0, &out, 0, 8);
+        rig.run();
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).unwrap();
+        let words = std::slice::from_raw_parts(p as *const u32, 2);
+        assert_eq!(words[0], 1234, "the program ran");
+        words[1]
+    }
+}
+
+/// A compute program (glslc -O, Vulkan 1.3) of 64 threads, each writing the subgroup size it
+/// runs in to a root UAV (u4):
+/// `layout(local_size_x = 64) in; layout(set = 1, binding = 4) restrict writeonly buffer U
+/// { uint u[]; } dst; void main() { dst.u[gl_LocalInvocationIndex] = gl_SubgroupSize; }`
+const WAVE_SIZE: &[u32] = &[0x07230203, 0x00010600, 0x000d000b, 0x00000014, 0x00000000, 0x00020011, 0x00000001, 0x00020011, 0x0000003d, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0008000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000a, 0x0000000e, 0x00000010, 0x00060010, 0x00000004, 0x00000011, 0x00000040, 0x00000001, 0x00000001, 0x00040047, 0x00000007, 0x00000006, 0x00000004, 0x00030047, 0x00000008, 0x00000002, 0x00040048, 0x00000008, 0x00000000, 0x00000013, 0x00040048, 0x00000008, 0x00000000, 0x00000019, 0x00050048, 0x00000008, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x0000000a, 0x00000013, 0x00030047, 0x0000000a, 0x00000019, 0x00040047, 0x0000000a, 0x00000021, 0x00000004, 0x00040047, 0x0000000a, 0x00000022, 0x00000001, 0x00040047, 0x0000000e, 0x0000000b, 0x0000001d, 0x00030047, 0x00000010, 0x00000000, 0x00040047, 0x00000010, 0x0000000b, 0x00000024, 0x00030047, 0x00000011, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020, 0x00000000, 0x0003001d, 0x00000007, 0x00000006, 0x0003001e, 0x00000008, 0x00000007, 0x00040020, 0x00000009, 0x0000000c, 0x00000008, 0x0004003b, 0x00000009, 0x0000000a, 0x0000000c, 0x00040015, 0x0000000b, 0x00000020, 0x00000001, 0x0004002b, 0x0000000b, 0x0000000c, 0x00000000, 0x00040020, 0x0000000d, 0x00000001, 0x00000006, 0x0004003b, 0x0000000d, 0x0000000e, 0x00000001, 0x0004003b, 0x0000000d, 0x00000010, 0x00000001, 0x00040020, 0x00000012, 0x0000000c, 0x00000006, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003d, 0x00000006, 0x0000000f, 0x0000000e, 0x0004003d, 0x00000006, 0x00000011, 0x00000010, 0x00060041, 0x00000012, 0x00000013, 0x0000000a, 0x0000000c, 0x0000000f, 0x0003003e, 0x00000013, 0x00000011, 0x000100fd, 0x00010038];
+
+/// Programs run in waves of 32 lanes: the translator lowers the console's wave operations for a
+/// host whose waves are 32 lanes (the cache's `max_wave=32`), and a program that declares its
+/// wave size in DXIL (`WaveSize(32)`) has no such declaration in SPIR-V, so the wave size is the
+/// pipeline's to fix (VK_EXT_subgroup_size_control, Vulkan 1.3). A card that reports 64-lane
+/// subgroups (AMD) otherwise runs them 64 wide: a lane read, ballot or prefix of the console's
+/// 32-lane code then spans two of its waves. Every thread of a 64-thread group reads 32.
+#[test]
+fn programs_run_in_waves_of_32_lanes() {
+    unsafe {
+        let dev = device();
+        let card = dev.card();
+        if !(card.facts().min_subgroup_size..=card.facts().max_subgroup_size).contains(&32) {
+            return println!("skipped: {} has no 32-lane subgroups", card.name());
+        }
+        let mut rig = Rig::new(&dev);
+        let root = root(&dev, &[root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 4)], &[]);
+        let cs: Vec<u8> = WAVE_SIZE.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() };
+        let pipeline: ID3D12PipelineState = dev.CreateComputePipelineState(&desc).unwrap();
+        drop(ManuallyDrop::into_inner(desc.pRootSignature));
+        let mut out: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buffer_of(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut out).unwrap();
+        let out = out.unwrap();
+        let list = &rig.list;
+        let v = list.vtable();
+        (v.SetComputeRootSignature)(list.as_raw(), root.as_raw());
+        list.SetPipelineState(&pipeline);
+        (v.SetComputeRootUnorderedAccessView)(list.as_raw(), 0, out.GetGPUVirtualAddress());
+        (v.Dispatch)(list.as_raw(), 1, 1, 1);
+        let back = committed(&dev, D3D12_HEAP_TYPE_READBACK, 256);
+        list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.CopyBufferRegion(&back, 0, &out, 0, 256);
+        rig.run();
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).unwrap();
+        assert_eq!(std::slice::from_raw_parts(p as *const u32, 64), [32u32; 64], "on {}: the subgroup size each thread ran in", card.name());
+    }
+}
+
+/// A typed buffer view may start at any whole texel, as Direct3D's do (an R16 view at its
+/// second element is at byte 2): with Vulkan 1.3's texel buffer alignment the card takes a
+/// texel buffer at a texel's size where that is under its alignment (AMD: 4 bytes). Both an
+/// R16_UINT and an R8_UINT view at their second element are made, read only and written.
+#[test]
+fn typed_buffer_views_start_at_any_texel() {
+    unsafe {
+        let dev = device();
+        let card = dev.card();
+        if !card.enabled().texel_buffer_alignment || !card.facts().texel_alignment.iter().all(|a| a.1) {
+            return println!("skipped: {} has no single-texel alignment for typed buffers", card.name());
+        }
+        let data = uploaded(&dev, &[1, 2, 3, 4]);
+        let mut rw: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buffer_of(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut rw).unwrap();
+        let rw = rw.unwrap();
+        let (_heap, start) = visible(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8);
+        for (i, format) in [57, 62].into_iter().enumerate() {
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT(format), ViewDimension: D3D12_SRV_DIMENSION(1), Shader4ComponentMapping: 0x1688, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 1, NumElements: 3, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAGS(0) } } };
+            dev.CreateShaderResourceView(&data, Some(&srv), slot(start, 2 * i));
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT(format), ViewDimension: D3D12_UAV_DIMENSION(1), Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 1, NumElements: 3, ..Default::default() } } };
+            dev.CreateUnorderedAccessView(&rw, None, Some(&uav), slot(start, 2 * i + 1));
+            for k in [2 * i, 2 * i + 1] {
+                let record = crate::descriptors::read(slot(start, k)).expect("a record");
+                match crate::views::descriptor(&record) {
+                    Ok(Some(crate::views::Descriptor::Texel(..))) => {}
+                    other => panic!("format {format}, slot {k}: {:?}", other.map(|d| d.is_some())),
+                }
+            }
+        }
+    }
+}
+
+/// A shader-visible slot showing a view of a resource that is then let go is given the null
+/// descriptor: a program that reads it afterwards reads zeros (not memory the resource's
+/// address went on to), and the card goes on.
+#[test]
+fn a_slot_showing_a_view_of_a_resource_let_go_reads_zero() {
+    unsafe {
+        let dev = device();
+        let mut rig = Rig::new(&dev);
+        let root = root(&dev, &[constants(0, 4), root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 3), root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 4)], &[]);
+        let cs = compute_program();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as _, BytecodeLength: cs.len() }, ..Default::default() };
+        let pipeline: ID3D12PipelineState = dev.CreateComputePipelineState(&desc).unwrap();
+        drop(ManuallyDrop::into_inner(desc.pRootSignature));
+        let (views, start) = visible(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16);
+        let raw_view = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT(39), ViewDimension: D3D12_SRV_DIMENSION(1), Shader4ComponentMapping: 0x1688, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 4, NumElements: 2, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAGS(1) } } };
+        let (_cpu, cpu) = heap_of(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4);
+        {
+            let data = uploaded(&dev, &[9, 9, 9, 9, 1000, 9]);
+            dev.CreateShaderResourceView(&data, Some(&raw_view), slot(cpu, 1));
+            dev.CopyDescriptorsSimple(1, slot(start, 5), slot(cpu, 1), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            assert!(matches!(crate::descriptors::made_at(slot(start, 5)), Some(crate::views::Descriptor::Buffer(..))));
+        }
+        // The buffer is gone: the slot shows the null view of its kind.
+        assert!(matches!(crate::descriptors::made_at(slot(start, 5)), Some(crate::views::Descriptor::Null(_))), "the slot shows the null view of its kind");
+        let picture = texture(&dev, &texture_of(1, 1, 1, 1, RGBA8, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        dev.CreateShaderResourceView(&picture, None, slot(start, 7));
+        let (samplers, sstart) = visible(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 4);
+        dev.CreateSampler(&D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(0), AddressU: D3D12_TEXTURE_ADDRESS_MODE(3), AddressV: D3D12_TEXTURE_ADDRESS_MODE(3), AddressW: D3D12_TEXTURE_ADDRESS_MODE(3), MaxLOD: 1000.0, ..Default::default() }, slot(sstart, 2));
+        let indices = uploaded(&dev, &[5, 7, 2, 0]);
+        let mut out: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buffer_of(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut out).unwrap();
+        let out = out.unwrap();
+        let list = &rig.list;
+        let v = list.vtable();
+        (v.SetDescriptorHeaps)(list.as_raw(), 2, [views.as_raw(), samplers.as_raw()].as_ptr());
+        (v.SetComputeRootSignature)(list.as_raw(), root.as_raw());
+        list.SetPipelineState(&pipeline);
+        (v.SetComputeRoot32BitConstants)(list.as_raw(), 0, 1, [234u32].as_ptr() as _, 0);
+        (v.SetComputeRootShaderResourceView)(list.as_raw(), 1, indices.GetGPUVirtualAddress());
+        (v.SetComputeRootUnorderedAccessView)(list.as_raw(), 2, out.GetGPUVirtualAddress());
+        (v.Dispatch)(list.as_raw(), 1, 1, 1);
+        let back = committed(&dev, D3D12_HEAP_TYPE_READBACK, 256);
+        list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.CopyBufferRegion(&back, 0, &out, 0, 8);
+        rig.run();
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).unwrap();
+        assert_eq!(*(p as *const u32), 234, "on {}: the slot of the view of a buffer that went reads zero (+ the constant)", dev.card().name());
     }
 }
 

@@ -90,6 +90,44 @@ fn strings_copy_compare_and_cut_to_the_contract() {
     assert_eq!((call!("btowc" as fn(i32) -> u16; 65), call!("btowc" as fn(i32) -> u16; -1)), (65, 0xffff));
 }
 
+/// A parse reads no further than the bytes it needs: a field at the end of a page with no NUL
+/// before the next, unreadable, page is read whole (a scan of the string to its NUL first made
+/// a parse of a large text, a call a field, take time by the square of its length).
+#[test]
+fn a_parse_reads_only_what_it_needs() {
+    extern "C" {
+        fn mmap(a: *mut c_void, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+        fn mprotect(a: *mut c_void, n: usize, prot: i32) -> i32;
+        fn munmap(a: *mut c_void, n: usize) -> i32;
+    }
+    let page = 4096;
+    let base = unsafe {
+        let base = mmap(std::ptr::null_mut(), 2 * page, 3, 0x22, -1, 0) as *mut u8;
+        assert!(!base.is_null() && base as isize != -1);
+        assert_eq!(mprotect(base.add(page) as *mut c_void, page, 0), 0);
+        std::ptr::write_bytes(base, b'7', page);
+        let text = b"  -12 ,";
+        std::ptr::copy_nonoverlapping(text.as_ptr(), base.add(page - text.len()), text.len());
+        base
+    };
+    let mut end = std::ptr::null_mut();
+    let s = unsafe { base.add(page - 7) } as *const u8;
+    assert_eq!(call!("strtoul" as fn(*const u8, *mut *mut u8, i32) -> u32; s, &mut end, 10), (-12i32) as u32);
+    assert_eq!(end as usize, s as usize + 5);
+    assert_eq!(call!("strcspn" as fn(*const u8, *const u8) -> usize; s, c",".as_ptr() as _), 6);
+    assert_eq!(call!("strpbrk" as fn(*const u8, *const u8) -> *const u8; s, c",".as_ptr() as _) as usize, s as usize + 6);
+    // A scan of the text with no length given (up to its NUL): it reads its fields and stops.
+    let mut v = 0i32;
+    let dst = [&mut v as *mut i32 as u64];
+    assert_eq!(call!("__stdio_common_vsscanf" as fn(u64, *const u8, usize, *const u8, usize, *const u64) -> i32; 0, s, usize::MAX, c"%d".as_ptr() as _, 0, dst.as_ptr()), 1);
+    assert_eq!(v, -12);
+    unsafe { munmap(base as *mut c_void, 2 * page) };
+    // Their answers at a string's end are unchanged.
+    assert_eq!(call!("strcspn" as fn(*const u8, *const u8) -> usize; c"abc".as_ptr() as _, c",".as_ptr() as _), 3);
+    assert!(call!("strpbrk" as fn(*const u8, *const u8) -> *const u8; c"abc".as_ptr() as _, c",".as_ptr() as _).is_null());
+    assert_eq!(call!("strtoul" as fn(*const u8, *mut *mut u8, i32) -> u32; c"   ".as_ptr() as _, &mut end, 10), 0);
+}
+
 #[test]
 fn numbers_are_read_with_windows_32_bit_long() {
     let mut end = std::ptr::null_mut();

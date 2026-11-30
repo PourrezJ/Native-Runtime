@@ -73,7 +73,10 @@ impl Tally {
                     let t = &TALLY;
                     let now = [&t.pipelines, &t.refused, &t.recorded, &t.left_out, &t.descriptors, &t.not_made].map(|a| a.load(std::sync::atomic::Ordering::Relaxed));
                     if now != last {
-                        eprintln!("facade: pipelines made {}, refused {}; draws and dispatches recorded {}, left out {}; heap descriptors written {}, not made {}", now[0], now[1], now[2], now[3], now[4], now[5]);
+                        let kept = crate::work::RELEASED_AFTER_CARD.load(std::sync::atomic::Ordering::Relaxed);
+                        let nulled = crate::descriptors::MADE_NULL_AT_RELEASE.load(std::sync::atomic::Ordering::Relaxed);
+                        let waits = crate::work::WAITS_ON_CARD.load(std::sync::atomic::Ordering::Relaxed);
+                        eprintln!("facade: pipelines made {}, refused {}; draws and dispatches recorded {}, left out {}; heap descriptors written {}, not made {}; resources let go while the card had work given before (kept until it was done) {kept}; shown slots of resources that went made null {nulled}; queue waits on the card {waits}", now[0], now[1], now[2], now[3], now[4], now[5]);
                         last = now;
                     }
                 }
@@ -202,25 +205,37 @@ impl HeapSet {
         Ok(HeapSet { card: card.clone(), pool, set, count, samplers, writing: Mutex::new(()) })
     }
 
-    /// Slot `index` given `slot`'s record, as the program will read it (`descriptor`). A
+    /// Slot `index` given `slot`'s record, as the program will read it (`descriptor`): the
+    /// descriptor written, which the record's heap keeps (`crate::descriptors::Made`). A
     /// record that makes no descriptor (an empty slot, a kind of view not written, a view
     /// whose resource is gone) leaves the slot's descriptor as it was, and is said.
-    pub(crate) fn write(&self, index: u32, slot: &Slot) {
+    pub(crate) fn write(&self, index: u32, slot: &Slot) -> Option<Descriptor> {
         if index >= self.count {
-            return;
+            return None;
         }
         let d = match descriptor(slot) {
             Ok(Some(d)) => d,
-            Ok(None) => return,
+            Ok(None) => return None,
             Err(e) => {
                 TALLY.add(&TALLY.not_made);
                 let kind = e.split(&[':', '('][..]).next().unwrap_or("").trim().to_string();
-                return once(&format!("a descriptor not made ({kind})"), || e);
+                once(&format!("a descriptor not made ({kind})"), || e);
+                return None;
             }
         };
+        self.write_made(index, d).then_some(d)
+    }
+
+    /// Slot `index` given the descriptor `d` (made from a record now or before; its handles
+    /// live). False when it is not written (of the wrong kind of heap, said).
+    pub(crate) fn write_made(&self, index: u32, d: Descriptor) -> bool {
+        if index >= self.count {
+            return false;
+        }
         TALLY.add(&TALLY.descriptors);
         if self.samplers != matches!(d, Descriptor::Sampler(_)) {
-            return once("a descriptor of the wrong kind of heap", || format!("{d:?} into a {} heap", if self.samplers { "sampler" } else { "view" }));
+            once("a descriptor of the wrong kind of heap", || format!("{d:?} into a {} heap", if self.samplers { "sampler" } else { "view" }));
+            return false;
         }
         let (images, buffers, texels);
         let mut w = raw::WriteDescriptorSet::default().dst_set(self.set).dst_binding(0).dst_array_element(index);
@@ -243,7 +258,7 @@ impl HeapSet {
             }
             Descriptor::Null(ty) => {
                 if !self.card.enabled().null_descriptor {
-                    return;
+                    return true;
                 }
                 match ty {
                     raw::DescriptorType::SAMPLED_IMAGE | raw::DescriptorType::STORAGE_IMAGE => {
@@ -264,6 +279,7 @@ impl HeapSet {
         // `descriptor_count` is set by the array given (1).
         let _held = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { self.card.device.update_descriptor_sets(&[w], &[]) };
+        true
     }
 }
 
@@ -274,7 +290,7 @@ impl Drop for HeapSet {
 }
 
 /// One Vulkan descriptor, as a slot's record makes it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Descriptor {
     Image(raw::DescriptorType, raw::ImageView),
     /// A uniform or storage buffer: (kind, buffer, offset, range).
@@ -307,15 +323,43 @@ fn resource_of(slot: &Slot) -> Result<Option<ID3D12Resource>, String> {
     }
 }
 
+/// The kind of a buffer view, for the line its start must be on.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Line {
+    /// A storage buffer (raw or structured): minStorageBufferOffsetAlignment.
+    Storage,
+    /// A typed view (a texel buffer), read only or written: with Vulkan 1.3's texel buffer
+    /// alignment, the card's alignment for the kind or, where the card allows it, a texel's size
+    /// if smaller (a channel's for a three-channel format); else minTexelBufferOffsetAlignment.
+    Texel { written: bool, channels: u32 },
+}
+
+/// The line a buffer view of kind `line` and `bytes` bytes an element must start on.
+pub(crate) fn line_of(card: &vk::Card, line: Line, bytes: u64) -> u64 {
+    match line {
+        Line::Storage => card.limits.min_storage_buffer_offset_alignment.max(1),
+        Line::Texel { written, channels } => {
+            let (align, single) = card.facts().texel_alignment[!written as usize];
+            if card.enabled().texel_buffer_alignment && align != 0 {
+                let texel = if channels == 3 { bytes / 3 } else { bytes };
+                if single { align.min(texel.max(1)) } else { align }
+            } else {
+                card.limits.min_texel_buffer_offset_alignment.max(1)
+            }
+        }
+    }
+}
+
 /// A buffer view's range in bytes: (first byte, bytes), or why it is none Vulkan takes.
-fn buffer_range(buffer: &ID3D12Resource, first: u64, count: u32, bytes: u64, storage: bool) -> Result<(raw::Buffer, u64, u64), String> {
+fn buffer_range(buffer: &ID3D12Resource, first: u64, count: u32, bytes: u64, line: Line) -> Result<(raw::Buffer, u64, u64), String> {
     let b = buffer.buffer().ok_or("a buffer view of a resource with no buffer on the card")?;
     let size = unsafe { buffer.GetDesc() }.Width;
     let offset = first * bytes;
     let card = crate::card::shared()?;
-    let line = if storage { card.limits.min_storage_buffer_offset_alignment } else { card.limits.min_texel_buffer_offset_alignment }.max(1);
+    let kind = line;
+    let line = line_of(&card, line, bytes);
     if offset % line != 0 {
-        return Err(format!("a buffer view at byte {offset}, off the card's {line}-byte line"));
+        return Err(format!("a buffer view at byte {offset}, off the card's {line}-byte line ({kind:?}, elements of {bytes} bytes)"));
     }
     if offset >= size {
         return Err(format!("a buffer view at byte {offset} of a buffer of {size}"));
@@ -362,10 +406,10 @@ fn shader_resource(slot: &Slot) -> Result<Descriptor, String> {
             let b = unsafe { d.Anonymous.Buffer };
             if b.Flags.0 & 1 != 0 || b.StructureByteStride != 0 {
                 let stride = if b.Flags.0 & 1 != 0 { 4 } else { b.StructureByteStride as u64 };
-                let (buffer, offset, range) = buffer_range(&res, b.FirstElement, b.NumElements, stride, true)?;
+                let (buffer, offset, range) = buffer_range(&res, b.FirstElement, b.NumElements, stride, Line::Storage)?;
                 Ok(Descriptor::Buffer(raw::DescriptorType::STORAGE_BUFFER, buffer, offset, range))
             } else {
-                Ok(Descriptor::Texel(raw::DescriptorType::UNIFORM_TEXEL_BUFFER, texel_view(&res, d.Format, b.FirstElement, b.NumElements)?))
+                Ok(Descriptor::Texel(raw::DescriptorType::UNIFORM_TEXEL_BUFFER, texel_view(&res, d.Format, b.FirstElement, b.NumElements, false)?))
             }
         }
         11 => Err("a ray-tracing acceleration structure's view (ray tracing is not written over Vulkan)".into()),
@@ -456,10 +500,10 @@ fn unordered_access(slot: &Slot) -> Result<Descriptor, String> {
     let b = unsafe { d.Anonymous.Buffer };
     if b.Flags.0 & 1 != 0 || b.StructureByteStride != 0 {
         let stride = if b.Flags.0 & 1 != 0 { 4 } else { b.StructureByteStride as u64 };
-        let (buffer, offset, range) = buffer_range(&res, b.FirstElement, b.NumElements, stride, true)?;
+        let (buffer, offset, range) = buffer_range(&res, b.FirstElement, b.NumElements, stride, Line::Storage)?;
         Ok(Descriptor::Buffer(raw::DescriptorType::STORAGE_BUFFER, buffer, offset, range))
     } else {
-        Ok(Descriptor::Texel(raw::DescriptorType::STORAGE_TEXEL_BUFFER, texel_view(&res, d.Format, b.FirstElement, b.NumElements)?))
+        Ok(Descriptor::Texel(raw::DescriptorType::STORAGE_TEXEL_BUFFER, texel_view(&res, d.Format, b.FirstElement, b.NumElements, true)?))
     }
 }
 
@@ -628,9 +672,10 @@ pub(crate) fn image_view(t: &crate::card::Texture, a: ViewAsk) -> Result<(raw::I
 }
 
 /// A typed buffer's view: `count` elements of `format` from element `first`.
-fn texel_view(res: &ID3D12Resource, format: DXGI_FORMAT, first: u64, count: u32) -> Result<raw::BufferView, String> {
+fn texel_view(res: &ID3D12Resource, format: DXGI_FORMAT, first: u64, count: u32, written: bool) -> Result<raw::BufferView, String> {
     let info = crate::formats::info(format).filter(|i| i.block == (1, 1)).ok_or_else(|| format!("a typed buffer view of DXGI format {}, which is not in the table of formats", format.0))?;
-    let (buffer, offset, range) = buffer_range(res, first, count, info.bytes as u64, false)?;
+    let channels = if matches!(format.0, 5..=8) { 3 } else { 1 };
+    let (buffer, offset, range) = buffer_range(res, first, count, info.bytes as u64, Line::Texel { written, channels })?;
     let card = crate::card::shared()?;
     let range = range.min(card.limits.max_texel_buffer_elements as u64 * info.bytes as u64);
     use raw::Handle;

@@ -62,12 +62,14 @@ impl Record {
         let a = address & LOW48;
         let said = |ty: vk::ObjectType, h: u64| format!("{ty:?} {h:#x}");
         let over: Vec<String> = self.bound.range(..=a).rev().take(256).flat_map(|(&s, l)| l.iter().filter(|b| b.0 > a).map(move |b| format!("{} at {s:#x}..{:#x} (+{:#x}, bound {:.3} s ago)", said(b.1, b.2), b.0, a - s, b.3.elapsed().as_secs_f64()))).take(4).collect();
+        let gone: Vec<String> = self.unbound.iter().rev().filter(|u| (u.0..u.1).contains(&a)).take(4).map(|u| format!("{} at {:#x}..{:#x} unbound {:.3} s ago", said(u.2, u.3), u.0, u.1, u.4.elapsed().as_secs_f64())).collect();
         if !over.is_empty() {
-            return format!("{a:#x} is in the bound range of {}", over.join(", "));
+            // Who held it before (a read through what was made for them reads the new holder's range).
+            let before = if gone.is_empty() { String::new() } else { format!("; before, of the last {} unbound: {}", self.unbound.len(), gone.join(", ")) };
+            return format!("{a:#x} is in the bound range of {}{before}", over.join(", "));
         }
         let below = self.bound.range(..=a).next_back().and_then(|(&s, l)| l.iter().max_by_key(|b| b.0).map(|b| format!("{} at {s:#x}..{:#x} ({:#x} bytes), the address {:#x} past its end", said(b.1, b.2), b.0, b.0 - s, a - b.0)));
         let above = self.bound.range(a + 1..).next().and_then(|(&s, l)| l.first().map(|b| format!("{} from {s:#x}, {:#x} above", said(b.1, b.2), s - a)));
-        let gone: Vec<String> = self.unbound.iter().rev().filter(|u| (u.0..u.1).contains(&a)).take(4).map(|u| format!("{} at {:#x}..{:#x} unbound {:.3} s ago", said(u.2, u.3), u.0, u.1, u.4.elapsed().as_secs_f64())).collect();
         format!(
             "{a:#x} is in no bound range (nearest below: {}; nearest above: {}); of the last {} unbound, {}",
             below.unwrap_or_else(|| "none".into()),

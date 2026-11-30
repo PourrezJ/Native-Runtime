@@ -551,6 +551,10 @@ fn an_address_is_named_by_the_range_bound_over_it_or_the_ranges_unbound_that_hel
     assert_eq!(bindings::readings(0xffff_8001_0000_1000), vec![("as reported", 0x8001_0000_1000)]);
     assert_eq!((bindings::top_nibble_moved(0x80_01f8_2000), bindings::top_nibble_moved(0x8000_01f8_2000), bindings::top_nibble_moved(0x1234)), (0x8000_01f8_2000, 0x8000_01f8_2000, 0x1234));
     assert!(r.holder(0x10).ends_with("of the last 1 unbound, none held it"));
+    // A range bound where another was: both named (a read through what was made for the old one).
+    r.note(true, vk::ObjectType::IMAGE, 0x33, 0x8000_0000_4000, 0x1000);
+    let s = r.holder(0x8000_0000_4800);
+    assert!(s.starts_with("0x800000004800 is in the bound range of IMAGE 0x33 at 0x800000004000..0x800000005000 (+0x800, bound ") && s.contains("; before, of the last 1 unbound: BUFFER 0x22 at 0x800000004000..0x800000006000 unbound "), "{s}");
 }
 
 #[test]

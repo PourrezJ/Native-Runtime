@@ -201,13 +201,22 @@ unsafe extern "win64" fn strncpy_s(d: *mut u8, cap: usize, s: *const u8, n: usiz
     }
     unsafe { checked(d, cap, 0, s, k) }
 }
+/// The first byte of `s` from its start that `stop` takes, or its NUL: read up to there and no
+/// further (a scan of the whole string first made a parse of a large text, one call a field,
+/// take time by the square of its length).
+unsafe fn first(s: *const u8, stop: impl Fn(u8) -> bool) -> usize {
+    let mut n = 0;
+    while unsafe { *s.add(n) } != 0 && !stop(unsafe { *s.add(n) }) { n += 1; }
+    n
+}
 unsafe extern "win64" fn strcspn(s: *const u8, reject: *const u8) -> usize {
     let r = unsafe { bytes(reject) };
-    unsafe { bytes(s) }.iter().position(|c| r.contains(c)).unwrap_or(unsafe { len(s) })
+    unsafe { first(s, |c| r.contains(&c)) }
 }
 unsafe extern "win64" fn strpbrk(s: *const u8, accept: *const u8) -> *const u8 {
     let a = unsafe { bytes(accept) };
-    unsafe { bytes(s) }.iter().position(|c| a.contains(c)).map_or(std::ptr::null(), |i| unsafe { s.add(i) })
+    let i = unsafe { first(s, |c| a.contains(&c)) };
+    if unsafe { *s.add(i) } == 0 { std::ptr::null() } else { unsafe { s.add(i) } }
 }
 unsafe extern "win64" fn strtok_s(s: *mut u8, delims: *const u8, state: *mut *mut u8) -> *mut u8 {
     let d = unsafe { bytes(delims) };
@@ -320,7 +329,7 @@ unsafe extern "win64" fn c_strtoull(s: *const u8, end: *mut *mut u8, base: i32) 
 unsafe extern "win64" fn strtol(s: *const u8, end: *mut *mut u8, base: i32) -> i32 { long(unsafe { ranged(|| strtoll(s, end, base)) }) }
 unsafe extern "win64" fn strtoul(s: *const u8, end: *mut *mut u8, base: i32) -> u32 {
     // A minus sign negates within 32 bits, as the standard says; past 32 bits is the range error.
-    let negative = unsafe { bytes(s) }.iter().find(|c| !space(**c as u32)) == Some(&b'-');
+    let negative = unsafe { *s.add(first(s, |c| !space(c as u32))) } == b'-';
     let v = unsafe { ranged(|| strtoull(s, end, base)) };
     let magnitude = if negative { v.wrapping_neg() } else { v };
     if magnitude > u32::MAX as u64 {

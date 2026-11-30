@@ -35,31 +35,68 @@ unsafe fn store_int(to: usize, v: u64, size: Size) {
 
 /// The fields of `input` read as `fmt` says, stored through `args`: the count stored, or EOF
 /// when the input ended before the first field could be read.
-pub(super) unsafe fn scan(input: &[u16], fmt: &[u16], args: &mut Args, wide_call: bool) -> i32 {
+/// The text a scan reads: its characters read from the caller's memory only as far as the scan
+/// gets (up to its NUL or its count), not all of it first. A copy of the whole string at each
+/// call made a parse of a large text, a call a field, take time by the square of its length (as
+/// `strtoul` did, crt.rs).
+pub(super) struct Input<'a> {
+    next: std::cell::RefCell<Box<dyn FnMut(usize) -> Option<u16> + 'a>>,
+    got: std::cell::RefCell<Vec<u16>>,
+    ended: std::cell::Cell<bool>,
+}
+
+impl<'a> Input<'a> {
+    /// Characters from `next(i)` for i = 0, 1, ..., to its first None.
+    pub(super) fn new(next: impl FnMut(usize) -> Option<u16> + 'a) -> Self {
+        Input { next: std::cell::RefCell::new(Box::new(next)), got: Default::default(), ended: Default::default() }
+    }
+    /// Whether the text has a character at `i` (read up to it).
+    pub(super) fn has(&self, i: usize) -> bool {
+        let mut got = self.got.borrow_mut();
+        while got.len() <= i && !self.ended.get() {
+            match (self.next.borrow_mut())(got.len()) {
+                Some(u) => got.push(u),
+                None => self.ended.set(true),
+            }
+        }
+        i < got.len()
+    }
+    /// The character at `i`, which `has` found.
+    pub(super) fn at(&self, i: usize) -> u16 {
+        let _ = self.has(i);
+        self.got.borrow()[i]
+    }
+    /// The characters at `a..b`, which `has` found.
+    pub(super) fn range(&self, a: usize, b: usize) -> Vec<u16> {
+        self.got.borrow()[a..b].to_vec()
+    }
+}
+
+pub(super) unsafe fn scan(input: &Input, fmt: &[u16], args: &mut Args, wide_call: bool) -> i32 {
     let (mut at, mut f, mut stored, mut tried) = (0usize, 0usize, 0i32, false);
     let ch = |i: usize| fmt.get(i).copied().filter(|&c| c < 128).map_or('\0', |c| c as u8 as char);
     macro_rules! fail {
         () => {
-            return if stored == 0 && !tried && at >= input.len() { EOF } else { stored }
+            return if stored == 0 && !tried && !input.has(at) { EOF } else { stored }
         };
     }
     while f < fmt.len() {
         let c = fmt[f];
         if is_space(c) {
             // White space in the format skips any amount of it in the input.
-            while at < input.len() && is_space(input[at]) { at += 1; }
+            while input.has(at) && is_space(input.at(at)) { at += 1; }
             f += 1;
             continue;
         }
         if c != b'%' as u16 {
-            if at >= input.len() || input[at] != c { fail!(); }
+            if !input.has(at) || input.at(at) != c { fail!(); }
             (at, f) = (at + 1, f + 1);
             continue;
         }
         f += 1;
         if ch(f) == '%' {
-            while at < input.len() && is_space(input[at]) { at += 1; }
-            if at >= input.len() || input[at] != b'%' as u16 { fail!(); }
+            while input.has(at) && is_space(input.at(at)) { at += 1; }
+            if !input.has(at) || input.at(at) != b'%' as u16 { fail!(); }
             (at, f) = (at + 1, f + 1);
             continue;
         }
@@ -95,11 +132,11 @@ pub(super) unsafe fn scan(input: &[u16], fmt: &[u16], args: &mut Args, wide_call
             _ => kind.unwrap_or(wide_call),
         };
         if !matches!(conv, 'c' | 'C' | '[' | 'n') {
-            while at < input.len() && is_space(input[at]) { at += 1; }
+            while input.has(at) && is_space(input.at(at)) { at += 1; }
         }
-        if conv != 'n' && at >= input.len() { fail!(); }
+        if conv != 'n' && !input.has(at) { fail!(); }
         tried = true;
-        let end = at.saturating_add(width).min(input.len());
+        let end = at.saturating_add(width);
         // One character of the call's kind stored at `to` + its index.
         let put = |to: usize, i: usize, u: u16| unsafe {
             if wide_store { ((to + 2 * i) as *mut u16).write_unaligned(u) } else { *((to + i) as *mut u8) = u as u8 }
@@ -107,19 +144,19 @@ pub(super) unsafe fn scan(input: &[u16], fmt: &[u16], args: &mut Args, wide_call
         match conv {
             'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'p' => {
                 let start = at;
-                let negative = at < end && input[at] == b'-' as u16;
-                if at < end && (input[at] == b'-' as u16 || input[at] == b'+' as u16) { at += 1; }
+                let negative = (at < end && input.has(at)) && input.at(at) == b'-' as u16;
+                if (at < end && input.has(at)) && (input.at(at) == b'-' as u16 || input.at(at) == b'+' as u16) { at += 1; }
                 let mut base = match conv { 'x' | 'X' | 'p' => 16, 'o' => 8, 'i' => 0, _ => 10 };
-                let is = |i: usize, c: u8| i < end && (input[i] == c as u16 || input[i] == c.to_ascii_uppercase() as u16);
-                if (base == 16 || base == 0) && is(at, b'0') && is(at + 1, b'x') && at + 2 < end && (input[at + 2] as u8 as char).is_ascii_hexdigit() && input[at + 2] < 128 {
+                let is = |i: usize, c: u8| (i < end && input.has(i)) && (input.at(i) == c as u16 || input.at(i) == c.to_ascii_uppercase() as u16);
+                if (base == 16 || base == 0) && is(at, b'0') && is(at + 1, b'x') && (at + 2 < end && input.has(at + 2)) && (input.at(at + 2) as u8 as char).is_ascii_hexdigit() && input.at(at + 2) < 128 {
                     (at, base) = (at + 2, 16);
                 } else if base == 0 {
                     base = if is(at, b'0') { 8 } else { 10 };
                 }
                 let digits = at;
                 let mut v = 0u64;
-                while at < end && input[at] < 128 {
-                    let Some(d) = (input[at] as u8 as char).to_digit(base) else { break };
+                while (at < end && input.has(at)) && input.at(at) < 128 {
+                    let Some(d) = (input.at(at) as u8 as char).to_digit(base) else { break };
                     v = v.wrapping_mul(base as u64).wrapping_add(d as u64);
                     at += 1;
                 }
@@ -139,22 +176,22 @@ pub(super) unsafe fn scan(input: &[u16], fmt: &[u16], args: &mut Args, wide_call
                 let mut text = String::new();
                 let take = |at: &mut usize, text: &mut String, ok: &dyn Fn(char) -> bool| {
                     let mut n = 0;
-                    while *at < end && input[*at] < 128 && ok(input[*at] as u8 as char) { text.push(input[*at] as u8 as char); *at += 1; n += 1; }
+                    while (*at < end && input.has(*at)) && input.at(*at) < 128 && ok(input.at(*at) as u8 as char) { text.push(input.at(*at) as u8 as char); *at += 1; n += 1; }
                     n
                 };
-                if at < end && (input[at] == b'-' as u16 || input[at] == b'+' as u16) { text.push(input[at] as u8 as char); at += 1; }
+                if (at < end && input.has(at)) && (input.at(at) == b'-' as u16 || input.at(at) == b'+' as u16) { text.push(input.at(at) as u8 as char); at += 1; }
                 let whole = take(&mut at, &mut text, &|c| c.is_ascii_digit());
                 let mut part = 0;
-                if at < end && input[at] == b'.' as u16 { text.push('.'); at += 1; part = take(&mut at, &mut text, &|c| c.is_ascii_digit()); }
+                if (at < end && input.has(at)) && input.at(at) == b'.' as u16 { text.push('.'); at += 1; part = take(&mut at, &mut text, &|c| c.is_ascii_digit()); }
                 if whole + part == 0 {
                     at = start;
                     fail!();
                 }
-                if at < end && (input[at] == b'e' as u16 || input[at] == b'E' as u16) {
+                if (at < end && input.has(at)) && (input.at(at) == b'e' as u16 || input.at(at) == b'E' as u16) {
                     let (mark, len) = (at, text.len());
                     text.push('e');
                     at += 1;
-                    if at < end && (input[at] == b'-' as u16 || input[at] == b'+' as u16) { text.push(input[at] as u8 as char); at += 1; }
+                    if (at < end && input.has(at)) && (input.at(at) == b'-' as u16 || input.at(at) == b'+' as u16) { text.push(input.at(at) as u8 as char); at += 1; }
                     if take(&mut at, &mut text, &|c| c.is_ascii_digit()) == 0 {
                         // Not an exponent after all: the number ends before the letter.
                         at = mark;
@@ -170,10 +207,10 @@ pub(super) unsafe fn scan(input: &[u16], fmt: &[u16], args: &mut Args, wide_call
             }
             's' | 'S' => {
                 let start = at;
-                while at < end && !is_space(input[at]) { at += 1; }
+                while (at < end && input.has(at)) && !is_space(input.at(at)) { at += 1; }
                 if !skip {
                     let to = args.next() as usize;
-                    for (i, &u) in input[start..at].iter().enumerate() { put(to, i, u); }
+                    for (i, u) in input.range(start, at).into_iter().enumerate() { put(to, i, u); }
                     put(to, at - start, 0);
                     stored += 1;
                 }
@@ -181,10 +218,10 @@ pub(super) unsafe fn scan(input: &[u16], fmt: &[u16], args: &mut Args, wide_call
             'c' | 'C' => {
                 // Exactly the width (1 unless said), white space included, no end mark.
                 let n = if width == usize::MAX { 1 } else { width };
-                if at + n > input.len() { fail!(); }
+                if !input.has(at + n - 1) { fail!(); }
                 if !skip {
                     let to = args.next() as usize;
-                    for i in 0..n { put(to, i, input[at + i]); }
+                    for i in 0..n { put(to, i, input.at(at + i)); }
                     stored += 1;
                 }
                 at += n;
@@ -213,11 +250,11 @@ pub(super) unsafe fn scan(input: &[u16], fmt: &[u16], args: &mut Args, wide_call
                     found != negate
                 };
                 let start = at;
-                while at < end && has(input[at]) { at += 1; }
+                while (at < end && input.has(at)) && has(input.at(at)) { at += 1; }
                 if at == start { fail!(); }
                 if !skip {
                     let to = args.next() as usize;
-                    for (i, &u) in input[start..at].iter().enumerate() { put(to, i, u); }
+                    for (i, u) in input.range(start, at).into_iter().enumerate() { put(to, i, u); }
                     put(to, at - start, 0);
                     stored += 1;
                 }
@@ -237,7 +274,8 @@ mod tests {
 
     fn narrow(input: &str, fmt: &str, args: &[u64]) -> i32 {
         let (i, f): (Vec<u16>, Vec<u16>) = (input.bytes().map(|b| b as u16).collect(), fmt.bytes().map(|b| b as u16).collect());
-        unsafe { scan(&i, &f, &mut Args(args.as_ptr()), false) }
+        let input = Input::new(|k| i.get(k).copied());
+        unsafe { scan(&input, &f, &mut Args(args.as_ptr()), false) }
     }
     fn p<T>(v: &mut T) -> u64 {
         v as *mut T as u64
@@ -273,6 +311,7 @@ mod tests {
         // A wide call stores 16-bit characters for %s; %hs stores bytes.
         let (wi, wf): (Vec<u16>, Vec<u16>) = ("été 42".encode_utf16().collect(), "%s %d".encode_utf16().collect());
         let mut ws = [0xffffu16; 6];
+        let wi = Input::new(|k| wi.get(k).copied());
         assert_eq!(unsafe { scan(&wi, &wf, &mut Args([ws.as_mut_ptr() as u64, p(&mut a)].as_ptr()), true) }, 2);
         assert_eq!((String::from_utf16_lossy(&ws[..3]), ws[3], a), ("été".to_string(), 0, 42));
     }

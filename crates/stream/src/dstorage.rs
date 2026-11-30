@@ -659,9 +659,34 @@ pub(crate) fn on_worker(f: Box<dyn FnOnce() + Send>) {
 }
 
 struct Workers {
-    jobs: Mutex<VecDeque<Job>>,
+    jobs: Mutex<Jobs>,
     ready: Condvar,
     n: usize,
+}
+
+/// The workers' queue: requests and stream tasks each in their own line, in the order given, so
+/// that taking the next job never walks the queue (a walk for the first request, under the jobs
+/// lock, over tens of thousands of queued conversions, was most of the workers' time in the world).
+#[derive(Default)]
+struct Jobs {
+    requests: VecDeque<Job>,
+    tasks: VecDeque<Job>,
+}
+
+impl Jobs {
+    fn push_back(&mut self, j: Job) {
+        match j {
+            Job::Request { .. } => self.requests.push_back(j),
+            Job::Task(_) => self.tasks.push_back(j),
+        }
+    }
+    fn len(&self) -> usize {
+        self.requests.len() + self.tasks.len()
+    }
+    /// The requests queued, then the tasks.
+    fn iter(&self) -> impl Iterator<Item = &Job> {
+        self.requests.iter().chain(self.tasks.iter())
+    }
 }
 
 /// Stream tasks running now (changed under the jobs lock).
@@ -669,13 +694,15 @@ static TASKS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 
 /// The next job, under the jobs lock: the first request, else a task while fewer than half the
 /// workers run tasks.
-fn next_job(q: &mut VecDeque<Job>, n: usize) -> Option<Job> {
-    let k = q.iter().position(|j| matches!(j, Job::Request { .. }));
-    let k = k.or_else(|| (!q.is_empty() && TASKS_RUNNING.load(Ordering::Relaxed) < (n / 2).max(1)).then_some(0))?;
-    let j = q.remove(k)?;
-    if matches!(j, Job::Task(_)) {
-        TASKS_RUNNING.fetch_add(1, Ordering::Relaxed);
+fn next_job(q: &mut Jobs, n: usize) -> Option<Job> {
+    if let Some(j) = q.requests.pop_front() {
+        return Some(j);
     }
+    if TASKS_RUNNING.load(Ordering::Relaxed) >= (n / 2).max(1) {
+        return None;
+    }
+    let j = q.tasks.pop_front()?;
+    TASKS_RUNNING.fetch_add(1, Ordering::Relaxed);
     Some(j)
 }
 
@@ -761,7 +788,7 @@ static PANICKED: host::Counter = host::Counter::new("stream: requests whose work
 fn workers() -> &'static Workers {
     WORKERS.get_or_init(|| {
         let n = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).max(2);
-        let w: &'static Workers = Box::leak(Box::new(Workers { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new(), n }));
+        let w: &'static Workers = Box::leak(Box::new(Workers { jobs: Mutex::new(Jobs::default()), ready: Condvar::new(), n }));
         for k in 0..n {
             std::thread::Builder::new()
                 .name(format!("stream worker {k}"))
@@ -1007,6 +1034,49 @@ thread_local! {
 
 static LONGER_SOURCE: host::Counter = host::Counter::new("stream: uncompressed requests whose source is longer than the destination (the destination's length copied)");
 
+static PAINTED: host::Counter = host::Counter::new("stream: DIAGNOSTIC ONYX_BCPACK_PAINT=1: BCPack requests with no tables painted one solid colour (BC1 magenta, BC3 orange, BC4 grey, BC5 mid, BC7 green) and answered done");
+
+/// Diag `ONYX_BCPACK_PAINT=1`: a BCPack request that cannot be decoded (no tables) is painted
+/// in a solid colour of its BC format and answered done, so the frame shows which surfaces
+/// read BCPack textures (without it they are never made: their views are null). Said once.
+fn bcpack_paint() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("ONYX_BCPACK_PAINT").as_deref() == Ok("1");
+        if on {
+            host::log!("stream: DIAGNOSTIC ONYX_BCPACK_PAINT=1: BCPack requests with no tables are painted (BC1 magenta, BC3 orange, BC4 grey, BC5 mid, BC7 green), not decoded");
+        }
+        on
+    })
+}
+
+/// `dst` filled with one solid block of BC format `bc` (1, 3, 4, 5, 7); false for another.
+fn paint(bc: u8, dst: &mut [u8]) -> bool {
+    // BC1: both endpoints one 5:6:5 colour, every index 0.
+    let bc1 = |c: u16| -> [u8; 8] { let [l, h] = c.to_le_bytes(); [l, h, l, h, 0, 0, 0, 0] };
+    let alpha = |a: u8| -> [u8; 8] { [a, a, 0, 0, 0, 0, 0, 0] };
+    // BC7 mode 6 (bit 6 set): R, G, B, A endpoints of 7 bits each, both p bits 1, indices 0.
+    let bc7 = |r: u128, g: u128, b: u128, a: u128| -> [u8; 16] {
+        let v: u128 = 1 << 6 | r << 7 | r << 14 | g << 21 | g << 28 | b << 35 | b << 42 | a << 49 | a << 56 | 1 << 63 | 1 << 64;
+        v.to_le_bytes()
+    };
+    let block: Vec<u8> = match bc {
+        1 => bc1(0xf81f).to_vec(),
+        3 => [alpha(255), bc1(0xfc00)].concat(),
+        4 => alpha(128).to_vec(),
+        5 => [alpha(128), alpha(128)].concat(),
+        7 => bc7(0, 127, 0, 127).to_vec(),
+        _ => return false,
+    };
+    if dst.len() % block.len() != 0 {
+        return false;
+    }
+    for c in dst.chunks_exact_mut(block.len()) {
+        c.copy_from_slice(&block);
+    }
+    true
+}
+
 fn decode_inner(options: u64, bc: u8, src: &[u8], dst: &mut [u8]) -> Hr {
     // exe: X-343, X-597. The request builder sets bits 5-7 for chunk kinds 9 and 11-13 (zlib
     // chunks of BC1, BC3, BC4, BC5 with a transform the platform's queue runs; the exe never
@@ -1039,8 +1109,15 @@ fn decode_inner(options: u64, bc: u8, src: &[u8], dst: &mut [u8]) -> Hr {
         }
         (false, bc) => match bcpack::Tables::get() {
             Ok(t) => bcpack::decode(bc, src, dst, t).map_err(|e| e.to_string()),
+            Err(_) if bcpack_paint() && paint(bc, dst) => {
+                PAINTED.hit();
+                Ok(())
+            }
             Err(e) => {
-                host::log!("stream: {e}");
+                // Said the first time; each request after is counted (and named below).
+                if NO_TABLES.hit() == 1 {
+                    host::log!("stream: {e}");
+                }
                 host::stop!("stream: BCPack tables", Err("the BCPack tables did not load".to_string()))
             }
         },
@@ -1049,11 +1126,18 @@ fn decode_inner(options: u64, bc: u8, src: &[u8], dst: &mut [u8]) -> Hr {
     match r {
         Ok(()) => S_OK,
         Err(e) => {
-            host::log!("stream: request (options {options:#x}, {} -> {} bytes) failed: {e}", src.len(), dst.len());
+            // Named for the first 64 and each power of two after; every one counted.
+            let n = DECODE_FAILED.hit();
+            if n <= 64 || n.is_power_of_two() {
+                host::log!("stream: request (options {options:#x}, {} -> {} bytes) failed: {e} ({n} decodes failed so far)", src.len(), dst.len());
+            }
             E_FAIL
         }
     }
 }
+
+static NO_TABLES: host::Counter = host::Counter::new("stream: BCPack requests with no tables to decode them (failed)");
+static DECODE_FAILED: host::Counter = host::Counter::new("stream: requests whose decode failed");
 
 // Repeated requests.
 
@@ -1077,6 +1161,60 @@ pub fn note_request(file: u64, offset: u64, len: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The next job is the first request, whatever tasks are queued before it; else the first
+    /// task, while fewer than half the workers run tasks.
+    #[test]
+    fn requests_go_first_and_tasks_in_order_up_to_their_share() {
+        let order = Arc::new(Mutex::new(Order { next: 0, low: 0, above: BTreeSet::new(), statuses: VecDeque::new(), failed: S_OK, logged: BTreeMap::new(), open: BTreeMap::new(), signals: VecDeque::new(), cancels: Vec::new() }));
+        let req = |seq| Job::Request { seq, req: Request::to_page_list(0, 0, 0, 0, 0, 0), order: order.clone(), log: 0 };
+        let task = |tag: u64| Job::Task(Box::new(move || drop(tag)));
+        let mut q = Jobs::default();
+        for k in 0..1000 {
+            q.push_back(task(k));
+        }
+        q.push_back(req(7));
+        q.push_back(req(8));
+        assert_eq!((q.len(), q.iter().filter(|j| matches!(j, Job::Request { .. })).count()), (1002, 2));
+        let seq = |j: Option<Job>| match j {
+            Some(Job::Request { seq, .. }) => Some(seq),
+            _ => None,
+        };
+        assert_eq!((seq(next_job(&mut q, 4)), seq(next_job(&mut q, 4))), (Some(7), Some(8)));
+        // Tasks: as many as half the workers at once (2 of 4 here), others' running ones counted too.
+        let before = TASKS_RUNNING.load(Ordering::Relaxed);
+        let mut taken = 0;
+        while TASKS_RUNNING.load(Ordering::Relaxed) < 2 {
+            assert!(matches!(next_job(&mut q, 4), Some(Job::Task(_))));
+            taken += 1;
+        }
+        assert!(next_job(&mut q, 4).is_none(), "the tasks' share is full");
+        TASKS_RUNNING.fetch_sub(taken, Ordering::Relaxed);
+        assert_eq!(q.len(), 1000 - taken);
+        assert!(taken <= 2 && before + taken >= 2);
+    }
+
+    /// The paint's blocks read as the colours said, by the formats' own bit layouts: BC1's two
+    /// 5:6:5 endpoints; BC7 mode 6's mode bit, 7-bit endpoints and p bits (BC7's rule: an
+    /// endpoint is its 7 bits then its p bit).
+    #[test]
+    fn bcpack_paint_blocks_are_their_colours() {
+        let mut b = [0u8; 16];
+        assert!(paint(1, &mut b));
+        assert_eq!(u16::from_le_bytes([b[0], b[1]]), 0xf81f);
+        assert_eq!(&b[0..8], &b[8..16]);
+        let mut b = [0u8; 32];
+        assert!(paint(7, &mut b));
+        let v = u128::from_le_bytes(b[..16].try_into().unwrap());
+        assert_eq!(v & 0x7f, 1 << 6, "mode 6");
+        let field = |at: u32| (v >> at & 0x7f) as u32;
+        let ep = |at: u32, p: u32| field(at) << 1 | (v >> p & 1) as u32;
+        // R0, R1, G0, G1, B0, B1, A0, A1 with p bits 63 (endpoint 0) and 64 (endpoint 1).
+        assert_eq!([ep(7, 63), ep(14, 64), ep(21, 63), ep(28, 64), ep(35, 63), ep(42, 64), ep(49, 63), ep(56, 64)], [1, 1, 255, 255, 1, 1, 255, 255]);
+        assert_eq!(v >> 65, 0, "every index 0");
+        assert!(!paint(6, &mut b), "BC6H is not painted");
+        assert!(!paint(1, &mut [0u8; 12]), "not whole blocks");
+    }
 
     #[test]
     fn a_repeat_is_counted() {

@@ -3432,9 +3432,13 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
     match mem::home_for(addr, access) {
         Some(h) if h.offset == 0 && unsafe { h.resource.GetDesc() }.Dimension == r.Dimension => AtHome::Texture(h.resource),
         h => {
-            host::log!("gfx: a texture view at {addr:#x} (dim {} {}x{}x{} levels {} format {} layout {:#x}): home (offset, dim, contiguous) {:?}", r.Dimension.0, r.Width, r.Height, r.DepthOrArraySize, r.MipLevels, r.Format.0, r.Layout.0, h.map(|h| (h.offset, unsafe { h.resource.GetDesc() }.Dimension.0, h.contiguous)));
+            // Named for the first 64 and each power of two after; every one counted (a log line
+            // a call was half the run's log, and its time on the game's thread).
+            let n = NULL_TEXTURE_VIEWS.hit();
+            if n <= 64 || n.is_power_of_two() {
+                host::log!("gfx: a texture view at {addr:#x} (dim {} {}x{}x{} levels {} format {} layout {:#x}): home (offset, dim, contiguous) {:?} ({n} such so far)", r.Dimension.0, r.Width, r.Height, r.DepthOrArraySize, r.MipLevels, r.Format.0, r.Layout.0, h.map(|h| (h.offset, unsafe { h.resource.GetDesc() }.Dimension.0, h.contiguous)));
+            }
             host::go_on("gfx: a texture view at a GPU address whose home is not that texture (a null view)");
-            NULL_TEXTURE_VIEWS.hit();
             host::meter::count("gfx: texture views with no texture (null views)", 1, true);
             AtHome::NoTexture
         }

@@ -189,6 +189,11 @@ fn ensure_rendering(card: &vk::Card, r: &mut Recording) -> std::result::Result<(
         let (w, h) = r.bound.viewports.iter().fold((1f32, 1f32), |(w, h), v| (w.max(v.TopLeftX + v.Width), h.max(v.TopLeftY + v.Height)));
         raw::Extent2D { width: w.ceil() as u32, height: h.ceil() as u32 }
     });
+    if crate::passdump::armed() {
+        let read_only = depth_info.as_ref().is_some_and(|d| d.image_layout == raw::ImageLayout::GENERAL);
+        let Recording { cb, bound, dump, .. } = &mut *r;
+        crate::passdump::scope(card, *cb, dump, &bound.targets, bound.depth.as_ref(), read_only);
+    }
     let mut info = raw::RenderingInfo::default().render_area(raw::Rect2D { offset: raw::Offset2D::default(), extent: area }).layer_count(if layers == u32::MAX { 1 } else { layers }).color_attachments(&infos);
     if let Some(d) = &depth_info {
         info = info.depth_attachment(d);
@@ -522,6 +527,9 @@ impl List {
                 }
             }
             crate::crumbs::end(card, cb, crumb);
+            if crate::passdump::armed() {
+                crate::passdump::call(&mut r.dump, cb, &pipeline, if p.mesh { "mesh" } else { "draw" });
+            }
             Ok(())
         })();
         match made {
@@ -563,6 +571,10 @@ impl List {
                 }
             }
             crate::crumbs::end(card, r.cb, crumb);
+            if crate::passdump::armed() {
+                let cb = r.cb;
+                crate::passdump::call(&mut r.dump, cb, &pipeline, "dispatch");
+            }
             Ok(())
         })();
         match made {
@@ -573,6 +585,7 @@ impl List {
 
     /// ExecuteIndirect (the module's text says which signatures are written).
     pub(crate) fn execute_indirect(&self, signature: &crate::signatures::Signature, max: u32, arguments: &ID3D12Resource, offset: u64, count: Option<(&ID3D12Resource, u64)>) {
+        self.hold(std::iter::once(arguments).chain(count.map(|c| c.0)));
         let [a] = &signature.arguments[..] else {
             return left_out("an ExecuteIndirect", format!("a command signature of {} arguments: only one draw or dispatch is written over Vulkan", signature.arguments.len()));
         };
@@ -586,6 +599,10 @@ impl List {
         };
         if max == 0 {
             return;
+        }
+        if crate::passdump::armed() {
+            let width = unsafe { arguments.GetDesc() }.Width;
+            self.dumped(|card, cb, d, p| crate::passdump::indirect(card, cb, d, p, a.Type.0, (b.raw(), offset, width), max, signature.stride, count));
         }
         match a.Type.0 {
             0 | 1 | 10 => {

@@ -460,8 +460,7 @@ impl Views {
         if !crate::engine::raw_twins() {
             return None;
         }
-        let g = TWIN_SRC.lock().unwrap();
-        let Some(t) = g.as_ref().and_then(|m| m.get(&game)) else {
+        let Some(t) = TWIN_SRC.get(game, TwinSrc::copy) else {
             // (lane I2) This view needs no twin of its own (raw, structured: raw in its own slot,
             // a texture, null): a twin the slot had is given back.
             if let Some(th) = self.twins[hs as usize].swap(0, AcqRel).checked_sub(1) {
@@ -527,7 +526,7 @@ impl Views {
         let h = self.in_ring(s).or_else(|| self.map[s].load(Acquire).checked_sub(1))?;
         let th = self.twins[h as usize].load(Acquire).checked_sub(1)?;
         // A twin is the slot's only while the slot's view has one.
-        TWIN_SRC.lock().unwrap().as_ref()?.get(&game)?;
+        TWIN_SRC.get(game, |_| ())?;
         REMAINDERS.get().map(|r| unsafe { *(r.facts_ptr as *const [u32; FACT_WORDS]).add(th as usize) })
     }
     /// The host GPU handle for a table bound at a game GPU handle (the game's GPU handles equal
@@ -574,7 +573,41 @@ impl TwinSrc {
 /// which the game copies into the table): what the raw twin of the view written there covers. A
 /// handle whose view is anything else (a raw or constant-buffer view, a texture, a null view) has
 /// no entry: its twin is its own view.
-static TWIN_SRC: std::sync::Mutex<Option<std::collections::HashMap<usize, TwinSrc>>> = std::sync::Mutex::new(None);
+static TWIN_SRC: Shards<TwinSrc> = Shards::new();
+
+/// A map by game handle in shards, each under a lock of its own: every descriptor copy of the
+/// game's threads reads and writes these maps, and one lock for all of them was where those
+/// threads queued (a single lock held, in `twin`, across the making of the twin's view).
+pub(crate) struct Shards<V>([std::sync::Mutex<Option<std::collections::HashMap<usize, V>>>; SHARDS]);
+const SHARDS: usize = 64;
+
+impl<V> Shards<V> {
+    pub(crate) const fn new() -> Self {
+        Shards([const { std::sync::Mutex::new(None) }; SHARDS])
+    }
+    fn shard(&self, key: usize) -> std::sync::MutexGuard<'_, Option<std::collections::HashMap<usize, V>>> {
+        // Handles are 32- or 64-byte records: the bits above them spread neighbours over shards.
+        self.0[(key >> 5) % SHARDS].lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// `f` of the value at `key`, if there is one.
+    pub(crate) fn get<R>(&self, key: usize, f: impl FnOnce(&V) -> R) -> Option<R> {
+        self.shard(key).as_ref().and_then(|m| m.get(&key)).map(f)
+    }
+    /// The value at `key` set (None: removed).
+    pub(crate) fn put(&self, key: usize, v: Option<V>) {
+        let mut g = self.shard(key);
+        match v {
+            Some(v) => {
+                g.get_or_insert_with(Default::default).insert(key, v);
+            }
+            None => {
+                if let Some(m) = g.as_mut() {
+                    m.remove(&key);
+                }
+            }
+        }
+    }
+}
 static TEXTURE_TWINS_NULL: host::Counter = host::Counter::new("gfx: raw twins of texture views given the null raw view (a texture has no raw form)");
 
 /// Whether a view of these facts has no raw form, so that its raw twin is the null raw view: a
@@ -597,16 +630,7 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
     if !crate::engine::raw_twins() {
         return;
     }
-    let mut g = TWIN_SRC.lock().unwrap();
-    let m = g.get_or_insert_with(Default::default);
-    match t {
-        Some(t) => {
-            m.insert(game, t);
-        }
-        None => {
-            m.remove(&game);
-        }
-    }
+    TWIN_SRC.put(game, t);
 }
 
 /// A descriptor copy from game handle `src` to `dst` carries the twin's source with it.
@@ -616,21 +640,12 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
     if !crate::engine::raw_twins() {
         return;
     }
-    let mut g = TWIN_SRC.lock().unwrap();
-    let m = g.get_or_insert_with(Default::default);
-    match m.get(&src).map(TwinSrc::copy) {
-        Some(t) => {
-            m.insert(dst, t);
-        }
-        None => {
-            m.remove(&dst);
-        }
-    }
+    TWIN_SRC.put(dst, TWIN_SRC.get(src, TwinSrc::copy));
 }
 
 /// Whether a raw twin's source is recorded for game handle `game` (diag: the contract's form line).
 pub(crate) fn twin_src(game: usize) -> bool {
-    TWIN_SRC.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&game))
+    TWIN_SRC.get(game, |_| ()).is_some()
 }
 
 /// (lane I2) A table bound at game handle `game` on game list `_list`: in a folded ring, its game
@@ -1243,17 +1258,17 @@ pub(crate) fn copy_remainder(dst: usize, src: usize) {
 // The object a view at a game handle was made over (a game resource, or a real resource | 1 for a
 // view at an address), carried by copies: what the first draws of each pipeline log.
 // With it, the view's Direct3D 12 view dimension (0 a constant buffer), for the contract check.
-static OWNERS: std::sync::Mutex<Option<std::collections::HashMap<usize, (usize, u32)>>> = std::sync::Mutex::new(None);
+static OWNERS: Shards<(usize, u32)> = Shards::new();
 
 /// Diag: the view at game handle `game` was made over `owner`, of view dimension `dim`.
 pub(crate) fn set_owner(game: usize, owner: usize, dim: u32) {
     if cfg!(debug_assertions) {
-        OWNERS.lock().unwrap().get_or_insert_with(Default::default).insert(game, (owner, dim));
+        OWNERS.put(game, Some((owner, dim)));
     }
 }
 /// Diag: the view dimension of the view at game handle `game` (None: unknown).
 pub(crate) fn dim(game: usize) -> Option<u32> {
-    OWNERS.lock().unwrap().as_ref().and_then(|m| m.get(&game).map(|e| e.1))
+    OWNERS.get(game, |e| e.1)
 }
 /// Whether gfx put a view in the host slot behind game handle `game` (None: not in the table).
 pub(crate) fn written(game: usize) -> Option<bool> {
@@ -1262,17 +1277,12 @@ pub(crate) fn written(game: usize) -> Option<bool> {
 }
 fn carry_owner(dst: usize, src: usize) {
     if cfg!(debug_assertions) {
-        let mut g = OWNERS.lock().unwrap();
-        let m = g.get_or_insert_with(Default::default);
-        match m.get(&src).copied() {
-            Some(o) => m.insert(dst, o),
-            None => m.remove(&dst),
-        };
+        OWNERS.put(dst, OWNERS.get(src, |o| *o));
     }
 }
 /// Diag: what the view at game handle `game` was made over (0: unknown).
 pub(crate) fn owner(game: usize) -> usize {
-    OWNERS.lock().unwrap().as_ref().and_then(|m| m.get(&game).map(|e| e.0)).unwrap_or(0)
+    OWNERS.get(game, |e| e.0).unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -233,6 +233,7 @@ impl Chain {
     /// S_OK when shown; the device's removal code when the card has stopped; E_FAIL, with the
     /// reason printed, when Vulkan refuses (a window that is gone, a surface with no size).
     pub(crate) fn present(&self, sync_interval: u32) -> HRESULT {
+        crate::passdump::on_present();
         let (card, shown, desc, waitable) = (self.card.clone(), self.shown.clone(), self.desc, self.waitable);
         let index = self.current();
         let buffer = self.buffers[index as usize].clone();

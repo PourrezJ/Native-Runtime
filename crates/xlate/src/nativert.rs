@@ -185,6 +185,31 @@ pub fn write_tlas_header(out: &mut [u8], count: u32) {
     write_parents(out, table * SLOT, first + 2 * count as usize, first * SLOT);
 }
 
+/// Bytes of [`write_empty_image`]'s structure: the header slot, the root's two, the parents' one.
+pub const EMPTY_IMAGE_SIZE: usize = 4 * SLOT;
+
+/// A structure no ray hits, in the console's own form, for a destination nothing builds (no
+/// builder: ray tracing off): the header's root (+48) a 32-bit box node (kind 5, slot 1) whose
+/// four children are NONE and whose boxes are empty (minimum above maximum), and a parent table
+/// of NONE for its slots. A walk tests the root, gets no child, its stack runs empty and the
+/// parent of the root is NONE: the walk ends with no hit, as Direct3D's tracing against an
+/// empty structure does. It has no marker: the plain walk and the native one read it alike.
+pub fn write_empty_image(out: &mut [u8]) {
+    out[..EMPTY_IMAGE_SIZE].fill(0);
+    put(out, 48, 1 << 3 | 5);
+    let at = SLOT;
+    for k in 0..4 {
+        put(out, at + 4 * k, NONE);
+    }
+    for b in 0..4 {
+        for a in 0..3 {
+            put(out, at + 16 + 24 * b + 4 * a, f32::MAX.to_bits());
+            put(out, at + 16 + 24 * b + 12 + 4 * a, (-f32::MAX).to_bits());
+        }
+    }
+    write_parents(out, 3 * SLOT, 4, 0);
+}
+
 /// The 128-byte console instance record of `D3D12_RAYTRACING_INSTANCE_DESC` `desc` (64 bytes,
 /// the title's: BLAS address its Dest) at index `index`.
 pub fn instance_record(desc: &[u8; 64], index: u32) -> [u8; 128] {
@@ -341,6 +366,30 @@ pub fn first_triangle_byte(geometries: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The empty structure's root, read where a walk reads it, gives no child for rays from
+    /// inside, outside and along the axes, by the console's node test (`crate::bvh`); every
+    /// slot's parent is NONE; it fits the 256 bytes the prebuild answer gives with no builder.
+    #[test]
+    fn the_empty_structure_gives_no_child_to_any_ray() {
+        let mut img = vec![0xa5u8; EMPTY_IMAGE_SIZE];
+        write_empty_image(&mut img);
+        assert!(EMPTY_IMAGE_SIZE <= 256);
+        let root = word(&img, 48);
+        assert_eq!(crate::bvh::kind(root as u64), 5);
+        let at = (root >> 3) as u64 * 64;
+        let words: [u32; 28] = std::array::from_fn(|k| word(&img, at + 4 * k as u64));
+        for (o, d) in [([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]), ([1e6, -3.0, 2.0], [-1.0, 0.2, 0.1]), ([5.0, 5.0, 5.0], [0.0, 0.0, -1.0])] {
+            let ray = crate::bvh::Ray::new(o, d, f32::MAX);
+            for sort in [false, true] {
+                assert_eq!(crate::bvh::intersect(&words, 5, &ray, sort), [NONE; 4], "ray {o:?} {d:?}");
+            }
+        }
+        let parents = word(&img, PARENTS_AT as u64);
+        for c in 0..4 {
+            assert_eq!(word(&img, parents as u64 + 4 * c), NONE);
+        }
+    }
 
     fn word(b: &[u8], at: u64) -> u32 {
         let at = at as usize;

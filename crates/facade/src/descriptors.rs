@@ -81,21 +81,86 @@ impl Slot {
 }
 
 /// A heap's records: `count` slots of zeroed memory, known to the process's list of heaps
-/// for as long as it lives.
+/// for as long as it lives; beside them, each slot's Vulkan descriptor once made (`Made`).
 pub(crate) struct Slots {
     base: *mut Slot,
     count: usize,
     /// A shader-visible heap's Vulkan set (`crate::views::HeapSet`).
     set: Option<std::sync::Arc<crate::views::HeapSet>>,
+    /// `count` cells of zeroed memory: the Vulkan descriptor each slot's record made.
+    made: *mut Made,
+}
+
+/// The Vulkan descriptor a slot's record made, kept beside the record and carried with it by
+/// copies, so that a view made once and copied many times (gfx's view cache, its mirror of the
+/// game's table) is made into a Vulkan descriptor once, not at each copy into a shader-visible
+/// heap (each such copy made it again: the resource looked up, its view found under a lock).
+/// Word 0: the kind (0: none made, the cell's zeroed state) and the Vulkan descriptor type; the
+/// rest the handles and range. Kept only for views of a resource by its number and samplers (a
+/// constant-buffer view names an address, whose buffer may change, and is made at each copy);
+/// a kept view is used only while its resource lives (its Vulkan views live as long), checked
+/// at each use, else it is made as before (and what it cannot make said as before).
+pub(crate) struct Made([AtomicU64; 4]);
+
+impl Made {
+    fn clear(&self) {
+        self.0[0].store(0, Ordering::Release);
+    }
+    fn set(&self, d: &crate::views::Descriptor) {
+        use crate::views::Descriptor as D;
+        use vk::ash::vk::Handle;
+        let (kind, ty, a, b, c) = match *d {
+            D::Image(ty, v) => (1, ty, v.as_raw(), 0, 0),
+            D::Buffer(ty, buffer, offset, range) => (2, ty, buffer.as_raw(), offset, range),
+            D::Texel(ty, v) => (3, ty, v.as_raw(), 0, 0),
+            D::Sampler(s) => (4, vk::ash::vk::DescriptorType::SAMPLER, s.as_raw(), 0, 0),
+            D::Null(ty) => (5, ty, 0, 0, 0),
+        };
+        self.0[0].store(0, Ordering::Release);
+        self.0[1].store(a, Ordering::Relaxed);
+        self.0[2].store(b, Ordering::Relaxed);
+        self.0[3].store(c, Ordering::Relaxed);
+        self.0[0].store(kind | (ty.as_raw() as u32 as u64) << 8, Ordering::Release);
+    }
+    fn get(&self) -> Option<crate::views::Descriptor> {
+        use crate::views::Descriptor as D;
+        use vk::ash::vk::{self as raw, Handle};
+        let w = self.0[0].load(Ordering::Acquire);
+        let (a, b, c) = (self.0[1].load(Ordering::Relaxed), self.0[2].load(Ordering::Relaxed), self.0[3].load(Ordering::Relaxed));
+        // Changed while read (a caller writing the slot it copies from, which Direct3D forbids): none.
+        if self.0[0].load(Ordering::Acquire) != w {
+            return None;
+        }
+        let ty = raw::DescriptorType::from_raw((w >> 8) as u32 as i32);
+        Some(match w & 0xff {
+            1 => D::Image(ty, raw::ImageView::from_raw(a)),
+            2 => D::Buffer(ty, raw::Buffer::from_raw(a), b, c),
+            3 => D::Texel(ty, raw::BufferView::from_raw(a)),
+            4 => D::Sampler(raw::Sampler::from_raw(a)),
+            5 => D::Null(ty),
+            _ => return None,
+        })
+    }
+    fn copy_from(&self, o: &Made) {
+        for i in [1, 2, 3, 0] {
+            self.0[i].store(o.0[i].load(Ordering::Acquire), Ordering::Release);
+        }
+    }
+}
+
+/// Whether a record's descriptor may be kept (`Made`): a view of a resource by its number, a
+/// null view, a sampler; not a constant-buffer view.
+fn keepable(slot: &Slot) -> bool {
+    matches!(slot.kind, SRV | UAV | SAMPLER)
 }
 // The records are plain memory; who writes a slot while another reads it is the caller's to
 // order, as Direct3D asks of its callers.
 unsafe impl Send for Slots {}
 unsafe impl Sync for Slots {}
 
-/// A live heap as the list of heaps keeps it: one past its last record, its type, and its
-/// Vulkan set when it is shader-visible.
-type Entry = (usize, i32, Option<std::sync::Arc<crate::views::HeapSet>>);
+/// A live heap as the list of heaps keeps it: one past its last record, its type, its Vulkan
+/// set when it is shader-visible, and its made descriptors' cells.
+type Entry = (usize, i32, Option<std::sync::Arc<crate::views::HeapSet>>, usize);
 
 /// Every live heap's records, by their first address.
 fn heaps() -> &'static RwLock<BTreeMap<usize, Entry>> {
@@ -116,6 +181,11 @@ impl Slots {
         if base.is_null() {
             return None;
         }
+        let made = unsafe { std::alloc::alloc_zeroed(made_layout(count)?) } as *mut Made;
+        if made.is_null() {
+            unsafe { std::alloc::dealloc(base as *mut u8, layout) };
+            return None;
+        }
         let set = if visible {
             match crate::views::HeapSet::new(ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, count as u32) {
                 Ok(s) => Some(std::sync::Arc::new(s)),
@@ -127,8 +197,8 @@ impl Slots {
         } else {
             None
         };
-        heaps().write().unwrap_or_else(|e| e.into_inner()).insert(base as usize, (base as usize + count * STEP, ty.0, set.clone()));
-        Some(Slots { base, count, set })
+        heaps().write().unwrap_or_else(|e| e.into_inner()).insert(base as usize, (base as usize + count * STEP, ty.0, set.clone(), made as usize));
+        Some(Slots { base, count, set, made })
     }
     /// The shader-visible heap's Vulkan set (None: not shader-visible, or none made).
     pub(crate) fn set(&self) -> Option<&crate::views::HeapSet> {
@@ -144,23 +214,47 @@ impl Drop for Slots {
     fn drop(&mut self) {
         heaps().write().unwrap_or_else(|e| e.into_inner()).remove(&(self.base as usize));
         unsafe { std::alloc::dealloc(self.base as *mut u8, std::alloc::Layout::from_size_align(self.count.max(1) * STEP, LINE).unwrap()) };
+        unsafe { std::alloc::dealloc(self.made as *mut u8, made_layout(self.count).unwrap()) };
+    }
+}
+
+/// The made descriptors' cells of a heap of `count` slots (zeroed memory: none made).
+fn made_layout(count: usize) -> Option<std::alloc::Layout> {
+    std::alloc::Layout::from_size_align(count.max(1).checked_mul(size_of::<Made>())?, LINE).ok()
+}
+
+/// The heap a handle is in, as one look in the list of heaps finds it.
+struct Heap {
+    base: usize,
+    end: usize,
+    ty: i32,
+    set: Option<std::sync::Arc<crate::views::HeapSet>>,
+    made: *const Made,
+}
+
+impl Heap {
+    /// The heap `handle` is in (None: no live heap's memory).
+    fn at(handle: usize) -> Option<Heap> {
+        let h = heaps().read().unwrap_or_else(|e| e.into_inner());
+        let (&base, (end, ty, set, made)) = h.range(..=handle).next_back()?;
+        (handle < *end).then(|| Heap { base, end: *end, ty: *ty, set: set.clone(), made: *made as *const Made })
+    }
+    /// The index of the slot `handle` names (None: between two slots).
+    fn index(&self, handle: usize) -> Option<usize> {
+        ((handle - self.base) % STEP == 0).then_some((handle - self.base) / STEP)
+    }
+    /// Slot `i`'s made descriptor cell.
+    fn made(&self, i: usize) -> &Made {
+        // SAFETY: `i` is a slot of this heap, which lives while its handle is used (Direct3D's rule).
+        unsafe { &*self.made.add(i) }
     }
 }
 
 /// The slot a handle names, and its heap's type: the handle is on a slot of a live heap.
 /// None for any other address.
 fn slot_at(handle: usize) -> Option<(*mut Slot, i32)> {
-    let h = heaps().read().unwrap_or_else(|e| e.into_inner());
-    let (&base, &(end, ty, _)) = h.range(..=handle).next_back()?;
-    (handle < end && (handle - base) % STEP == 0).then_some((handle as *mut Slot, ty))
-}
-
-/// The Vulkan set of the heap a handle is a slot of, and the slot's index (None: no heap's
-/// slot, or a heap with no set).
-fn set_at(handle: usize) -> Option<(std::sync::Arc<crate::views::HeapSet>, u32)> {
-    let h = heaps().read().unwrap_or_else(|e| e.into_inner());
-    let (&base, (end, _, set)) = h.range(..=handle).next_back()?;
-    (handle < *end).then(|| set.clone().map(|s| (s, ((handle - base) / STEP) as u32))).flatten()
+    let heap = Heap::at(handle)?;
+    heap.index(handle).map(|_| (handle as *mut Slot, heap.ty))
 }
 
 /// The record at `handle`, when the handle is a slot's.
@@ -171,14 +265,22 @@ pub(crate) fn read(handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Slot> {
 /// `slot` written at `handle`, when the handle is a slot of a heap of type `ty`. A handle
 /// that is no slot's, or a heap of another type, is said (once a kind) and nothing is written.
 fn write(handle: D3D12_CPU_DESCRIPTOR_HANDLE, ty: D3D12_DESCRIPTOR_HEAP_TYPE, slot: Slot, what: &str) {
-    match slot_at(handle.ptr) {
-        Some((p, t)) if t == ty.0 => {
-            unsafe { p.write(slot) };
-            if let Some((set, index)) = set_at(handle.ptr) {
-                set.write(index, &slot);
+    let heap = Heap::at(handle.ptr);
+    match heap.as_ref().and_then(|h| h.index(handle.ptr).map(|i| (h, i))) {
+        Some((heap, i)) if heap.ty == ty.0 => {
+            unsafe { (handle.ptr as *mut Slot).write(slot) };
+            // A new record: its descriptor is made anew (at its first copy into a set, or here).
+            heap.made(i).clear();
+            if let Some(set) = &heap.set {
+                if let Some(d) = set.write(i as u32, &slot) {
+                    show(&slot, heap.base, i as u32);
+                    if keepable(&slot) {
+                        heap.made(i).set(&d);
+                    }
+                }
             }
         }
-        Some((_, t)) => eprintln!("facade: {what} at a handle of a descriptor heap of type {t}, which holds no such thing: nothing is written"),
+        Some((heap, _)) => eprintln!("facade: {what} at a handle of a descriptor heap of type {}, which holds no such thing: nothing is written", heap.ty),
         None => eprintln!("facade: {what} at {:#x}, which is no slot of a descriptor heap: nothing is written", handle.ptr),
     }
 }
@@ -212,17 +314,62 @@ pub(crate) fn copy(count: u32, to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_
     }
     // A whole range: its first slot is a slot of a heap of the type, and the heap has `count` from there.
     let bytes = count as usize * STEP;
-    let whole = |h: usize| slot_at(h).is_some_and(|(_, t)| t == ty.0) && heaps().read().unwrap_or_else(|e| e.into_inner()).range(..=h).next_back().is_some_and(|(_, (end, _, _))| h + bytes <= *end);
-    if !whole(to.ptr) || !whole(from.ptr) {
+    let whole = |h: usize| Heap::at(h).filter(|heap| heap.ty == ty.0 && h + bytes <= heap.end).and_then(|heap| heap.index(h).map(|i| (heap, i)));
+    let (Some((dst, d0)), Some((src, s0))) = (whole(to.ptr), whole(from.ptr)) else {
         return eprintln!("facade: CopyDescriptorsSimple of {count} slots from {:#x} to {:#x}: not both ranges of slots in descriptor heaps of type {}: nothing is copied", from.ptr, to.ptr, ty.0);
-    }
+    };
+    let n = count as usize;
     // Direct3D says the ranges must not overlap; a copy that is right when they do costs nothing.
-    unsafe { std::ptr::copy(from.ptr as *const Slot, to.ptr as *mut Slot, count as usize) };
-    // Into a shader-visible heap: each slot's Vulkan descriptor too, made from its new record.
-    if let Some((set, first)) = set_at(to.ptr) {
-        for i in 0..count {
-            set.write(first + i, unsafe { &*(to.ptr as *const Slot).add(i as usize) });
+    unsafe { std::ptr::copy(from.ptr as *const Slot, to.ptr as *mut Slot, n) };
+    // The made descriptors go with their records (in the copy's direction, as `ptr::copy` does).
+    let order: Box<dyn Iterator<Item = usize>> = if to.ptr > from.ptr { Box::new((0..n).rev()) } else { Box::new(0..n) };
+    for i in order {
+        dst.made(d0 + i).copy_from(src.made(s0 + i));
+    }
+    // Into a shader-visible heap: each slot's Vulkan descriptor too: the one its record made
+    // before while its resource lives, else made from the record (and kept, here and at the source).
+    if let Some(set) = &dst.set {
+        for i in 0..n {
+            let slot = unsafe { &*(to.ptr as *const Slot).add(i) };
+            if let Some(d) = dst.made(d0 + i).get() {
+                if let Some(_held) = alive(slot) {
+                    if set.write_made(d0 as u32 + i as u32, d) {
+                        show(slot, dst.base, (d0 + i) as u32);
+                    }
+                    continue;
+                }
+            }
+            if let Some(d) = set.write(d0 as u32 + i as u32, slot) {
+                show(slot, dst.base, (d0 + i) as u32);
+                if keepable(slot) {
+                    dst.made(d0 + i).set(&d);
+                    src.made(s0 + i).set(&d);
+                }
+            }
         }
+    }
+}
+
+/// The Vulkan descriptor kept for the slot at `handle` (tests).
+#[cfg(test)]
+pub(crate) fn made_at(handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<crate::views::Descriptor> {
+    let heap = Heap::at(handle.ptr)?;
+    heap.made(heap.index(handle.ptr)?).get()
+}
+
+/// Whether the record at `handle` may be written from its kept descriptor: its resource lives (tests).
+#[cfg(test)]
+pub(crate) fn usable(handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    read(handle).is_some_and(|s| alive(&s).is_some())
+}
+
+/// A record's resource held while its kept descriptor is written (`Some(None)`: it names none;
+/// None: it is gone, and the descriptor is made as at first, which says so).
+fn alive(slot: &Slot) -> Option<Option<ID3D12Resource>> {
+    match slot.resource() {
+        _ if slot.kind == SAMPLER => Some(None),
+        0 => Some(None),
+        n => resource(n).map(Some),
     }
 }
 
@@ -249,6 +396,100 @@ impl Registered {
 impl Drop for Registered {
     fn drop(&mut self) {
         resources().write().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        unshow(self.0);
+    }
+}
+
+/// At a loss (diagnostics): the shader-visible slots whose record names a resource that is
+/// gone, in words: how many, by kind, and whether each was made null at the release.
+pub(crate) fn stale_said() -> String {
+    let h = heaps().read().unwrap_or_else(|e| e.into_inner());
+    let r = resources().read().unwrap_or_else(|e| e.into_inner());
+    let (mut views, mut kept, mut nulled, mut examples) = (0u64, 0u64, 0u64, Vec::new());
+    for (&base, (end, _, set, made)) in h.iter() {
+        if set.is_none() {
+            continue;
+        }
+        let mut at = base;
+        while at < *end {
+            let slot = unsafe { (at as *const Slot).read() };
+            let n = slot.resource();
+            if n != 0 && matches!(slot.kind, SRV | UAV) && !r.contains_key(&n) {
+                views += 1;
+                let i = (at - base) / STEP;
+                let cell = unsafe { &*(*made as *const Made).add(i) };
+                match cell.get() {
+                    Some(crate::views::Descriptor::Null(_)) => nulled += 1,
+                    Some(_) => {
+                        kept += 1;
+                        if examples.len() < 6 {
+                            examples.push(format!("heap {base:#x} slot {i} kind {} resource {n}", slot.kind));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            at += STEP;
+        }
+    }
+    format!("{views} shader-visible slots name a resource that is gone: {nulled} made null at its release, {kept} still with the descriptor made of it{}", if examples.is_empty() { String::new() } else { format!(" (e.g. {})", examples.join(", ")) })
+}
+
+// ---- Where each resource's views are shown. ----
+
+/// By resource number, the shader-visible slots (heap's first address, index) whose Vulkan
+/// descriptor was made from a view of it, in shards by number.
+static SHOWN: [std::sync::Mutex<Option<HashMap<u64, std::collections::HashSet<(usize, u32)>>>>; 64] = [const { std::sync::Mutex::new(None) }; 64];
+
+/// Slots whose Vulkan descriptor was of a resource that went, made null descriptors.
+pub(crate) static MADE_NULL_AT_RELEASE: AtomicU64 = AtomicU64::new(0);
+
+fn shown_at(number: u64) -> std::sync::MutexGuard<'static, Option<HashMap<u64, std::collections::HashSet<(usize, u32)>>>> {
+    SHOWN[(number % 64) as usize].lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Slot `index` of the shader-visible heap at `base` was given a descriptor made from `slot`.
+fn show(slot: &Slot, base: usize, index: u32) {
+    let n = slot.resource();
+    if n == 0 || !matches!(slot.kind, SRV | UAV) {
+        return;
+    }
+    shown_at(n).get_or_insert_with(Default::default).entry(n).or_default().insert((base, index));
+    // Gone meanwhile (its number let go before this was noted): made null now.
+    if !resources().read().unwrap_or_else(|e| e.into_inner()).contains_key(&n) {
+        unshow(n);
+    }
+}
+
+/// Resource `number` is gone: each shader-visible slot still showing a view of it is given the
+/// null descriptor of that kind of view. A view outlives its resource as a record (Direct3D's
+/// rule: then it must not be read); the Vulkan descriptor made from it named the resource's
+/// buffer or picture, whose memory and address go too, and a program that read the slot later
+/// read whatever took that address (the card's fault in a picture made two seconds after a
+/// 64 MiB buffer went, read through such a slot by a draw: runs q-long1, q-crumb1). A read of
+/// the slot now gives zeros, and each slot so made is counted.
+fn unshow(number: u64) {
+    let Some(slots) = shown_at(number).as_mut().and_then(|m| m.remove(&number)) else { return };
+    for (base, index) in slots {
+        let Some(heap) = Heap::at(base).filter(|h| h.base == base) else { continue };
+        let Some(set) = &heap.set else { continue };
+        let at = base + index as usize * STEP;
+        if at >= heap.end {
+            continue;
+        }
+        let slot = unsafe { (at as *const Slot).read() };
+        if slot.resource() != number || !matches!(slot.kind, SRV | UAV) {
+            continue;
+        }
+        // The same view of no resource: its null descriptor of that kind.
+        let mut null = slot;
+        null.data[..8].copy_from_slice(&0u64.to_le_bytes());
+        if let Ok(Some(d)) = crate::views::descriptor(&null) {
+            heap.made(index as usize).set(&d);
+            if set.write_made(index, d) {
+                MADE_NULL_AT_RELEASE.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 }
 

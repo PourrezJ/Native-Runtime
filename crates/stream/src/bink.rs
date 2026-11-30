@@ -92,25 +92,29 @@ extern "win64" fn do_frame(bink: usize) -> usize {
     r
 }
 
-/// The set a decode wrote, from the struct's +0x14 at the decode's return: Bink advances it
-/// when a frame completes (X-586), so the set just written is taken to be the one before it
-/// (inferred; `ONYX_BINK_SET=0` takes +0x14 itself). The two proof counters say which set
-/// changed in a run.
+/// The set a decode wrote: the one the struct's +0x14 names at the decode's return. The game
+/// itself takes it so: right after each decode it stamps that set's frame (X-582, the stamp at
+/// +0x1a8[+0x14]). Measured (the proof counters below, runs p-d6, p-d8, p-e4 of 2026-11-30):
+/// at 1,321 of 1,519 decodes the luma of the set at +0x14 had changed since that set was last
+/// seen, at 57 the one before it. Converting the one before (the reading of X-586 this
+/// replaces) left the set the game draws next unconverted until the decode after: a video's
+/// first frame drew planes never converted (zeros: solid green after the colour conversion), and
+/// every later frame was one decode late. `ONYX_BINK_SET=1` takes the set before (diagnostic).
 fn written_set(fb: usize) -> Option<u32> {
-    static AT_INDEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static BEFORE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (count, idx) = unsafe { ((fb as *const u32).read_unaligned(), ((fb + 0x14) as *const u32).read_unaligned()) };
     if count == 0 {
         return None;
     }
-    if *AT_INDEX.get_or_init(|| std::env::var("ONYX_BINK_SET").is_ok_and(|v| v == "0")) {
-        Some(idx % count)
-    } else {
+    if *BEFORE.get_or_init(|| std::env::var("ONYX_BINK_SET").is_ok_and(|v| v == "1")) {
         Some((idx + count - 1) % count)
+    } else {
+        Some(idx % count)
     }
 }
 
-static CHANGED_BEFORE: host::Counter = host::Counter::new("stream: Bink decodes whose luma changed in the set before +0x14 (the set converted, unless ONYX_BINK_SET=0)");
-static CHANGED_AT: host::Counter = host::Counter::new("stream: Bink decodes whose luma changed in the set at +0x14");
+static CHANGED_BEFORE: host::Counter = host::Counter::new("stream: Bink decodes whose luma changed in the set before +0x14 (converted only with ONYX_BINK_SET=1)");
+static CHANGED_AT: host::Counter = host::Counter::new("stream: Bink decodes whose luma changed in the set at +0x14 (the set converted)");
 
 /// A sample of a set's first plane (256 words across pitch x height bytes): for the proof
 /// counters only.
@@ -200,11 +204,11 @@ mod tests {
         REGISTER.store(real_register as *const () as usize, Ordering::Release);
         assert_eq!(register(0xb1, at), 7, "the real function's answer");
         assert!(is_plane(0x1000_1000, 1) && is_plane(0x100f_0000, 0x2000_0000) && !is_plane(0x1000_3000, 0x1000), "every registered plane, and only those");
-        // +0x14 has advanced past the set written (X-586): set 0 named, set 1 written; and the
-        // other way round.
-        assert_eq!(written_set(at), Some(1));
+        // The set written is the one +0x14 names at the decode's return (measured; the game
+        // stamps that set's frame): set 0, then set 1.
+        assert_eq!(written_set(at), Some(0));
         fb[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
-        assert_eq!(written_set(fb.as_ptr() as usize), Some(0));
+        assert_eq!(written_set(fb.as_ptr() as usize), Some(1));
         // A decode of a video never registered converts nothing, counted.
         let before = UNREGISTERED.get();
         decoded(0xdead);

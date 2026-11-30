@@ -571,6 +571,190 @@ fn a_descriptor_heap_is_a_table_of_records_a_million_slots_cheap() {
     }
 }
 
+/// A view's Vulkan descriptor is made once and goes with its copies: copied from a heap that is
+/// not shader-visible into one that is, again and through other heaps, it is the one made at the
+/// first copy; a new record drops it; a view whose resource is gone is never written from it.
+#[test]
+fn a_views_vulkan_descriptor_is_made_once_and_goes_with_its_copies() {
+    unsafe {
+        let dev = device();
+        let ty = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let (_cpu, cpu) = heap_of(&dev, ty, 4);
+        let Ok(visible) = dev.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC { Type: ty, NumDescriptors: 4, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) else {
+            return println!("skipped: {} makes no shader-visible heap", dev.card().name());
+        };
+        let vis = visible.GetCPUDescriptorHandleForHeapStart();
+        let picture = texture(&dev, &texture_of(8, 8, 1, 1, RGBA8, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON);
+        dev.CreateShaderResourceView(&picture, None, slot(cpu, 0));
+        assert_eq!(crate::descriptors::made_at(slot(cpu, 0)), None, "nothing made at a create into a heap no program reads");
+        dev.CopyDescriptorsSimple(1, slot(vis, 0), slot(cpu, 0), ty);
+        let first = crate::descriptors::made_at(slot(cpu, 0)).expect("made at the first copy into a set, and kept at the source");
+        assert!(matches!(first, crate::views::Descriptor::Image(..)));
+        assert_eq!(crate::descriptors::made_at(slot(vis, 0)), Some(first));
+        dev.CopyDescriptorsSimple(1, slot(cpu, 1), slot(cpu, 0), ty);
+        assert_eq!(crate::descriptors::made_at(slot(cpu, 1)), Some(first), "carried by a copy between heaps no program reads");
+        dev.CopyDescriptorsSimple(1, slot(vis, 1), slot(cpu, 1), ty);
+        assert_eq!(crate::descriptors::made_at(slot(vis, 1)), Some(first));
+        // A new record drops what the old one made.
+        dev.CreateShaderResourceView(None::<&ID3D12Resource>, None, slot(cpu, 1));
+        assert_eq!(crate::descriptors::made_at(slot(cpu, 1)), None);
+        // A sampler's too is kept (it names no resource).
+        let (_samplers, s_cpu) = heap_of(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2);
+        if let Ok(s_vis) = dev.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: 2, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) {
+            let sampler = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR, AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP, AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP, AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP, MaxAnisotropy: 1, MaxLOD: 4.0, ..Default::default() };
+            dev.CreateSampler(&sampler, slot(s_cpu, 0));
+            dev.CopyDescriptorsSimple(1, s_vis.GetCPUDescriptorHandleForHeapStart(), slot(s_cpu, 0), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+            assert!(matches!(crate::descriptors::made_at(slot(s_cpu, 0)), Some(crate::views::Descriptor::Sampler(_))));
+            assert!(crate::descriptors::usable(slot(s_cpu, 0)));
+        }
+        // The resource gone: its records are no longer written from what they made.
+        assert!(crate::descriptors::usable(slot(cpu, 0)));
+        drop(picture);
+        assert!(!crate::descriptors::usable(slot(cpu, 0)) && !crate::descriptors::usable(slot(vis, 0)));
+        dev.CopyDescriptorsSimple(1, slot(vis, 2), slot(cpu, 0), ty);
+    }
+}
+
+/// Copies out of a reserved texture none of whose tiles is mapped (to a buffer, and to another
+/// texture) read zeros and the card goes on, as reads of NULL tiles do in Direct3D: level 0
+/// and the mip tail.
+#[test]
+fn a_copy_out_of_a_reserved_textures_unmapped_tiles_reads_zero_and_the_card_goes_on() {
+    unsafe {
+        let dev = device();
+        if !dev.card().sparse() {
+            return println!("skipped: {} binds no sparse memory", dev.card().name());
+        }
+        for (w, format, what) in [(256u64, RGBA8, "RGBA8"), (1024, 71, "BC1"), (512, 41, "R32_FLOAT")] {
+            let desc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..texture_of(w, w as u32, 1, 0, format, D3D12_RESOURCE_FLAG_NONE) };
+            let mut r: Option<ID3D12Resource> = None;
+            dev.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COPY_SOURCE, None, &mut r).unwrap();
+            let reserved = r.unwrap();
+            let levels = reserved.GetDesc().MipLevels as u32;
+            let mut rig = Rig::new(&dev);
+            let t = std::time::Instant::now();
+            for sub in [0, levels - 1] {
+                let (got, _) = rig.read(&reserved, sub, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                dev.GetDeviceRemovedReason().unwrap_or_else(|e| panic!("on {}, {what} level {sub} to a buffer: the card was lost ({}) after {:?}", dev.card().name(), e.message(), t.elapsed()));
+                assert!(got.iter().all(|&b| b == 0), "{what} level {sub}: an unmapped tile copies out as zeros");
+            }
+            // To another texture, whole.
+            let other = texture(&dev, &D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, ..reserved.GetDesc() }, D3D12_RESOURCE_STATE_COPY_DEST);
+            rig.list.CopyResource(&other, &reserved);
+            rig.run();
+            dev.GetDeviceRemovedReason().unwrap_or_else(|e| panic!("on {}, {what} to a texture: the card was lost ({})", dev.card().name(), e.message()));
+            assert!(t.elapsed() < std::time::Duration::from_secs(2), "{what}: no queue reset: {:?}", t.elapsed());
+        }
+    }
+}
+
+/// A queue's Wait for another queue's Signal holds the card's work, not a processor thread:
+/// queue B is given its Wait (and the list after it) before queue A is given the list that
+/// writes the buffer and the Signal; B's list reads what A's wrote. A Wait for the processor's
+/// own Signal of the fence holds likewise, and lets go at that Signal.
+#[test]
+fn a_list_waiting_for_another_queues_signal_reads_what_that_queue_wrote() {
+    unsafe {
+        let dev = device();
+        let (a, mut b) = (Rig::new(&dev), Rig::new(&dev));
+        let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let waits0 = crate::work::WAITS_ON_CARD.load(std::sync::atomic::Ordering::Relaxed);
+        let source = committed(&dev, D3D12_HEAP_TYPE_UPLOAD, 4096);
+        let mut p = std::ptr::null_mut();
+        source.Map(0, None, Some(&mut p)).unwrap();
+        for i in 0..1024u32 {
+            *(p as *mut u32).add(i as usize) = i * 3 + 1;
+        }
+        let mid: ID3D12Resource = {
+            let mut r: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buffer_of(4096, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+            r.unwrap()
+        };
+        let back = committed(&dev, D3D12_HEAP_TYPE_READBACK, 4096);
+        // B first: wait for 1, then copy the middle buffer out.
+        b.queue.Wait(&f, 1).unwrap();
+        b.list.CopyBufferRegion(&back, 0, &mid, 0, 4096);
+        b.list.Close().unwrap();
+        b.queue.ExecuteCommandLists(&[Some(b.list.cast().unwrap())]);
+        b.signalled += 1;
+        b.queue.Signal(&b.fence, b.signalled).unwrap();
+        // Then A: write the middle buffer, signal 1.
+        a.list.CopyBufferRegion(&mid, 0, &source, 0, 4096);
+        a.list.Close().unwrap();
+        a.queue.ExecuteCommandLists(&[Some(a.list.cast().unwrap())]);
+        a.queue.Signal(&f, 1).unwrap();
+        b.fence.SetEventOnCompletion(b.signalled, b.event).unwrap();
+        assert_eq!(WaitForSingleObject(b.event, 30_000), WAIT_OBJECT_0, "B ran after A's signal");
+        dev.GetDeviceRemovedReason().unwrap();
+        let mut q = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut q)).unwrap();
+        assert!((0..1024u32).all(|i| *(q as *const u32).add(i as usize) == i * 3 + 1), "B read what A wrote");
+        assert!(crate::work::WAITS_ON_CARD.load(std::sync::atomic::Ordering::Relaxed) > waits0, "the wait was the card's (Vulkan 1.2: timeline semaphores)");
+        // A wait for the processor's signal: B's next list runs once the processor signals 2.
+        b.allocator.Reset().unwrap();
+        b.list.Reset(&b.allocator, None).unwrap();
+        b.queue.Wait(&f, 2).unwrap();
+        b.list.CopyBufferRegion(&back, 0, &source, 0, 16);
+        b.list.Close().unwrap();
+        b.queue.ExecuteCommandLists(&[Some(b.list.cast().unwrap())]);
+        b.signalled += 1;
+        b.queue.Signal(&b.fence, b.signalled).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(b.fence.GetCompletedValue() < b.signalled, "held until the processor's signal");
+        f.Signal(2).unwrap();
+        b.fence.SetEventOnCompletion(b.signalled, b.event).unwrap();
+        assert_eq!(WaitForSingleObject(b.event, 30_000), WAIT_OBJECT_0, "let go at the processor's signal");
+        assert_eq!(f.GetCompletedValue(), 2);
+        dev.GetDeviceRemovedReason().unwrap();
+    }
+}
+
+/// A resource let go while a list that reads it is still to run (held on its queue behind a
+/// Wait) keeps its card objects until the list has run and its allocator is reset: the list
+/// copies what it held, and only then do they go.
+#[test]
+fn a_resource_let_go_before_its_list_has_run_stays_on_the_card_until_it_has() {
+    unsafe {
+        let dev = device();
+        let mut rig = Rig::new(&dev);
+        let gate: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let source = committed(&dev, D3D12_HEAP_TYPE_UPLOAD, 4096);
+        let mut p = std::ptr::null_mut();
+        source.Map(0, None, Some(&mut p)).unwrap();
+        for i in 0..1024u32 {
+            *(p as *mut u32).add(i as usize) = i ^ 0xa5a5_0000;
+        }
+        let back = committed(&dev, D3D12_HEAP_TYPE_READBACK, 4096);
+        rig.queue.Wait(&gate, 1).unwrap();
+        rig.list.CopyBufferRegion(&back, 0, &source, 0, 4096);
+        rig.list.Close().unwrap();
+        rig.queue.ExecuteCommandLists(&[Some(rig.list.cast().unwrap())]);
+        let released = crate::work::RELEASED_AFTER_CARD.load(std::sync::atomic::Ordering::Relaxed);
+        let gpu = source.GetGPUVirtualAddress();
+        drop(source);
+        assert!(crate::card::holder_of(gpu).contains("is in the live buffer"), "kept while its list waits: {}", crate::card::holder_of(gpu));
+        gate.Signal(1).unwrap();
+        rig.signalled += 1;
+        rig.queue.Signal(&rig.fence, rig.signalled).unwrap();
+        rig.fence.SetEventOnCompletion(rig.signalled, rig.event).unwrap();
+        assert_eq!(WaitForSingleObject(rig.event, 30_000), WAIT_OBJECT_0);
+        dev.GetDeviceRemovedReason().unwrap();
+        let mut q = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut q)).unwrap();
+        assert!((0..1024u32).all(|i| *(q as *const u32).add(i as usize) == i ^ 0xa5a5_0000), "the list read what the resource held");
+        // Gone once the list has run and its allocator is reset (it held what its lists named;
+        // then on the releases' thread: looked at for a moment).
+        assert!(crate::card::holder_of(gpu).contains("is in the live buffer"), "held by the allocator whose list named it");
+        rig.allocator.Reset().unwrap();
+        let t = std::time::Instant::now();
+        while crate::card::holder_of(gpu).contains("is in the live buffer") && t.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!crate::card::holder_of(gpu).contains("is in the live buffer"), "let go after its list ran");
+        assert!(crate::work::RELEASED_AFTER_CARD.load(std::sync::atomic::Ordering::Relaxed) > released);
+    }
+}
+
 #[test]
 fn a_swap_chain_shows_a_cleared_buffer_on_a_window_or_says_why_it_cannot() {
     use crate::Win32::UI::WindowsAndMessaging::*;

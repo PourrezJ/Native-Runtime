@@ -116,6 +116,7 @@ mod formats;
 mod object;
 mod pipelines;
 pub mod os_windows;
+mod passdump;
 mod queries;
 mod roots;
 mod signatures;

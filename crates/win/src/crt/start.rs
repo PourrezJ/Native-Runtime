@@ -226,7 +226,7 @@ unsafe extern "win64" fn rand_s(out: *mut u32) -> i32 {
 
 /// Seconds since 1970, also written through the pointer when one is given.
 unsafe extern "win64" fn time64(out: *mut i64) -> i64 {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) + crate::process::clock_shift();
     if !out.is_null() {
         unsafe { *out = now };
     }

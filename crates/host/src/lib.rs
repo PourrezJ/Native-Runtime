@@ -82,6 +82,11 @@ impl Counter {
         self.add(1)
     }
     pub fn add(&'static self, by: u64) -> u64 {
+        // Nothing to add: nothing changes, and a counter still at zero is not listed (each
+        // `add(0)` on one listed it again: one name 10,000 times on every totals line).
+        if by == 0 {
+            return self.get();
+        }
         let before = self.n.fetch_add(by, Ordering::Relaxed);
         if before == 0 {
             COUNTERS.lock().unwrap().push(self);
@@ -203,8 +208,15 @@ pub fn go_on(name: &str) -> bool {
         stop_now(name)
     }
     static SEEN: Mutex<Option<std::collections::HashMap<String, &'static Counter>>> = Mutex::new(None);
-    let c = *SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(name.to_string())
-        .or_insert_with(|| Box::leak(Box::new(Counter::new(Box::leak(format!("WENT ON {name}").into_boxed_str())))));
+    let c = {
+        let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = g.get_or_insert_with(Default::default);
+        // Found by the name as given (no copy of it made at each pass: this is on hot paths).
+        match seen.get(name) {
+            Some(c) => *c,
+            None => *seen.entry(name.to_string()).or_insert_with(|| Box::leak(Box::new(Counter::new(Box::leak(format!("WENT ON {name}").into_boxed_str()))))),
+        }
+    };
     let first = c.hit() == 1;
     if first {
         write_log(format_args!("WENT ON {name}"));
@@ -276,5 +288,17 @@ mod tests {
         assert_eq!(C.hit(), 1);
         assert_eq!(C.add(2), 3);
         assert!(counters().contains(&("test: fires", 3)));
+    }
+
+    #[test]
+    fn adding_nothing_lists_a_counter_never_and_once_at_most() {
+        static Z: Counter = Counter::new("test: adds nothing");
+        for _ in 0..3 {
+            assert_eq!(Z.add(0), 0);
+        }
+        assert!(!counters().iter().any(|(n, _)| *n == "test: adds nothing"));
+        Z.add(2);
+        Z.add(0);
+        assert_eq!(counters().iter().filter(|(n, _)| *n == "test: adds nothing").count(), 1);
     }
 }

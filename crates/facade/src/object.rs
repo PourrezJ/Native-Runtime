@@ -92,6 +92,25 @@ pub struct Object {
     private: Mutex<BTreeMap<u128, Private>>,
 }
 
+/// A resource's or heap's card objects (its buffer, picture, memory) outlive it until the card
+/// has done the work given before it went (`crate::work::Engine::after_card`); its number is
+/// let go at once (its views are then of a resource that is gone).
+impl Drop for Object {
+    fn drop(&mut self) {
+        let held: Option<Box<dyn Send>> = match &mut self.kind {
+            Kind::Resource { buffer, texture, .. } => (buffer.is_some() || texture.is_some()).then(|| Box::new((buffer.take(), texture.take())) as Box<dyn Send>),
+            Kind::Heap { memory, .. } => memory.take().map(|m| Box::new(m) as Box<dyn Send>),
+            _ => None,
+        };
+        if let Some(h) = held {
+            match crate::work::engine() {
+                Ok(e) => e.after_card(h),
+                Err(_) => drop(h),
+            }
+        }
+    }
+}
+
 /// The identifier Direct3D keeps an object's name under (WKPDID_D3DDebugObjectNameW), as
 /// UTF-16 text with no NUL: what SetName writes.
 pub(crate) const NAME_KEY: u128 = 0x4cca5fd8_921f_42c8_8566_70caf2a9b741;

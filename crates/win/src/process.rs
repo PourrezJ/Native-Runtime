@@ -84,7 +84,22 @@ pub unsafe extern "win64" fn QueryPerformanceCounter(out: *mut i64) -> i32 {
 #[no_mangle]
 pub unsafe extern "win64" fn GetSystemTimePreciseAsFileTime(out: *mut u64) {
     let (s, ns) = now(CLOCK_REALTIME);
+    let s = s as i64 + clock_shift();
     unsafe { *out = (s as u64 + 11_644_473_600) * 10_000_000 + ns as u64 / 100 };
+}
+
+/// Diag `ONYX_CLOCK_SHIFT_HOURS=<hours>`: every wall-clock answer (the system time and the C
+/// library's `_time64`) moved by that many hours, to see whether the game's picture follows the
+/// PC's clock. Said once; 0 without the switch.
+pub fn clock_shift() -> i64 {
+    static S: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| match std::env::var("ONYX_CLOCK_SHIFT_HOURS").ok().and_then(|v| v.trim().parse::<f64>().ok()) {
+        Some(h) => {
+            eprintln!("win: DIAGNOSTIC ONYX_CLOCK_SHIFT_HOURS={h}: the wall clock is answered {h} hours off");
+            (h * 3600.0) as i64
+        }
+        None => 0,
+    })
 }
 /// The processor's instruction cache needs no flush on x86-64.
 #[no_mangle]

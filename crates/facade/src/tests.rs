@@ -320,7 +320,7 @@ fn a_com_reference_counts_through_the_objects_own_table() {
 }
 
 /// The process's device, as the runtime asks for it: on the default adapter.
-fn device() -> ID3D12Device {
+pub(crate) fn device() -> ID3D12Device {
     let mut d: Option<ID3D12Device> = None;
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut d) }.unwrap();
     d.unwrap()

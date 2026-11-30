@@ -27,6 +27,7 @@ extern "C" {
     fn memfd_create(name: *const u8, flags: u32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
 /// memfd_create: closed at exec; seals may be added (udmabuf asks F_SEAL_SHRINK).
 pub(crate) const MFD_CLOEXEC: u32 = 1;
@@ -577,18 +578,22 @@ pub struct Requirements {
 fn find(t: &BTreeMap<usize, Alloc>, size: usize, r: Requirements) -> Option<usize> {
     let align = if r.alignment == 0 { LINE } else { r.alignment };
     let (lowest, highest) = (r.lowest.max(LINE), if r.highest_end == 0 { USER_END } else { (r.highest_end + 1).min(USER_END) });
-    let mut taken: Vec<(usize, usize)> = system_maps().iter().map(|m| (m.0, m.1)).chain(t.iter().map(|(b, a)| (*b, b + a.size))).collect();
-    taken.sort();
     let mut at = lowest.next_multiple_of(align);
-    for (start, end) in taken {
-        if at + size <= start {
-            break;
+    // From the lowest place up, past each mapping, ours or the system's, that the range at `at`
+    // would meet: the first place that meets none.
+    while at.checked_add(size).is_some_and(|end| end <= highest) {
+        // Ours do not overlap one another: only the last that starts below the range's end can
+        // reach into it.
+        if let Some((b, a)) = t.range(..at + size).next_back().filter(|(b, a)| *b + a.size > at) {
+            at = (b + a.size).next_multiple_of(align);
+            continue;
         }
-        if end > at {
-            at = end.next_multiple_of(align);
+        match system_map(at, true) {
+            Some((start, end, _)) if start < at + size => at = end.next_multiple_of(align),
+            _ => return Some(at),
         }
     }
-    (at + size <= highest).then_some(at)
+    None
 }
 
 /// VirtualAlloc2 for this process: VirtualAlloc, with placeholders and placement requirements.
@@ -807,8 +812,19 @@ pub struct Info {
     pub kind: u32,
 }
 
+/// A mapping's protection as Windows says it, from its readable, writable and executable bits.
+fn protection(r: bool, w: bool, x: bool) -> u32 {
+    match (r, w, x) {
+        (_, true, true) => 0x40,
+        (_, false, true) => 0x20,
+        (_, true, false) => 0x04,
+        (true, false, false) => 0x02,
+        _ => PAGE_NOACCESS,
+    }
+}
+
 /// This system's own mappings (the program, its libraries, its stacks): (start, end, protection
-/// as Windows says it), in address order.
+/// as Windows says it), in address order, read from the kernel's text list.
 fn system_maps() -> Vec<(usize, usize, u32)> {
     let text = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
     text.lines()
@@ -816,16 +832,62 @@ fn system_maps() -> Vec<(usize, usize, u32)> {
             let mut f = l.split_ascii_whitespace();
             let (a, b) = f.next()?.split_once('-')?;
             let p = f.next()?.as_bytes();
-            let protect = match (p[0] == b'r', p[1] == b'w', p[2] == b'x') {
-                (_, true, true) => 0x40,
-                (_, false, true) => 0x20,
-                (_, true, false) => 0x04,
-                (true, false, false) => 0x02,
-                _ => PAGE_NOACCESS,
-            };
-            Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?, protect))
+            Some((usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?, protection(p[0] == b'r', p[1] == b'w', p[2] == b'x')))
         })
         .collect()
+}
+
+/// The kernel has no PROCMAP_QUERY: the system's mappings are read from the text list.
+static NO_QUERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The system's mapping that holds `addr`, or with `or_next` the first above it when none does:
+/// (start, end, protection). One mapping asked of the kernel (PROCMAP_QUERY, Linux 6.11), not
+/// the whole list as text: with the tens of thousands of mappings a run has (each card buffer's,
+/// each section view's) the text is megabytes, and reading it took the wait watcher's stack
+/// walks (a query a frame) and every placement search 10 to 20 ms each, much of it under the
+/// table's lock. The text list where the kernel has no such query.
+fn system_map(addr: usize, or_next: bool) -> Option<(usize, usize, u32)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Query {
+        size: u64,
+        flags: u64,
+        addr: u64,
+        start: u64,
+        end: u64,
+        vma_flags: u64,
+        page_size: u64,
+        offset: u64,
+        inode: u64,
+        dev_major: u32,
+        dev_minor: u32,
+        name_size: u32,
+        build_id_size: u32,
+        name_addr: u64,
+        build_id_addr: u64,
+    }
+    const _: () = assert!(std::mem::size_of::<Query>() == 104);
+    // _IOWR('f', 17, struct procmap_query)
+    const PROCMAP_QUERY: u64 = 3 << 30 | (std::mem::size_of::<Query>() as u64) << 16 | (b'f' as u64) << 8 | 17;
+    const COVERING_OR_NEXT: u64 = 0x10;
+    const ENOENT: i32 = 2;
+    static MAPS: std::sync::OnceLock<Option<File>> = std::sync::OnceLock::new();
+    use std::os::fd::AsRawFd;
+    if !NO_QUERY.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Some(f) = MAPS.get_or_init(|| File::open("/proc/self/maps").ok()) {
+            let mut q = Query { size: std::mem::size_of::<Query>() as u64, flags: if or_next { COVERING_OR_NEXT } else { 0 }, addr: addr as u64, ..Default::default() };
+            if unsafe { ioctl(f.as_raw_fd(), PROCMAP_QUERY, &mut q as *mut Query) } == 0 {
+                return Some((q.start as usize, q.end as usize, protection(q.vma_flags & 1 != 0, q.vma_flags & 2 != 0, q.vma_flags & 4 != 0)));
+            }
+            if std::io::Error::last_os_error().raw_os_error() == Some(ENOENT) {
+                return None;
+            }
+            // Any other answer: the kernel has no such query; the text from now on.
+            NO_QUERY.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let maps = system_maps();
+    maps.iter().find(|m| m.0 <= addr && addr < m.1).or_else(|| if or_next { maps.iter().filter(|m| m.0 > addr).min_by_key(|m| m.0) } else { None }).copied()
 }
 
 #[no_mangle]
@@ -843,16 +905,17 @@ pub unsafe extern "win64" fn VirtualQuery(addr: usize, info: *mut Info, len: usi
         let committed = a.pages.at(i) != 0;
         Info { base: page, alloc_base: base, alloc_protect: a.protect, partition: 0, size: n * PAGE, state: if committed { MEM_COMMIT } else { MEM_RESERVE }, protect: a.pages.at(i), kind: if a.kind == Kind::View { MEM_MAPPED } else { MEM_PRIVATE } }
     } else {
-        let maps = system_maps();
         let ours_after = t.range(page..).next().map(|(b, _)| *b);
-        match maps.iter().find(|m| m.0 <= page && page < m.1) {
+        // The system is asked with the table's lock let go: no allocation of ours is in question.
+        drop(t);
+        match system_map(page, true) {
             // The program's own memory: committed, as an image's is.
-            Some(&(start, end, protect)) => Info { base: page, alloc_base: start, alloc_protect: protect, partition: 0, size: end - page, state: MEM_COMMIT, protect, kind: MEM_IMAGE },
+            Some((start, end, protect)) if start <= page => Info { base: page, alloc_base: start, alloc_protect: protect, partition: 0, size: end - page, state: MEM_COMMIT, protect, kind: MEM_IMAGE },
             // Free up to whatever comes next, ours or the system's, or the end of what a
             // program may allocate: a caller that reserves a whole free range (the memory
             // crate's fence) is given one Linux can reserve.
-            None => {
-                let next = maps.iter().map(|m| m.0).filter(|&s| s > page).min().into_iter().chain(ours_after).min().unwrap_or(USER_END).min(USER_END.max(page + PAGE));
+            next => {
+                let next = next.map(|m| m.0).into_iter().chain(ours_after).min().unwrap_or(USER_END).min(USER_END.max(page + PAGE));
                 Info { base: page, alloc_base: 0, alloc_protect: 0, partition: 0, size: next.saturating_sub(page).max(PAGE), state: MEM_FREE, protect: PAGE_NOACCESS, kind: 0 }
             }
         }
@@ -892,6 +955,34 @@ mod tests {
             assert!(plain != 0 && plain % LINE == 0);
             assert_eq!((VirtualFree(at, 0, MEM_RELEASE), VirtualFree(plain, 0, MEM_RELEASE)), (1, 1));
         }
+    }
+
+    /// The system's mappings asked one at a time are the text list's: the one holding an
+    /// address (the stack, the program, a library), the next above a free one, none past them all.
+    #[test]
+    fn a_system_mapping_asked_by_address_is_the_text_lists() {
+        let maps = system_maps();
+        let local = 0u64;
+        let stack = &local as *const u64 as usize;
+        let code = a_system_mapping_asked_by_address_is_the_text_lists as usize;
+        let lib = mmap as usize;
+        for at in [stack, code, lib] {
+            let want = maps.iter().find(|m| m.0 <= at && at < m.1).copied();
+            assert!(want.is_some());
+            assert_eq!(system_map(at, false), want, "{at:#x}");
+            assert_eq!(system_map(at, true), want, "{at:#x}");
+        }
+        // A free page between two mappings: none holds it; the next is the one above. (Other
+        // tests map and unmap meanwhile: the text and the query are asked again until they agree
+        // on a gap, a few times at most.)
+        let agree = (0..20).any(|_| {
+            let maps = system_maps();
+            let Some(gap) = maps.windows(2).find(|w| w[1].0 > w[0].1) else { return false };
+            system_map(gap[0].1, false).is_none() && system_map(gap[0].1, true) == Some(gap[1])
+        });
+        assert!(agree, "the next mapping above a free page is the text list's");
+        assert_eq!(system_map(usize::MAX - PAGE + 1, true), None);
+        eprintln!("mappings asked of the kernel one at a time: {}", !NO_QUERY.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

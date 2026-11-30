@@ -300,6 +300,8 @@ pub(crate) struct Pipeline {
     pub slots: u32,
     /// Strips are cut at the index of all ones (IBStripCutValue).
     pub strip_cut: bool,
+    /// Its fixed state in Direct3D's words, for a diagnostic's lines (`crate::passdump`).
+    pub summary: String,
 }
 unsafe impl Send for Pipeline {}
 unsafe impl Sync for Pipeline {}
@@ -716,11 +718,13 @@ pub(crate) fn graphics(device: &ID3D12Device, g: &Graphics) -> Result<ID3D12Pipe
     let mut stages = Vec::new();
     for (p, stage) in [(&vs, raw::ShaderStageFlags::VERTEX), (&ts, raw::ShaderStageFlags::TASK_EXT), (&ms, raw::ShaderStageFlags::MESH_EXT), (&gs, raw::ShaderStageFlags::GEOMETRY), (&ps, raw::ShaderStageFlags::FRAGMENT)] {
         if let Some(p) = p {
-            modules.push((shader_module(&card, &p.module.words())?, stage));
+            let words = p.module.words();
+            modules.push((shader_module(&card, &words)?, stage, lane_dependent(&words)));
         }
     }
-    for (m, stage) in &modules {
-        stages.push(raw::PipelineShaderStageCreateInfo::default().stage(*stage).module(m.1).name(c"main"));
+    let mut waves = [raw::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default(); 5];
+    for ((m, stage, lanes), w) in modules.iter().zip(waves.iter_mut()) {
+        stages.push(in_waves_of_32(&card, raw::PipelineShaderStageCreateInfo::default().stage(*stage).module(m.1).name(c"main"), w, *lanes).map_err(refused)?);
     }
     // Fixed state.
     // A mesh pipeline has no input assembly: its primitives are its program's.
@@ -830,7 +834,20 @@ pub(crate) fn graphics(device: &ID3D12Device, g: &Graphics) -> Result<ID3D12Pipe
     let made = unsafe { card.device.create_graphics_pipelines(cache(&card), &[info], None) };
     drop(modules);
     let raw_pipeline = made.map_err(|(_, e)| crate::card::failed(format!("vk: a graphics pipeline: {e:?}")))?[0];
-    let made = Pipeline { card: card.clone(), raw: raw_pipeline, layout, root, compute: false, mesh, colours, depth: if has_depth { dsf } else { raw::Format::UNDEFINED }, samples: count.as_raw(), slots, strip_cut: g.strip_cut != 0 };
+    let summary = format!(
+        "depth {} func {} write {} stencil {} cull {} front-ccw {} bias {}/{} clip {} blend0 {}",
+        depth_on,
+        g.depth.DepthFunc.0,
+        g.depth.DepthWriteMask.0,
+        stencil_on,
+        g.raster.CullMode.0,
+        g.raster.FrontCounterClockwise.as_bool(),
+        g.raster.DepthBias,
+        g.raster.SlopeScaledDepthBias,
+        g.raster.DepthClipEnable.as_bool(),
+        g.blend.RenderTarget[0].BlendEnable.as_bool()
+    );
+    let made = Pipeline { card: card.clone(), raw: raw_pipeline, layout, root, compute: false, mesh, colours, depth: if has_depth { dsf } else { raw::Format::UNDEFINED }, samples: count.as_raw(), slots, strip_cut: g.strip_cut != 0, summary };
     Ok(ID3D12PipelineState(crate::object::Object::new(crate::object::Kind::PipelineState { device: device.clone(), made })))
 }
 
@@ -841,14 +858,87 @@ pub(crate) fn compute(device: &ID3D12Device, root: Option<ID3D12RootSignature>, 
     let card = layout.card.clone();
     let mut p = program(cs, "compute", &[Stage::Compute])?.ok_or_else(|| invalid("a compute pipeline with no program".into()))?;
     fit(&mut p.module, &layout).map_err(refused)?;
-    let m = shader_module(&card, &p.module.words())?;
-    let stage = raw::PipelineShaderStageCreateInfo::default().stage(raw::ShaderStageFlags::COMPUTE).module(m.1).name(c"main");
+    let words = p.module.words();
+    let m = shader_module(&card, &words)?;
+    let mut wave = raw::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
+    let stage = in_waves_of_32(&card, raw::PipelineShaderStageCreateInfo::default().stage(raw::ShaderStageFlags::COMPUTE).module(m.1).name(c"main"), &mut wave, lane_dependent(&words)).map_err(refused)?;
     let info = raw::ComputePipelineCreateInfo::default().stage(stage).layout(layout.layout);
     let made = unsafe { card.device.create_compute_pipelines(cache(&card), &[info], None) };
     drop(m);
     let raw_pipeline = made.map_err(|(_, e)| crate::card::failed(format!("vk: a compute pipeline: {e:?}")))?[0];
-    let made = Pipeline { card: card.clone(), raw: raw_pipeline, layout, root, compute: true, mesh: false, colours: Vec::new(), depth: raw::Format::UNDEFINED, samples: 1, slots: 0, strip_cut: false };
+    let made = Pipeline { card: card.clone(), raw: raw_pipeline, layout, root, compute: true, mesh: false, colours: Vec::new(), depth: raw::Format::UNDEFINED, samples: 1, slots: 0, strip_cut: false, summary: String::new() };
     Ok(ID3D12PipelineState(crate::object::Object::new(crate::object::Kind::PipelineState { device: device.clone(), made })))
+}
+
+/// The lanes a program's waves have: 32, which the translator's programs are lowered for (it
+/// takes the host's waves to be 32 lanes: the cache's `max_wave=32`; a program that depends on
+/// its lanes declares `WaveSize(32)` in DXIL, which SPIR-V has no word for), and which any other
+/// program accepts (Direct3D leaves an undeclared wave size to the driver). A card that reports
+/// 64-lane subgroups (AMD's) runs a program 64 wide unless the pipeline asks
+/// (VK_EXT_subgroup_size_control, Vulkan 1.3): the stage is given the required size where the
+/// card allows it for that stage.
+///
+/// Where the card cannot be asked (on AMD: vertex and geometry programs, which it runs 64 wide):
+/// a program with no wave operation (`lane_dependent`) runs the same at any width; one with
+/// them is a console vertex program, and every one of the game's is a console wave64 program
+/// (532 of its vertex programs use wave operations, 531 only a broadcast of the first lane, one
+/// also wave minimum, maximum and or; all 567 containers behind them are `wave64` in their console
+/// code; no geometry program uses one), whose wave operations then span the console's own wave:
+/// right at 64 lanes, refused by name at any other width rather than run wrong.
+fn in_waves_of_32<'a>(card: &vk::Card, stage: raw::PipelineShaderStageCreateInfo<'a>, wave: &'a mut raw::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'a>, lane_dependent: bool) -> std::result::Result<raw::PipelineShaderStageCreateInfo<'a>, String> {
+    let f = card.facts();
+    let lanes = f.subgroup_size;
+    if lanes == 32 && (f.min_subgroup_size == 0 || f.max_subgroup_size == 32) {
+        return Ok(stage);
+    }
+    if !(f.min_subgroup_size..=f.max_subgroup_size).contains(&32) || !f.required_subgroup_size_stages.contains(stage.stage) {
+        return unpinned(lanes, lane_dependent).map(|()| stage).map_err(|e| format!("a {:?} program with wave operations: {} {e}", stage.stage, card.name()));
+    }
+    *wave = raw::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
+    Ok(stage.push_next(wave))
+}
+
+/// A program in a stage whose width the card fixes at `lanes`: one with wave operations only at
+/// 64, the width the console ran every such program of the game's in these stages.
+fn unpinned(lanes: u32, lane_dependent: bool) -> std::result::Result<(), String> {
+    if lane_dependent && lanes != 64 {
+        return Err(format!("runs it {lanes} lanes wide and its wave operations are the console's 64-lane wave's"));
+    }
+    Ok(())
+}
+
+/// Whether a SPIR-V module uses a wave (subgroup) operation: any OpGroupNonUniform* instruction
+/// (opcodes 333 to 366), whose result depends on which threads share the wave.
+fn lane_dependent(words: &[u32]) -> bool {
+    let mut i = 5;
+    while i < words.len() {
+        let (n, op) = ((words[i] >> 16) as usize, words[i] & 0xffff);
+        if (333..=366).contains(&op) {
+            return true;
+        }
+        if n == 0 {
+            return false;
+        }
+        i += n;
+    }
+    false
+}
+
+#[cfg(test)]
+mod wave_tests {
+    /// A module's wave operations are found by opcode; a vertex or geometry program with them
+    /// runs only where the card's fixed width is the console's 64.
+    #[test]
+    fn lane_dependence_and_unpinned_stages() {
+        // Header, then OpCapability Shader, OpGroupNonUniformBroadcastFirst (opcode 338, 4 words).
+        let with = [0x0723_0203, 0x0001_0600, 0, 10, 0, 2 << 16 | 17, 1, 4 << 16 | 338, 1, 2, 3];
+        let without = [0x0723_0203, 0x0001_0600, 0, 10, 0, 2 << 16 | 17, 1];
+        assert!(super::lane_dependent(&with));
+        assert!(!super::lane_dependent(&without));
+        assert!(super::unpinned(64, true).is_ok());
+        assert!(super::unpinned(32, false).is_ok());
+        assert!(super::unpinned(32, true).is_err());
+    }
 }
 
 /// A pipeline made or refused, counted (`crate::views::TALLY`); a refusal said once by its reason.

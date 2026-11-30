@@ -380,10 +380,14 @@ impl Sparse {
 
     /// Every tile of a reserved buffer bound to the card's zero tiles (`zero_tiles`), as it is
     /// made: what Direct3D reads at its tiles before any is mapped.
-    fn zeroed(mut self, card: &Arc<vk::Card>, buffer: raw::Buffer) -> Result<Sparse> {
+    fn zeroed(self, card: &Arc<vk::Card>, buffer: raw::Buffer) -> Result<Sparse> {
+        self.zeroed_resource(card, buffer, raw::Image::null(), raw::ImageAspectFlags::empty())
+    }
+
+    fn zeroed_resource(mut self, card: &Arc<vk::Card>, buffer: raw::Buffer, image: raw::Image, aspects: raw::ImageAspectFlags) -> Result<Sparse> {
         self.zero = Some(zero_tiles(card, self.types)?);
         let all: Vec<(u32, Option<(Arc<HeapMemory>, u64)>)> = (0..self.tiling.total).map(|t| (t, None)).collect();
-        self.binds(buffer, raw::Image::null(), raw::ImageAspectFlags::empty(), &all)?.run(card).map_err(failed)?;
+        self.binds(buffer, image, aspects, &all)?.run(card).map_err(failed)?;
         Ok(self)
     }
 
@@ -501,6 +505,7 @@ impl Buffer {
         let gpu = card.address(buffer);
         if gpu != 0 {
             addresses().write().unwrap_or_else(|e| e.into_inner()).entry(gpu).or_default().push((gpu + width, buffer, Arc::downgrade(memory), offset));
+            made_by(buffer, width);
         }
         Ok(Buffer { card: card.clone(), memory: Some(memory.clone()), offset, buffer, gpu, sparse: None })
     }
@@ -564,7 +569,7 @@ impl Drop for Buffer {
             let mut a = addresses().write().unwrap_or_else(|e| e.into_inner());
             if let Some(list) = a.get_mut(&self.gpu) {
                 if let Some(b) = list.iter().find(|b| b.1 == self.buffer) {
-                    gone(self.gpu, b.0);
+                    gone(self.gpu, b.0, self.buffer);
                 }
                 list.retain(|b| b.1 != self.buffer);
                 if list.is_empty() {
@@ -595,12 +600,37 @@ fn gone_list() -> &'static Mutex<std::collections::VecDeque<(u64, u64, std::time
     static G: OnceLock<Mutex<std::collections::VecDeque<(u64, u64, std::time::Instant)>>> = OnceLock::new();
     G.get_or_init(Default::default)
 }
-fn gone(start: u64, end: u64) {
+fn gone(start: u64, end: u64, buffer: raw::Buffer) {
+    use raw::Handle;
+    let by = MADE_BY.lock().unwrap_or_else(|e| e.into_inner()).remove(&buffer.as_raw());
     let mut g = gone_list().lock().unwrap_or_else(|e| e.into_inner());
     if g.len() == GONE {
         g.pop_front();
     }
     g.push_back((start, end, std::time::Instant::now()));
+    if let Some(by) = by {
+        let mut w = GONE_BY.lock().unwrap_or_else(|e| e.into_inner());
+        if w.len() == 64 {
+            w.pop_front();
+        }
+        w.push_back((start, end, by));
+    }
+}
+
+/// Buffers of 16 MiB or more: who made them (the thread, the size, when, for a fault
+/// report that finds one gone where the card read), by handle while they live, then the last 64 gone.
+static MADE_BY: Mutex<std::collections::BTreeMap<u64, String>> = Mutex::new(std::collections::BTreeMap::new());
+static START: OnceLock<std::time::Instant> = OnceLock::new();
+static GONE_BY: Mutex<std::collections::VecDeque<(u64, u64, String)>> = Mutex::new(std::collections::VecDeque::new());
+
+fn made_by(buffer: raw::Buffer, width: u64) {
+    use raw::Handle;
+    if width < 16 << 20 {
+        return;
+    }
+    // The thread that made it and when (a backtrace would map the program's debug sections).
+    let callers = format!("thread {:?}, {width:#x} bytes, {:.1} s into the run", std::thread::current().name().unwrap_or("of the game"), START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64());
+    MADE_BY.lock().unwrap_or_else(|e| e.into_inner()).insert(buffer.as_raw(), callers);
 }
 
 /// What holds a card address, in words, for a fault report: the live buffers over it, else
@@ -619,7 +649,11 @@ pub(crate) fn holder_in(address: u64, a: &std::collections::BTreeMap<u64, Vec<Pl
     }
     let below = a.range(..=address).next_back().and_then(|(&start, list)| list.iter().map(|b| b.0).max().map(|end| format!("{start:#x}..{end:#x}, the address {:#x} bytes past its end", address - end)));
     let above = a.range(address + 1..).next().map(|(&start, _)| format!("from {start:#x}, {:#x} bytes above", start - address));
-    let freed: Vec<String> = g.iter().rev().filter(|(s, e, _)| (*s..*e).contains(&address)).take(4).map(|(s, e, at)| format!("{s:#x}..{e:#x} given back {:.3} s ago", at.elapsed().as_secs_f64())).collect();
+    let by = GONE_BY.lock().unwrap_or_else(|e| e.into_inner());
+    let freed: Vec<String> = g.iter().rev().filter(|(s, e, _)| (*s..*e).contains(&address)).take(4).map(|(s, e, at)| {
+        let who = by.iter().rev().find(|w| w.0 == *s && w.1 == *e).map_or(String::new(), |w| format!(" (made by {})", w.2));
+        format!("{s:#x}..{e:#x} given back {:.3} s ago{who}", at.elapsed().as_secs_f64())
+    }).collect();
     format!(
         "{address:#x} is in no live buffer (nearest below: {}; nearest above: {}); of the last {} buffers given back, {}",
         below.unwrap_or_else(|| "none".into()),

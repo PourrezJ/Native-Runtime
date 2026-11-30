@@ -17,6 +17,7 @@ use windows::core::HRESULT;
 use windows::Win32::Graphics::Direct3D12::*;
 
 pub mod builder;
+mod empty;
 pub mod contract;
 pub mod valid;
 pub use builder::{images, BatchedDesc2, Builder, GeometryEntry, Home, INSTANCE_ENTRY};
@@ -136,10 +137,18 @@ unsafe extern "win64" fn build_batched(this: *mut c_void, game_list: *mut c_void
         return;
     }
     let Some(l) = list(game_list) else { return };
+    if no_builder(this) {
+        return empty::answer(&l, std::slice::from_raw_parts(descs, count as usize).iter().map(|d| d.desc.DestAccelerationStructureData));
+    }
     if at::build(this, &l, std::slice::from_raw_parts(descs, count as usize), &mem_home) {
         gfx::restore_compute(game_list);
     }
     release(this);
+}
+
+/// No builder was made, and the empty answer is ready (`empty`): calls are answered with it.
+unsafe fn no_builder(this: *mut c_void) -> bool {
+    empty::ready() && unsafe { (this as *const *const Mutex<Builder>).read() }.is_null()
 }
 
 /// Buffers no longer ours go to gfx, which releases them once the card is past the lists so far.
@@ -164,6 +173,9 @@ unsafe extern "win64" fn prebuild(this: *mut c_void, inputs: *const D3D12_BUILD_
 
 unsafe extern "win64" fn copy(this: *mut c_void, game_list: *mut c_void, dest: u64, src: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE) {
     let Some(l) = list(game_list) else { return };
+    if no_builder(this) {
+        return empty::answer(&l, std::iter::once(dest));
+    }
     if at::copy(this, &l, dest, src, mode) {
         gfx::restore_compute(game_list);
     }
@@ -176,6 +188,10 @@ unsafe extern "win64" fn rehydrate(this: *mut c_void, game_list: *mut c_void, co
     }
     // The game goes on only on S_OK: a skipped call answers it (its structures read empty).
     let Some(l) = list(game_list) else { return HRESULT(0) };
+    if no_builder(this) {
+        empty::answer(&l, std::slice::from_raw_parts(descs, count as usize).iter().map(|d| d.DestAccelerationStructureData));
+        return HRESULT(0);
+    }
     let (hr, changed) = at::rehydrate(this, &l, std::slice::from_raw_parts(descs, count as usize), blobs, &mem_home);
     if changed {
         gfx::restore_compute(game_list);
@@ -198,9 +214,11 @@ pub mod at {
         if off {
             host::log!("rt: DIAGNOSTIC ONYX_RT_OFF=1: no builder, no structure is built");
         }
-        let Some(b) = (if off { None } else { Builder::new(dev) }) else {
-            // No builder (its programs or buffers refused, counted): calls are answered as for none.
+        let Some(b) = (if off { None } else { Builder::new(dev.clone()) }) else {
+            // No builder (its programs or buffers refused, counted): every structure is answered
+            // empty (`empty`), so rays find no hit.
             (this as *mut [usize; 3]).write([0; 3]);
+            empty::made(&dev);
             return;
         };
         let b = Box::into_raw(Box::new(Mutex::new(b)));

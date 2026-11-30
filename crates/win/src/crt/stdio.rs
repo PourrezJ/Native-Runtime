@@ -382,11 +382,12 @@ unsafe extern "win64" fn vfwprintf(_options: u64, s: *mut Stream, fmt: *const u1
 /// The scanf entry points over a buffer: (options, the text, its length in characters or all
 /// ones for "up to the NUL", the format, the locale, the destinations).
 unsafe extern "win64" fn vsscanf(_options: u64, text: *const u8, count: usize, fmt: *const u8, _locale: usize, args: *const u64) -> i32 {
-    let input: Vec<u16> = (0..count).map(|i| unsafe { *text.add(i) }).take_while(|&b| b != 0).map(|b| b as u16).collect();
+    // Read as the scan gets there: up to the NUL or the count, no further.
+    let input = super::scan::Input::new(|i| (i < count).then(|| unsafe { *text.add(i) }).filter(|&b| b != 0).map(|b| b as u16));
     unsafe { super::scan::scan(&input, &narrow_fmt(fmt), &mut Args(args), false) }
 }
 unsafe extern "win64" fn vswscanf(_options: u64, text: *const u16, count: usize, fmt: *const u16, _locale: usize, args: *const u64) -> i32 {
-    let input: Vec<u16> = (0..count).map(|i| unsafe { *text.add(i) }).take_while(|&c| c != 0).collect();
+    let input = super::scan::Input::new(|i| (i < count).then(|| unsafe { *text.add(i) }).filter(|&c| c != 0));
     unsafe { super::scan::scan(&input, &wide_fmt(fmt), &mut Args(args), true) }
 }
 
