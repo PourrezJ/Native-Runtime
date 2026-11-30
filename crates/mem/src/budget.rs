@@ -171,6 +171,9 @@ fn run(sites: Option<(usize, usize)>, luid: LUID) {
         for (name, v) in gauges(&f, streamed, &info, w) {
             host::meter::gauge(name, v);
         }
+        if crate::shadow::on() {
+            host::meter::gauge("mem: write-only pool tiles on card memory MB", (crate::shadow::card_bytes() >> 20) as f64);
+        }
         if crate::written::on() {
             host::meter::gauge("mem: write-only pool ranges the card writes on card memory MB", (crate::written::moved_bytes() >> 20) as f64);
         }

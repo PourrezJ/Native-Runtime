@@ -50,6 +50,8 @@ pub mod census;
 mod watch;
 mod viewed;
 mod written;
+mod shadow;
+pub use shadow::{want as card_wants, Why as CardWants};
 pub use written::{making, overlaid, pool_viewed, pool_written};
 
 pub use budget::set_streamed;

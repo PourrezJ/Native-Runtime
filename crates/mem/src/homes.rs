@@ -591,6 +591,16 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
         Home::Plain | Home::WriteOnlyPool => {
             if region.home == Home::WriteOnlyPool {
                 crate::written::touched(va, 1, "a lookup");
+                // `ONYX_MEM_SHADOW`: the pool's home is a reserved buffer whose tiles the card
+                // works on move onto card memory; a write is a reason to move.
+                if crate::shadow::on() {
+                    if let Some(r) = crate::shadow::home(region.base, region.size, &dev) {
+                        if access == Access::Write {
+                            crate::shadow::want(va, 1, crate::shadow::Why::Written);
+                        }
+                        return Some(at(&r, (va - region.base) as u64, (region.base + region.size - va) as u64, pc_class(va)));
+                    }
+                }
             }
             let r = opened(|h| &mut h.regions, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64, &dev)?;
             Some(at(&r, (va - region.base) as u64, (region.base + region.size - va) as u64, pc_class(va)))

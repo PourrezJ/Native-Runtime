@@ -125,6 +125,7 @@ pub(crate) fn moved_bytes() -> usize {
 /// holds a registered home (a texture's) (`LEFT`). Then every line of it is marked. Called before
 /// the view's home is looked up.
 pub fn pool_written(va: usize, len: usize) {
+    crate::shadow::want(va, len, crate::shadow::Why::Written);
     if !on() || len == 0 {
         return;
     }

@@ -361,12 +361,12 @@ fn alloc_goes_to_default_then_through_the_hooks() {
     assert_eq!(exports().iter().filter(|e| e.dll == "xmem.dll").count(), 13);
     // Handed down: the title's hooks answer, with the size and attributes as asked.
     static SEEN: [AtomicUsize; 3] = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
-    unsafe extern "system" fn hook_alloc(size: usize, attrs: u64) -> *mut c_void {
+    unsafe extern "win64" fn hook_alloc(size: usize, attrs: u64) -> *mut c_void {
         SEEN[0].store(size, Ordering::Relaxed);
         SEEN[1].store(attrs as usize, Ordering::Relaxed);
         0x5000_0000 as *mut c_void
     }
-    unsafe extern "system" fn hook_free(p: *mut c_void, _: u64) {
+    unsafe extern "win64" fn hook_free(p: *mut c_void, _: u64) {
         SEEN[2].store(p as usize, Ordering::Relaxed);
     }
     set_allocation_hooks(hook_alloc as AllocFn as usize, hook_free as FreeFn as usize);

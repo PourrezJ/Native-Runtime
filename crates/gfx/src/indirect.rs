@@ -109,6 +109,12 @@ pub(crate) unsafe extern "win64" fn execute(this: *mut c_void, sig: *mut c_void,
         return;
     }
     crate::passes::call(this, match shape { Shape::Draw | Shape::DrawIndexed => crate::uses::Use::Draw, Shape::Mesh => crate::uses::Use::Mesh, _ => crate::uses::Use::Dispatch }, true); // lane I2
+    // `ONYX_MEM_SHADOW`: the command processor reads the record before the call; the pool's
+    // tiles holding it are wanted in card memory.
+    if !args.is_null() {
+        let va = crate::pre(args).at.load(std::sync::atomic::Ordering::Relaxed).wrapping_add(args_off);
+        mem::card_wants(va as usize, (_stride as usize).max(4) * max.max(1) as usize, mem::CardWants::Args);
+    }
     let (a, a_off, _) = crate::part_at(args, args_off);
     let (c, c_off, _) = if count.is_null() { (std::ptr::null_mut(), 0, 0) } else { crate::part_at(count, count_off) };
     // The draw constants a direct draw gets (the vertex-buffer table); the start or base vertex
