@@ -610,6 +610,11 @@ impl Buffer {
         self.sparse.as_ref()
     }
 
+    /// The card it is on.
+    pub(crate) fn card(&self) -> &Arc<vk::Card> {
+        &self.card
+    }
+
     /// A buffer of `width` bytes in memory of its own of kind `place`, zeroed: a committed resource's.
     pub(crate) fn committed(card: &Arc<vk::Card>, place: vk::Place, width: u64) -> Result<Buffer> {
         // What the card needs for such a buffer, asked of one that is then let go.

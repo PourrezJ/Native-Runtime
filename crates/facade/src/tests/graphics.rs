@@ -1060,6 +1060,77 @@ fn a_reserved_buffer_reads_its_mapped_tiles_from_the_heap_and_zeros_elsewhere() 
     }
 }
 
+/// A reserved buffer over the process's own memory (a heap opened at its address, the slow form
+/// of the memory crate's homes) with one tile moved onto the card's memory, as the memory crate
+/// keeps a shadow of a game region: the card reads the processor's bytes through the tiles left
+/// there and the card heap's through the moved one, under the one card address; what the card
+/// writes into the moved tile stays in card memory and leaves the processor's page as it was.
+#[test]
+fn a_reserved_buffer_over_processor_memory_reads_it_and_a_tile_moved_to_card_memory_reads_the_card() {
+    unsafe {
+        let dev = device();
+        if !dev.card().sparse() {
+            return println!("skipped: {} binds no sparse memory", dev.card().name());
+        }
+        let mut rig = Rig::new(&dev);
+        const TILE: u64 = 0x1_0000;
+        let len = 4 * TILE as usize;
+        let at = VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+        let pc = |i: usize| (i / 509) as u8 ^ 0x3c;
+        for i in 0..len {
+            *((at + i) as *mut u8) = pc(i);
+        }
+        let opened = dev.cast::<ID3D12Device3>().unwrap().OpenExistingHeapFromAddress::<ID3D12Heap>(at as _).unwrap();
+        let mut r: Option<ID3D12Resource> = None;
+        dev.CreateReservedResource(&buffer_of(len as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+        let reserved = r.unwrap();
+        // Every tile onto the processor's memory, tile for tile.
+        rig.queue.UpdateTileMappings(&reserved, 1, None, None, &opened, 1, None, Some(&0), Some(&4), D3D12_TILE_MAPPING_FLAG_NONE);
+        let back = committed(&dev, D3D12_HEAP_TYPE_READBACK, len as u64);
+        rig.list.CopyBufferRegion(&back, 0, &reserved, 0, len as u64);
+        rig.run();
+        let mut q = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut q)).unwrap();
+        let b = |i: usize| *(q as *const u8).add(i);
+        assert!((0..len).all(|i| b(i) == pc(i)), "the card reads the processor's bytes through the reserved buffer");
+        // Tile 2 onto a card heap the processor can write, its bytes made the processor's first.
+        let mut heap: Option<ID3D12Heap> = None;
+        let ty = if dev.card().placed_alignment().is_some() { D3D12_HEAP_TYPE_GPU_UPLOAD } else { D3D12_HEAP_TYPE_UPLOAD };
+        dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: TILE, Properties: D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() }, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS }, &mut heap).unwrap();
+        let heap = heap.unwrap();
+        let mut w: Option<ID3D12Resource> = None;
+        dev.CreatePlacedResource(&heap, 0, &buffer_of(TILE, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON, None, &mut w).unwrap();
+        let window = w.unwrap();
+        let mut p = std::ptr::null_mut();
+        window.Map(0, None, Some(&mut p)).unwrap();
+        std::ptr::copy_nonoverlapping((at + 2 * TILE as usize) as *const u8, p as *mut u8, TILE as usize);
+        let start = D3D12_TILED_RESOURCE_COORDINATE { X: 2, ..Default::default() };
+        let size = D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() };
+        rig.queue.UpdateTileMappings(&reserved, 1, Some(&start), Some(&size), &heap, 1, None, Some(&0), Some(&1), D3D12_TILE_MAPPING_FLAG_NONE);
+        // The processor writes its page of tile 2 and of tile 1; the card writes a word of tile 2.
+        *((at + 2 * TILE as usize) as *mut u32) = 0x1111_1111;
+        *((at + TILE as usize) as *mut u32) = 0x2222_2222;
+        *((p as usize + 8) as *mut u32) = 0x3333_3333;
+        let up = committed(&dev, D3D12_HEAP_TYPE_UPLOAD, 4);
+        let mut u = std::ptr::null_mut();
+        up.Map(0, None, Some(&mut u)).unwrap();
+        *(u as *mut u32) = 0x4444_4444;
+        rig.list.CopyBufferRegion(&reserved, 2 * TILE + 16, &up, 0, 4);
+        rig.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        rig.list.CopyBufferRegion(&back, 0, &reserved, 0, len as u64);
+        rig.run();
+        let word = |i: usize| *(q as *const u32).add(i / 4);
+        assert_eq!(word(TILE as usize), 0x2222_2222, "a tile left on the processor's memory sees its writes");
+        assert_eq!(word(2 * TILE as usize), pc(2 * TILE as usize) as u32 * 0x0101_0101, "the moved tile does not see the processor's page");
+        assert_eq!((word(2 * TILE as usize + 8), word(2 * TILE as usize + 16)), (0x3333_3333, 0x4444_4444), "the moved tile is the card heap's bytes");
+        assert_eq!(*((at + 2 * TILE as usize + 16) as *const u32), pc(2 * TILE as usize + 16) as u32 * 0x0101_0101, "the card's write stays on the card");
+        assert!((3 * TILE as usize..len).all(|i| b(i) == pc(i)));
+        dev.GetDeviceRemovedReason().unwrap();
+        drop((reserved, window, heap, opened));
+        VirtualFree(at as _, 0, MEM_RELEASE).unwrap();
+    }
+}
+
 #[test]
 fn a_reserved_texture_is_tiled_as_direct3d_numbers_it_and_holds_what_its_mapped_tiles_get() {
     unsafe {

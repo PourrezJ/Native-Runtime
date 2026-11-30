@@ -144,6 +144,32 @@ pub mod onyx {
     pub fn overlaid(at: usize, len: usize) -> bool {
         win::memory::overlaid(at, len)
     }
+    /// `f` is called before every submission to the card from now on (every queue's work, ours
+    /// and the game's), each call and its submission one step: no other submission comes between
+    /// them. What `f` makes current for the card (bytes it carries, tiles it maps) is so for that
+    /// submission and all after it. `f` may map tiles (`map_tiles_now`) and wait for the card
+    /// (`drain`), never submit through a queue.
+    pub fn before_submission(f: fn()) {
+        crate::work::before_submission(f)
+    }
+    /// Runs of a reserved buffer's tiles mapped now (first tile, count, heap, heap's first tile):
+    /// after all work given to the card before, before any given after.
+    pub fn map_tiles_now(resource: &crate::Win32::Graphics::Direct3D12::ID3D12Resource, runs: &[(u32, u32, &crate::Win32::Graphics::Direct3D12::ID3D12Heap, u32)]) -> Result<(), String> {
+        crate::Win32::Graphics::Direct3D12::map_tiles_now(resource, runs)
+    }
+    /// The processor's writes to `[at, at+len)` tracked from now on (`win::writes::track`).
+    pub fn track_writes(at: usize, len: usize) -> Result<(), String> {
+        win::writes::track(at, len)
+    }
+    /// The pages of `[at, at+len)` written since last asked, appended to `out` as runs
+    /// (`win::writes::take`); the number of pages.
+    pub fn take_written(at: usize, len: usize, out: &mut Vec<(usize, usize)>) -> Result<usize, String> {
+        win::writes::take(at, len, out)
+    }
+    /// Returns once the card has done all work given to it before the call.
+    pub fn drain() -> Result<(), String> {
+        crate::card::shared()?.run(|_| {})
+    }
 }
 
 pub mod Foundation;

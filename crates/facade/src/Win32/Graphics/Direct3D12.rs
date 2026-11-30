@@ -5331,6 +5331,24 @@ unsafe fn tile_mappings(resource: &ID3D12Resource, regions: u32, starts: Option<
     Ok(Some(made))
 }
 
+/// (port, `crate::onyx::map_tiles_now`) Runs of a reserved buffer's tiles mapped, each run
+/// (first tile, tile count, heap, the heap's first tile) to consecutive tiles of its heap, in one
+/// sparse bind made on the calling thread: after all work given to the card before, and before
+/// any given after (`vk::Card::bind_sparse`), with no queue of the game's involved.
+pub(crate) fn map_tiles_now(resource: &ID3D12Resource, runs: &[(u32, u32, &ID3D12Heap, u32)]) -> std::result::Result<(), String> {
+    let buffer = resource.buffer().ok_or("not a buffer")?;
+    let sparse = buffer.sparse().ok_or("not a reserved buffer")?;
+    let mut binds = Vec::new();
+    for &(first, count, heap, at) in runs {
+        let Kind::Heap { memory: Some(m), .. } = &heap.0.kind else { return Err("a heap with no memory on the card".into()) };
+        for k in 0..count {
+            binds.push((first + k, Some((m.clone(), (at + k) as u64 * crate::tiles::TILE))));
+        }
+    }
+    let made = sparse.binds(buffer.raw(), raw::Image::null(), raw::ImageAspectFlags::empty(), &binds).map_err(|e| e.message())?;
+    made.run(buffer.card())
+}
+
 impl ID3D12Device {
     /// How a reserved resource's tiles lie (`crate::tiles`): their count, the packed levels,
     /// a standard tile's shape in texels, and from subresource `first` on as many subresource

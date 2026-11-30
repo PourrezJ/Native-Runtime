@@ -249,6 +249,21 @@ pub(crate) struct Engine {
 }
 
 /// The engine over the process's card, started at the first ask.
+/// Called before every submission (`crate::onyx::before_submission`), each with its submission
+/// under `STEP`. A list leaked once a hook is added: hooks are few and live for the run.
+static HOOKS: std::sync::RwLock<&'static [fn()]> = std::sync::RwLock::new(&[]);
+static STEP: Mutex<()> = Mutex::new(());
+
+pub(crate) fn before_submission(f: fn()) {
+    let mut h = HOOKS.write().unwrap_or_else(|e| e.into_inner());
+    if h.contains(&f) {
+        return;
+    }
+    let mut v = h.to_vec();
+    v.push(f);
+    *h = Box::leak(v.into_boxed_slice());
+}
+
 pub(crate) fn engine() -> Result<&'static Engine> {
     static E: OnceLock<std::result::Result<Engine, String>> = OnceLock::new();
     E.get_or_init(|| {
@@ -448,6 +463,12 @@ impl Engine {
 
     /// One of `submit` (binary semaphores) and `submit_timeline` (timeline ones): not both.
     fn submit_any(&self, lists: &[raw::CommandBuffer], wait: &[(raw::Semaphore, raw::PipelineStageFlags)], signal: &[raw::Semaphore], tw: &[(raw::Semaphore, u64)], ts: &[(raw::Semaphore, u64)], fence: raw::Fence) {
+        // The hooks (`before_submission`) and this submission as one step.
+        let hooks = *HOOKS.read().unwrap_or_else(|e| e.into_inner());
+        let _step = (!hooks.is_empty()).then(|| locked(&STEP));
+        for f in hooks {
+            f();
+        }
         // Slot writes made before this submission and held for the card's address map are in
         // the sets first (`crate::views::flush_held`): the work may read them.
         host::timeline::mark("flush<", lists.len() as u64, 0);
