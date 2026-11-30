@@ -61,6 +61,13 @@ pub(crate) static RESET_LATE: Counter = Counter("facade: allocator Resets over 1
 pub(crate) static TAKEN: Counter = Counter("facade: command buffers taken (recordings, parts after a cut, prologues)");
 pub(crate) static BEGUN: Counter = Counter("facade: command buffers taken for a list's recording (the rest: prologues)");
 pub(crate) static TAKEN_LATE: Counter = Counter("facade: first buffers taken over 100 ms after their allocator's Reset");
+pub(crate) static TARGETS: Counter = Counter("facade: colour target pictures made");
+pub(crate) static TARGETS_NO_LIST: Counter = Counter("facade: colour target pictures made of many formats with no list of them (typeless)");
+pub(crate) static TARGETS_STORAGE: Counter = Counter("facade: colour target pictures made that programs may write too (storage)");
+pub(crate) static INDIRECT_ARGS_PC: Counter = Counter("facade: indirect calls whose arguments are in processor memory");
+pub(crate) static INDIRECT_ARGS_TILED: Counter = Counter("facade: indirect calls whose arguments are in a reserved (tiled) buffer");
+pub(crate) static INDIRECT_COUNTED: Counter = Counter("facade: indirect calls with a count buffer");
+pub(crate) static INDIRECT_COUNT_PC: Counter = Counter("facade: indirect calls whose count is in processor memory");
 pub(crate) static OCCLUSION: Counter = Counter("facade: occlusion queries");
 
 /// Barriers by their (source stages, destination stages), counted while the census is on and

@@ -633,6 +633,7 @@ impl List {
             return left_out("an ExecuteIndirect", format!("a command signature of {} arguments: only one draw or dispatch is written over Vulkan", signature.arguments.len()));
         };
         let Some(b) = arguments.buffer() else { return left_out("an ExecuteIndirect", "an argument buffer with no buffer on the card".into()) };
+        let count_res = count;
         let count_at = count.and_then(|(c, o)| c.buffer().map(|c| c.gpu() + o));
         let count = match count {
             Some((c, o)) => match c.buffer() {
@@ -643,6 +644,22 @@ impl List {
         };
         if max == 0 {
             return;
+        }
+        if crate::census::on() {
+            // Diag: the command processor reads an indirect call's arguments (and count) before
+            // the call: over the bus where they are processor memory.
+            use crate::census as c;
+            match b.on_card() {
+                Some(false) => c::hit(&c::INDIRECT_ARGS_PC),
+                None => c::hit(&c::INDIRECT_ARGS_TILED),
+                Some(true) => {}
+            }
+            if let Some((cr, _)) = count_res {
+                if cr.buffer().and_then(|x| x.on_card()) == Some(false) {
+                    c::hit(&c::INDIRECT_COUNT_PC);
+                }
+                c::hit(&c::INDIRECT_COUNTED);
+            }
         }
         if crate::passdump::armed() {
             let width = unsafe { arguments.GetDesc() }.Width;

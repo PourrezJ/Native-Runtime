@@ -629,6 +629,11 @@ impl Buffer {
         self.gpu
     }
 
+    /// Whether its memory is the card's own (None: a reserved buffer, its tiles anywhere).
+    pub(crate) fn on_card(&self) -> Option<bool> {
+        self.memory.as_ref().map(|m| m.card.type_is(m.ty).0)
+    }
+
     /// The Vulkan buffer, for what records commands on it.
     #[cfg_attr(not(test), allow(dead_code))]
     /// See `made`: a descriptor of the buffer is settled to it (`vk::Card::settle_addresses_to`).
@@ -941,6 +946,18 @@ impl Texture {
         }
         let image = unsafe { card.device.create_image(&create, None) }.map_err(|e| failed(format!("vk: a picture: {e:?}")))?;
         vk::census::made(vk::census::Kind::Image, 1);
+        if usage.contains(U::COLOR_ATTACHMENT) {
+            // Diag (`ONYX_CARD_CENSUS`): colour targets the driver may not compress (Mesa's RADV
+            // keeps no colour compression for a picture of many formats with no list of them).
+            use crate::census as c;
+            c::hit(&c::TARGETS);
+            if mutable && (info.typeless && !r64 || card.facts().api_version < raw::API_VERSION_1_2) {
+                c::hit(&c::TARGETS_NO_LIST);
+            }
+            if usage.contains(U::STORAGE) {
+                c::hit(&c::TARGETS_STORAGE);
+            }
+        }
         if sparse {
             // A sparse picture is a card address range of its own, made now.
             card.address_made();
