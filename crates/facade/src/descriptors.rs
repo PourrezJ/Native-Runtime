@@ -334,6 +334,7 @@ pub(crate) fn copy(count: u32, to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_
             let slot = unsafe { &*(to.ptr as *const Slot).add(i) };
             if let Some(d) = dst.made(d0 + i).get() {
                 if let Some(_held) = alive(slot) {
+                    set.settle_for(slot);
                     if set.write_made(d0 as u32 + i as u32, d, crate::views::WRITTEN_KEPT) {
                         show(slot, dst.base, (d0 + i) as u32);
                     }
@@ -490,7 +491,7 @@ pub(crate) fn census(faults: &[u64]) -> Vec<String> {
                     _ => None,
                 };
                 let gone = view.and_then(crate::views::destroyed_at).map_or(String::new(), |t| format!(", its view destroyed {} ms ago", now.saturating_sub(t)));
-                format!("heap {base:#x} slot {i}: {d:?} written {} ms ago ({}){gone}; the record: kind {} resource {} ({})", now.saturating_sub(w >> 8), how(w), rec.kind, rec.resource(), if rec.resource() == 0 { "none" } else if resources().read().unwrap_or_else(|e| e.into_inner()).contains_key(&rec.resource()) { "live" } else { "gone" })
+                format!("heap {base:#x} slot {i}: {d:?} written {} ms ago (run ms {}, {}){gone}; the record: kind {} resource {} ({})", now.saturating_sub(w >> 8), w >> 8, how(w), rec.kind, rec.resource(), if rec.resource() == 0 { "none" } else if resources().read().unwrap_or_else(|e| e.into_inner()).contains_key(&rec.resource()) { "live" } else { "gone" })
             };
             match range(&d) {
                 None => {

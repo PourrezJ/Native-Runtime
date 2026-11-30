@@ -19,6 +19,45 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 mod draws;
+
+/// An allocator's upload memory, used the same way between Resets, stays the same: an ask larger
+/// than a block (a copy's way between pictures) once each time does not make every later ask
+/// take a new block (it did: a new block went after the last, past the blocks still free); and
+/// an allocator keeps what its lists use, not the most they ever used (the game's allocators
+/// grew by gigabytes in minutes until the card refused a submission).
+#[test]
+fn an_allocators_upload_memory_used_alike_between_resets_does_not_grow() {
+    let _dev = device();
+    let a = crate::work::Allocator::new().unwrap();
+    // Each round: 9000 small asks (root constants) with one large ask among them, at one of a
+    // few places, as a frame's lists vary.
+    let round = |a: &crate::work::Allocator, at: usize| {
+        for i in 0..9000 {
+            if i == at {
+                a.space(3 << 20).unwrap();
+            }
+            a.upload(&[7u8; 80]).unwrap();
+        }
+        a.reset().unwrap();
+    };
+    let places = [1000, 4000, 7000, 2500];
+    for at in places {
+        round(&a, at);
+    }
+    let settled = a.upload_bytes();
+    for k in 0..40 {
+        round(&a, places[k % places.len()]);
+    }
+    assert!(a.upload_bytes() <= settled, "the blocks after one round of each kind suffice for every later round ({} bytes, {settled} before)", a.upload_bytes());
+    // Rounds of small asks only: the large blocks, and the blocks no round uses, go.
+    for _ in 0..12 {
+        for _ in 0..9000 {
+            a.upload(&[7u8; 80]).unwrap();
+        }
+        a.reset().unwrap();
+    }
+    assert!(a.upload_bytes() <= 3 << 20, "an allocator keeps what its lists use: {} bytes for 9000 asks of 256", a.upload_bytes());
+}
 mod graphics;
 mod state;
 

@@ -501,6 +501,21 @@ impl List {
             if !same_root(&r.bound.graphics.root, p) {
                 return Err("the graphics root signature set is not the pipeline's".into());
             }
+            // Breadcrumbs with the arguments' copies: an indirect draw's record copied before
+            // its scope is begun (the scope begun before is ended: its targets are loaded again).
+            let args = match call {
+                Draw::Indirect { kind, buffer, offset, max, stride, count } => Some(crate::crumbs::Args { buffer, offset, kind, max, stride, count }),
+                _ => None,
+            };
+            let reserved = match &args {
+                Some(a) if crate::crumbs::copying() => {
+                    end_rendering(card, &mut r);
+                    let n = crate::crumbs::reserve(card);
+                    crate::crumbs::copy_args(card, r.cb, n, a);
+                    n
+                }
+                _ => 0,
+            };
             ensure_rendering(card, &mut r)?;
             fits(card, r.applied.scope.as_ref().expect("begun"), p).map_err(|e| format!("the pipeline does not fit the targets: {e}"))?;
             unsafe {
@@ -515,11 +530,7 @@ impl List {
                 eprintln!("facade: draw {:?} with {:?}: area {:?}; pipeline colours {:?} depth {:?} samples {}; targets {:?} depth {:?}; viewports {:?}; scissors {:?}; topology {:?}; args {:?}", call_name(&call), pipeline.0.name(), s.area, p.colours, p.depth, p.samples, s.colours, s.depth_format, b.viewports.iter().map(|v| (v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth)).collect::<Vec<_>>(), b.scissors.iter().map(|r| (r.left, r.top, r.right, r.bottom)).collect::<Vec<_>>(), b.topology.map(|t| t.0), b.graphics.args);
             }
             let (d, cb) = (&card.device, r.cb);
-            let args_at = match call {
-                Draw::Indirect { buffer, offset, .. } => Some((buffer, offset)),
-                _ => None,
-            };
-            let crumb = crate::crumbs::begin(card, cb, args_at, || format!("{} with {:?}: root args {:?}", call_name(&call), pipeline.0.name(), r.bound.graphics.args));
+            let crumb = crate::crumbs::begin(card, cb, reserved, args, || format!("{} with {:?}: root args {:?}", call_name(&call), pipeline.0.name(), r.bound.graphics.args));
             unsafe {
                 match call {
                     Draw::Plain { vertices, instances, first_vertex, first_instance } => d.cmd_draw(cb, vertices, instances, first_vertex, first_instance),
@@ -549,7 +560,7 @@ impl List {
 
     /// A dispatch (`indirect`: Vulkan's indirect dispatch at that buffer and offset), outside
     /// any rendering scope.
-    pub(crate) fn dispatch(&self, groups: [u32; 3], indirect: Option<(raw::Buffer, u64)>) {
+    pub(crate) fn dispatch(&self, groups: [u32; 3], indirect: Option<crate::crumbs::Args>) {
         let mut r = locked(&self.state);
         if !r.open {
             return;
@@ -566,17 +577,22 @@ impl List {
                 return Err("the compute root signature set is not the pipeline's".into());
             }
             unsafe { bind(card, &mut r, true, p) }?;
-            let crumb = crate::crumbs::begin(card, r.cb, indirect, || match indirect {
+            let reserved = match &indirect {
+                Some(a) if crate::crumbs::copying() => {
+                    let n = crate::crumbs::reserve(card);
+                    crate::crumbs::copy_args(card, r.cb, n, a);
+                    n
+                }
+                _ => 0,
+            };
+            let crumb = crate::crumbs::begin(card, r.cb, reserved, indirect, || match indirect {
                 None => format!("dispatch {groups:?} with {:?}: root args {:?}", pipeline.0.name(), r.bound.compute.args),
-                Some((b, o)) => format!("indirect dispatch (arguments {b:?} at {o:#x}) with {:?}: root args {:?}", pipeline.0.name(), r.bound.compute.args),
+                Some(_) => format!("indirect dispatch with {:?}: root args {:?}", pipeline.0.name(), r.bound.compute.args),
             });
-            if let Some(at) = indirect {
-                crate::crumbs::copy_args(card, r.cb, crumb, at);
-            }
             unsafe {
                 match indirect {
                     None => card.device.cmd_dispatch(r.cb, groups[0], groups[1], groups[2]),
-                    Some((b, o)) => card.device.cmd_dispatch_indirect(r.cb, b, o),
+                    Some(a) => card.device.cmd_dispatch_indirect(r.cb, a.buffer, a.offset),
                 }
             }
             crate::crumbs::end(card, r.cb, crumb);
@@ -625,7 +641,7 @@ impl List {
                     return left_out("an ExecuteIndirect", "dispatches with a count buffer: Vulkan has no indirect dispatch with a count (NOT YET WRITTEN)".into());
                 }
                 for i in 0..max as u64 {
-                    self.dispatch([0; 3], Some((b.raw(), offset + i * signature.stride as u64)));
+                    self.dispatch([0; 3], Some(crate::crumbs::Args { buffer: b.raw(), offset: offset + i * signature.stride as u64, kind: 2, max, stride: signature.stride, count: None }));
                 }
             }
             t => left_out("an ExecuteIndirect", format!("a command signature of argument type {t}: NOT YET WRITTEN over Vulkan")),

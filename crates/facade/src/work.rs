@@ -368,7 +368,7 @@ impl Engine {
                 Some((f, at)) => format!("{why}; the card says: {f}{}", at.iter().flat_map(|a| vk::bindings::readings(*a)).map(|(how, a)| format!("; of our buffers, read {how}: {}", crate::card::holder_of(a | if a >> 47 & 1 == 1 { 0xffff << 48 } else { 0 }))).collect::<String>()),
                 None => format!("{why}; the card says nothing of why (no VK_EXT_device_fault)"),
             };
-            eprintln!("facade: the card takes no more work: {why}");
+            eprintln!("facade: at run ms {}, the card takes no more work: {why}", crate::views::run_ms());
             eprintln!("facade: at the loss, {}", crate::descriptors::stale_said());
             if crate::views::slot_log_on() {
                 for line in crate::descriptors::census(fault.as_ref().map_or(&[][..], |f| &f.1[..])) {
@@ -416,6 +416,7 @@ impl Engine {
     /// One of `submit` (binary semaphores) and `submit_timeline` (timeline ones): not both.
     fn submit_any(&self, lists: &[raw::CommandBuffer], wait: &[(raw::Semaphore, raw::PipelineStageFlags)], signal: &[raw::Semaphore], tw: &[(raw::Semaphore, u64)], ts: &[(raw::Semaphore, u64)], fence: raw::Fence) {
         crate::passdump::submitted(lists);
+        crate::crumbs::submitted(lists);
         let timeline = !tw.is_empty() || !ts.is_empty();
         let mut firsts = locked(&self.firsts);
         if firsts.is_empty() {
@@ -925,7 +926,10 @@ static EARLY_RESETS: AtomicU64 = AtomicU64::new(0);
 
 /// Memory the processor writes and the card reads, given out in order and all taken back at
 /// the allocator's Reset: blocks of `CHUNK` bytes (or one as large as a bigger ask), each a
-/// buffer mapped for its life.
+/// buffer mapped for its life. A block larger than `CHUNK` lives until the next Reset, and a
+/// block of `CHUNK` until `IDLE` Resets in a row have not used it: an allocator keeps what its
+/// lists use, not the most they ever used (the game's nine hundred allocators each kept a depth
+/// copy's block of megabytes, until the card's memory for the processor's side ran out).
 #[derive(Default)]
 struct Upload {
     chunks: Vec<Chunk>,
@@ -940,10 +944,25 @@ struct Chunk {
     ty: u32,
     size: u64,
     at: *mut u8,
+    /// Given out from since the last Reset.
+    used: bool,
+    /// Resets in a row it was not given out from.
+    idle: u32,
+    /// Made for an ask larger than `CHUNK`.
+    large: bool,
 }
+
+/// Resets in a row after which a block of `CHUNK` no list used is let go.
+const IDLE: u32 = 8;
 unsafe impl Send for Chunk {}
 
 const CHUNK: u64 = 1 << 20;
+/// Command allocator resets.
+pub(crate) static RESETS: AtomicU64 = AtomicU64::new(0);
+/// Command allocators alive now.
+pub(crate) static ALLOCATORS: AtomicU64 = AtomicU64::new(0);
+/// The bytes of command allocators' upload blocks alive now.
+pub(crate) static UPLOAD_CHUNKS: AtomicU64 = AtomicU64::new(0);
 /// The line each piece of upload memory starts on (Vulkan's offsets of uniform buffers are on
 /// at most 256 bytes' line).
 const UPLOAD_LINE: u64 = 256;
@@ -952,6 +971,7 @@ impl Allocator {
     pub(crate) fn new() -> Result<Allocator> {
         let card = engine()?.card.clone();
         let pool = unsafe { card.device.create_command_pool(&raw::CommandPoolCreateInfo::default().queue_family_index(card.family), None) }.map_err(|e| crate::card::failed(format!("vk: a command pool: {e:?}")))?;
+        ALLOCATORS.fetch_add(1, Ordering::Relaxed);
         Ok(Allocator { card, pool: Mutex::new(Pool { pool, free: Vec::new(), used: Vec::new(), recording: 0 }), upload: Mutex::new(Upload::default()), tickets: Default::default(), held: Default::default() })
     }
 
@@ -976,15 +996,21 @@ impl Allocator {
                 if at + need <= size {
                     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(at as usize), bytes.len()) };
                     u.used = at + need;
+                    let c = u.current;
+                    u.chunks[c].used = true;
                     return Ok((buffer, at));
                 }
-                if u.current + 1 < u.chunks.len() && u.chunks[u.current + 1].size >= need {
-                    u.current += 1;
+                // The next block after this one that holds the ask (smaller ones are passed over
+                // until the Reset).
+                if let Some(j) = (u.current + 1..u.chunks.len()).find(|&j| u.chunks[j].size >= need) {
+                    u.current = j;
                     u.used = 0;
                     continue;
                 }
             }
-            // A new block, after the last.
+            // A new block, right after the one in use: the blocks after it are still given out
+            // in order after it, so a large ask never leaves them behind until the Reset (which
+            // made every cycle with one add blocks without end).
             let size = need.max(CHUNK).next_multiple_of(UPLOAD_LINE);
             let card = &self.card;
             let ty = card.memory_type_for(vk::Place::System).ok_or_else(|| Error::new(E_FAIL, "the card has no memory the processor writes"))?;
@@ -1007,9 +1033,10 @@ impl Allocator {
                     return Err(crate::card::failed(e));
                 }
             };
-            let end = u.chunks.len();
-            u.chunks.push(Chunk { buffer, memory, ty, size: needs.size, at });
-            u.current = end;
+            let next = if u.chunks.is_empty() { 0 } else { (u.current + 1).min(u.chunks.len()) };
+            u.chunks.insert(next, Chunk { buffer, memory, ty, size: needs.size, at, used: false, idle: 0, large: need > CHUNK });
+            UPLOAD_CHUNKS.fetch_add(needs.size, Ordering::Relaxed);
+            u.current = next;
             u.used = 0;
         }
     }
@@ -1025,6 +1052,7 @@ impl Allocator {
             return Err(Error::new(E_FAIL, "ID3D12CommandAllocator::Reset: a command list is recording with this allocator"));
         }
         self.settle("ID3D12CommandAllocator::Reset");
+        RESETS.fetch_add(1, Ordering::Relaxed);
         // The card is done with every list of it: what they named may go.
         let held = std::mem::take(&mut *locked(&self.held));
         drop(held);
@@ -1033,7 +1061,30 @@ impl Allocator {
         p.free.extend(used);
         let mut u = locked(&self.upload);
         (u.current, u.used) = (0, 0);
+        // The card is done with them (`settle` above): blocks larger than `CHUNK`, and those
+        // idle for `IDLE` Resets, let go.
+        let card = &self.card;
+        u.chunks.retain_mut(|c| {
+            c.idle = if c.used { 0 } else { c.idle + 1 };
+            c.used = false;
+            let keep = !c.large && c.idle < IDLE;
+            if !keep {
+                unsafe {
+                    card.unmap(c.memory);
+                    card.device.destroy_buffer(c.buffer, None);
+                    card.free(c.memory, c.ty, c.size);
+                }
+                UPLOAD_CHUNKS.fetch_sub(c.size, Ordering::Relaxed);
+            }
+            keep
+        });
         Ok(())
+    }
+
+    /// The bytes of its upload blocks (a test's look).
+    #[cfg(test)]
+    pub(crate) fn upload_bytes(&self) -> u64 {
+        locked(&self.upload).chunks.iter().map(|c| c.size).sum()
     }
 
     /// A command buffer of the pool, begun.
@@ -1081,6 +1132,7 @@ pub(crate) fn early_resets() -> u64 {
 
 impl Drop for Allocator {
     fn drop(&mut self) {
+        ALLOCATORS.fetch_sub(1, Ordering::Relaxed);
         self.settle("an allocator let go");
         let p = self.pool.get_mut().unwrap_or_else(|e| e.into_inner());
         unsafe { self.card.device.destroy_command_pool(p.pool, None) };
@@ -1090,6 +1142,7 @@ impl Drop for Allocator {
                 self.card.device.destroy_buffer(c.buffer, None);
                 self.card.free(c.memory, c.ty, c.size);
             }
+            UPLOAD_CHUNKS.fetch_sub(c.size, Ordering::Relaxed);
         }
     }
 }
@@ -1427,7 +1480,7 @@ impl List {
         if r.open {
             draw::end_rendering(&self.card, &mut r);
             // (Breadcrumbs: copies, clears, barriers and queries are calls the card runs too.)
-            let crumb = crate::crumbs::begin(&self.card, r.cb, None, || format!("recorded at {}:{}", at.file(), at.line()));
+            let crumb = crate::crumbs::begin(&self.card, r.cb, 0, None, || format!("recorded at {}:{}", at.file(), at.line()));
             record(&self.card, r.cb);
             crate::crumbs::end(&self.card, r.cb, crumb);
         }

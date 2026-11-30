@@ -113,10 +113,18 @@ pub(crate) struct HeapMemory {
     /// memory is freed (the field is dropped after `drop` has freed it).
     #[allow(dead_code)]
     lease: Option<win::memory::Lease>,
+    /// The card's count of address ranges made when this memory had its own
+    /// (`vk::Card::addresses_made`): a descriptor of what is in it waits for that range to be in
+    /// the card's address map (`vk::Card::settle_addresses_to`).
+    made: u64,
 }
 
 /// Bytes of processor memory pinned for the card now (given as dma-bufs and not yet freed).
 static PINNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The bytes of heaps of ours in processor memory (upload, read-back and custom heaps, and the
+/// resources made with one of their own) alive now.
+pub(crate) static SYSTEM_HEAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The bytes of processor memory the card holds pinned now.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -133,7 +141,10 @@ impl HeapMemory {
         // On the line a placed mapping sits on (and the page's), so the whole of it can be mapped at an address.
         let size = bytes.next_multiple_of(card.placed_alignment().unwrap_or(1).max(0x1000));
         let memory = card.allocate_type(ty, size).map_err(failed)?;
-        let heap = HeapMemory { card: card.clone(), memory, ty, size, origin: Origin::Made { visible: place != vk::Place::Card && card.type_is(ty).1 }, mapped: Mutex::new(Mapped::No), import: vk::Import::No, lease: None };
+        let heap = HeapMemory { card: card.clone(), memory, ty, size, origin: Origin::Made { visible: place != vk::Place::Card && card.type_is(ty).1 }, mapped: Mutex::new(Mapped::No), import: vk::Import::No, lease: None, made: card.addresses_made() };
+        if !card.type_is(ty).0 {
+            SYSTEM_HEAPS.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+        }
         if zeroed {
             card.zero(memory, size).map_err(failed)?;
         }
@@ -163,7 +174,7 @@ impl HeapMemory {
         } else {
             return Err(Error::new(DXGI_ERROR_UNSUPPORTED, format!("{} takes no processor memory as a heap (neither VK_EXT_external_memory_dma_buf nor VK_EXT_external_memory_host)", card.name())));
         };
-        Ok(Arc::new(HeapMemory { card: card.clone(), memory, ty, size, origin, mapped: Mutex::new(Mapped::No), import, lease: Some(lease) }))
+        Ok(Arc::new(HeapMemory { card: card.clone(), memory, ty, size, origin, mapped: Mutex::new(Mapped::No), import, lease: Some(lease), made: card.addresses_made() }))
     }
 
     /// The allocation of this process that starts at `at` (one of `win`'s: VirtualAlloc's, or a
@@ -252,6 +263,9 @@ impl Drop for HeapMemory {
             Mapped::No => {}
         }
         unsafe { self.card.free(self.memory, self.ty, self.size) };
+        if self.import == vk::Import::No && !self.card.type_is(self.ty).0 {
+            SYSTEM_HEAPS.fetch_sub(self.size, std::sync::atomic::Ordering::Relaxed);
+        }
         if self.import == vk::Import::DmaBuf {
             PINNED.fetch_sub(self.size, std::sync::atomic::Ordering::Relaxed);
         }
@@ -272,6 +286,9 @@ pub(crate) struct Buffer {
     /// The address the card reads the buffer at (VK_KHR_buffer_device_address); 0: the card gives none.
     gpu: u64,
     sparse: Option<Sparse>,
+    /// The count of card address ranges made when the range it is in was made: its memory's,
+    /// or its own for a reserved buffer (`HeapMemory::made`).
+    made: u64,
 }
 
 /// A reserved resource's tiles: where each is (`crate::tiles`), what memory its tiles may be
@@ -557,7 +574,7 @@ impl Buffer {
             addresses().write().unwrap_or_else(|e| e.into_inner()).entry(gpu).or_default().push((gpu + width, buffer, Arc::downgrade(memory), offset));
             made_by(buffer, width);
         }
-        Ok(Buffer { card: card.clone(), memory: Some(memory.clone()), offset, buffer, gpu, sparse: None })
+        Ok(Buffer { card: card.clone(), memory: Some(memory.clone()), offset, buffer, gpu, sparse: None, made: memory.made })
     }
 
     /// A reserved buffer of `width` bytes: no memory until its tiles are mapped
@@ -579,7 +596,7 @@ impl Buffer {
         if gpu != 0 {
             addresses().write().unwrap_or_else(|e| e.into_inner()).entry(gpu).or_default().push((gpu + width, buffer, std::sync::Weak::new(), 0));
         }
-        Ok(Buffer { card: card.clone(), memory: None, offset: 0, buffer, gpu, sparse: Some(sparse) })
+        Ok(Buffer { card: card.clone(), memory: None, offset: 0, buffer, gpu, sparse: Some(sparse), made: card.addresses_made() })
     }
 
     /// A reserved buffer's tiles (None: a buffer in a heap).
@@ -608,6 +625,11 @@ impl Buffer {
 
     /// The Vulkan buffer, for what records commands on it.
     #[cfg_attr(not(test), allow(dead_code))]
+    /// See `made`: a descriptor of the buffer is settled to it (`vk::Card::settle_addresses_to`).
+    pub(crate) fn address_made(&self) -> u64 {
+        self.made
+    }
+
     pub(crate) fn raw(&self) -> raw::Buffer {
         self.buffer
     }
@@ -792,6 +814,9 @@ pub(crate) struct Texture {
     /// The number of the submission that takes it from Vulkan's undefined layout to its first
     /// one (`work::Engine`); 0 until that is recorded, u64::MAX when there is none to make.
     started: std::sync::atomic::AtomicU64,
+    /// The count of card address ranges made when the range it is in was made: its memory's,
+    /// or its own for a reserved texture (`HeapMemory::made`).
+    made: u64,
     /// Its views may be of another format than its own (Vulkan's mutable format).
     mutable: bool,
     /// It may be viewed as R64_UINT (a 64-bit integer picture programs write: `picture`).
@@ -908,6 +933,10 @@ impl Texture {
             create = create.push_next(&mut list);
         }
         let image = unsafe { card.device.create_image(&create, None) }.map_err(|e| failed(format!("vk: a picture: {e:?}")))?;
+        if sparse {
+            // A sparse picture is a card address range of its own, made now.
+            card.address_made();
+        }
         Ok((image, format, mutable, r64))
     }
 
@@ -958,7 +987,7 @@ impl Texture {
             return Err(e);
         }
         placed_check(memory, offset, needs.size, image, desc);
-        Ok(Texture { card: card.clone(), memory: Some(memory.clone()), sparse: None, image, format, aspects: crate::formats::aspects(format), desc: crate::formats::resolved(desc), started: std::sync::atomic::AtomicU64::new(0), mutable, r64 })
+        Ok(Texture { card: card.clone(), memory: Some(memory.clone()), sparse: None, image, format, aspects: crate::formats::aspects(format), desc: crate::formats::resolved(desc), started: std::sync::atomic::AtomicU64::new(0), mutable, r64, made: memory.made })
     }
 
     /// A reserved texture: a sparse picture with no memory until its tiles are mapped
@@ -1007,7 +1036,7 @@ impl Texture {
                 return Err(e);
             }
         };
-        Ok(Texture { card: card.clone(), memory: None, sparse: Some(sparse), image, format, aspects, desc: d, started: std::sync::atomic::AtomicU64::new(0), mutable, r64 })
+        Ok(Texture { card: card.clone(), memory: None, sparse: Some(sparse), image, format, aspects, desc: d, started: std::sync::atomic::AtomicU64::new(0), mutable, r64, made: card.addresses_made() })
     }
 
     /// A reserved texture's tiles (None: a texture in a heap).
@@ -1023,6 +1052,11 @@ impl Texture {
         let needs = unsafe { card.device.get_image_memory_requirements(probe) };
         unsafe { card.device.destroy_image(probe, None) };
         Self::placed(&HeapMemory::made(card, place, needs.size, false)?, 0, desc, castable)
+    }
+
+    /// See `made`: a descriptor of the texture is settled to it (`vk::Card::settle_addresses_to`).
+    pub(crate) fn address_made(&self) -> u64 {
+        self.made
     }
 
     pub(crate) fn image(&self) -> raw::Image {

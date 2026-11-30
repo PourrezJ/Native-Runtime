@@ -80,7 +80,16 @@ impl Tally {
                         let nulled = crate::descriptors::MADE_NULL_AT_RELEASE.load(std::sync::atomic::Ordering::Relaxed);
                         let waits = crate::work::WAITS_ON_CARD.load(std::sync::atomic::Ordering::Relaxed);
                         let empty = EMPTY_MADE_NULL.load(std::sync::atomic::Ordering::Relaxed);
-                        eprintln!("facade: pipelines made {}, refused {}; draws and dispatches recorded {}, left out {}; heap descriptors written {}, not made {}; resources let go while the card had work given before (kept until it was done) {kept}; shown slots of resources that went made null {nulled}; empty records given the null descriptor {empty}; queue waits on the card {waits}", now[0], now[1], now[2], now[3], now[4], now[5]);
+                        let r = std::sync::atomic::Ordering::Relaxed;
+                        let (settles, settle_us, settle_max) = (vk::SETTLES.load(r), vk::SETTLE_US.load(r), vk::SETTLE_MAX_US.load(r));
+                        // The card's memory as the driver counts it (MiB used of the budget), its own and the processor's.
+                        let memory = shared().ok().map_or(String::new(), |s| {
+                            let h = s.card.budget();
+                            let of = |local: bool, f: fn(&vk::HeapUse) -> u64| h.iter().filter(|x| x.device_local == local).map(f).sum::<u64>() >> 20;
+                            let (ours_local, ours_other) = s.card.allocated();
+                            format!("; card memory used {} of {} MiB, processor memory given {} of {} MiB (of which allocated or imported by us: {} and {} MiB; pinned processor memory {} MiB, processor-memory heaps {} MiB, allocators' upload blocks {} MiB, allocators {}, their resets {})", of(true, |x| x.usage), of(true, |x| x.budget), of(false, |x| x.usage), of(false, |x| x.budget), ours_local >> 20, ours_other >> 20, crate::card::pinned_bytes() >> 20, crate::card::SYSTEM_HEAPS.load(r) >> 20, crate::work::UPLOAD_CHUNKS.load(r) >> 20, crate::work::ALLOCATORS.load(r), crate::work::RESETS.load(r))
+                        });
+                        eprintln!("facade: pipelines made {}, refused {}; draws and dispatches recorded {}, left out {}; heap descriptors written {}, not made {}; resources let go while the card had work given before (kept until it was done) {kept}; shown slots of resources that went made null {nulled}; empty records given the null descriptor {empty}; queue waits on the card {waits}; address map settles before a heap write {settles} ({settle_us} us in all, the longest {settle_max} us){memory}", now[0], now[1], now[2], now[3], now[4], now[5]);
                         last = now;
                     }
                 }
@@ -141,6 +150,8 @@ pub(crate) fn shared() -> Result<&'static Shared, String> {
         if !lacks.is_empty() {
             return Err(format!("{} has no {}: no program can be given a descriptor heap", card.name(), lacks.join(", no ")));
         }
+        // The diagnostics' clock starts with the heaps (`run_ms`).
+        let _ = run_ms();
         let (most_views, most_samplers) = crate::features::visible_heap_sizes(&card);
         let views = set_layout(&card, Some(&PICTURE_KINDS), most_views)?;
         let view_buffers = set_layout(&card, Some(&BUFFER_KINDS), most_views)?;
@@ -311,6 +322,25 @@ impl HeapSet {
         }
     }
 
+    /// Before a descriptor of `slot`'s resource is written into a shader-visible slot: the card
+    /// address range the resource is in (a reserved resource's own, its memory's) in the card's
+    /// address map. Work already given to the card may read the slot (the game writes slots the
+    /// frame on the card reads, as the console allows), and a range is put in the map on the
+    /// card's own time, after work given before it was made has begun: such work reading the
+    /// range before then faults, and on the Radeon its waves never return (the queue is reset
+    /// two seconds later and the device is lost).
+    pub(crate) fn settle_for(&self, slot: &Slot) {
+        let card = &self.card;
+        if card.addresses_settled() {
+            return;
+        }
+        let Some(r) = crate::descriptors::resource(slot.resource()) else { return };
+        let made = r.texture().map(|t| t.address_made()).or_else(|| r.buffer().map(|b| b.address_made())).unwrap_or(0);
+        if let Err(e) = card.settle_addresses_to(made) {
+            once("a heap write's settle of the card's address map", || e);
+        }
+    }
+
     /// Slot `index` given `slot`'s record, as the program will read it (`descriptor`): the
     /// descriptor written, which the record's heap keeps (`crate::descriptors::Made`). A
     /// record that makes no descriptor (an empty slot, a kind of view not written, a view
@@ -320,7 +350,10 @@ impl HeapSet {
             return None;
         }
         let d = match descriptor(slot) {
-            Ok(Some(d)) => d,
+            Ok(Some(d)) => {
+                self.settle_for(slot);
+                d
+            }
             // An empty record (zero bytes: the console's null descriptor) or one that makes no
             // descriptor: the slot reads zeros through any kind, never what it held before.
             Ok(None) => {

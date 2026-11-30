@@ -91,6 +91,41 @@ pub struct Card {
     /// A timeline semaphore that orders sparse binds among the queue's submissions
     /// (`bind_sparse`), and its last value; None without timeline semaphores or sparse binding.
     order: Option<(vk::Semaphore, std::sync::Mutex<u64>)>,
+    /// A queue of its own, on another family where the card has one, whose tiny submission
+    /// waits until the card's address map holds every range made before it (`settle_addresses`).
+    settle: Option<Settle>,
+    /// Card address ranges made (memory given an address, sparse resources made), and how many
+    /// of them the address map is known to hold (`settle_addresses`).
+    made: AtomicU64,
+    settled: AtomicU64,
+}
+
+/// Settles waited for (`Card::settle_addresses_to`, before a descriptor of a range made since is
+/// written), the microseconds the waits took in all, and the longest.
+pub static SETTLES: AtomicU64 = AtomicU64::new(0);
+pub static SETTLE_US: AtomicU64 = AtomicU64::new(0);
+pub static SETTLE_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+/// `Card::settle`'s queue, its one command buffer (a fill of four bytes of its own buffer, made
+/// for submissions that overlap), and a timeline semaphore each submission raises to its number;
+/// behind the lock, the settles submitted: (number, the count of ranges made when it was
+/// submitted), the oldest first, those known done let go.
+struct Settle {
+    queue: vk::Queue,
+    pool: vk::CommandPool,
+    cb: vk::CommandBuffer,
+    timeline: vk::Semaphore,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    lock: std::sync::Mutex<SettleState>,
+}
+
+#[derive(Default)]
+struct SettleState {
+    /// The last settle's number (0: none yet).
+    last: u64,
+    /// Settles submitted and not known done: (number, ranges made when submitted).
+    pending: std::collections::VecDeque<(u64, u64)>,
 }
 
 /// What the device was made with, for draws and dispatches: each is on only where the card
@@ -618,7 +653,14 @@ impl Card {
         let mut on_m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
         let mut on_fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
         let mut on_report = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default().report_address_binding(true);
-        let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0])];
+        // The settle queue (`settle_addresses`): a compute family's queue, or a second queue of the
+        // one family, where the card has one.
+        let settle_at = families.iter().enumerate().position(|(k, f)| k as u32 != family && f.queue_flags.contains(vk::QueueFlags::COMPUTE) && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS)).map(|k| (k as u32, 0u32)).or((families[family as usize].queue_count > 1).then_some((family, 1)));
+        let priorities = [1.0f32; 2];
+        let mut queues = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities[..if settle_at == Some((family, 1)) { 2 } else { 1 }])];
+        if let Some((f, k)) = settle_at.filter(|&(f, _)| f != family) {
+            queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&priorities[..k as usize + 1]));
+        }
         let features = core;
         let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&features);
         let mut enabled = Enabled { depth_bounds: on(core.depth_bounds), draw_indirect_count: on(f12.draw_indirect_count), ..Enabled::default() };
@@ -756,7 +798,7 @@ impl Card {
         let fault = fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
         let marker = marker_named.then(|| ash::amd::buffer_marker::Device::new(&instance, &device));
         let limits = props.limits;
-        let mut card = Card { surface, swapchain, calibration, queue_lock: std::sync::Mutex::new(()), _entry: entry, instance, physical, device, queue, family, memory, name: cards[i].0.clone(), placed, placed_alignment, facts, host, dmabuf, budget, buffer_types: 0, in_use: Default::default(), enabled, push, mesh, fault, marker, messenger, limits, order: None };
+        let mut card = Card { surface, swapchain, calibration, queue_lock: std::sync::Mutex::new(()), _entry: entry, instance, physical, device, queue, family, memory, name: cards[i].0.clone(), placed, placed_alignment, facts, host, dmabuf, budget, buffer_types: 0, in_use: Default::default(), enabled, push, mesh, fault, marker, messenger, limits, order: None, settle: None, made: AtomicU64::new(0), settled: AtomicU64::new(0) };
         // Sparse binds are ordered by a timeline semaphore, where the card has both.
         if core.sparse_binding == vk::TRUE && f12.timeline_semaphore == vk::TRUE && families[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING) {
             let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
@@ -767,6 +809,13 @@ impl Card {
         let (probe, needs) = card.buffer(4096, Import::No)?;
         unsafe { card.device.destroy_buffer(probe, None) };
         card.buffer_types = needs.memory_type_bits;
+        // Diagnostic: ONYX_ADDRESS_SETTLE=0 makes no settle (the fault they prevent comes back).
+        let off = std::env::var("ONYX_ADDRESS_SETTLE").as_deref() == Ok("0");
+        match settle_at {
+            Some((f, k)) if !off => card.settle = Some(card.settle_made(f, k)?),
+            Some(_) => eprintln!("vk: ONYX_ADDRESS_SETTLE=0: no settles of the card's address map (work given before a range is made may fault reading it)"),
+            None => eprintln!("vk: {} has no second queue: no settles of the card's address map (work given before a range is made may fault reading it)", card.name),
+        }
         Ok(card)
     }
 
@@ -808,6 +857,120 @@ impl Card {
         }
     }
 
+    /// A diagnostic's watch of the card's fault report (VK_EXT_device_fault) for another thread:
+    /// None on a card without it. The watch must not outlive the device.
+    pub fn fault_watch(&self) -> Option<FaultWatch> {
+        self.fault.clone().map(FaultWatch)
+    }
+
+    fn settle_made(&self, family: u32, index: u32) -> Res<Settle> {
+        unsafe {
+            let d = &self.device;
+            let queue = d.get_device_queue(family, index);
+            let pool = said("the settle queue's pool", d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family), None))?;
+            let cb = said("the settle queue's list", d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)))?[0];
+            let (buffer, needs) = self.buffer(256, Import::No)?;
+            let ty = self.memory_type(needs.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("vk: no card memory for the settle queue's buffer")?;
+            let memory = self.allocate_type(ty, needs.size)?;
+            said("the settle queue's buffer", d.bind_buffer_memory(buffer, memory, 0))?;
+            said("the settle queue's list", d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE)))?;
+            d.cmd_fill_buffer(cb, buffer, 0, 4, 0);
+            said("the settle queue's list", d.end_command_buffer(cb))?;
+            let timeline = self.timeline(0)?;
+            Ok(Settle { queue, pool, cb, timeline, buffer, memory, lock: std::sync::Mutex::new(SettleState::default()) })
+        }
+    }
+
+    /// A card address range was made (memory given an address, a sparse resource made): work
+    /// already given to the card may not see it in the address map until it is settled
+    /// (`settle_addresses_to`). A settle is submitted now, not waited for, so that by the time a
+    /// descriptor of the range is written it is mostly done.
+    pub fn address_made(&self) {
+        self.made.fetch_add(1, Ordering::SeqCst);
+        if let Some(s) = &self.settle {
+            let mut st = s.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = self.settle_submitted(s, &mut st) {
+                eprintln!("vk: a settle of the card's address map not submitted: {e}");
+            }
+        }
+    }
+
+    /// How many card address ranges have been made (`address_made`): a range made by now is
+    /// settled by `settle_addresses_to` this number.
+    pub fn addresses_made(&self) -> u64 {
+        self.made.load(Ordering::SeqCst)
+    }
+
+    /// Whether every range made is in the card's address map.
+    pub fn addresses_settled(&self) -> bool {
+        self.settled.load(Ordering::SeqCst) >= self.made.load(Ordering::SeqCst)
+    }
+
+    /// A settle covering every range made by now: the last one submitted when it covers them,
+    /// else a new one. Its number.
+    fn settle_submitted(&self, s: &Settle, st: &mut SettleState) -> Res<u64> {
+        let made = self.made.load(Ordering::SeqCst);
+        if let Some(&(n, m)) = st.pending.back() {
+            if m >= made {
+                return Ok(n);
+            }
+        }
+        let n = st.last + 1;
+        let mut values = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(std::slice::from_ref(&n));
+        let sem = [s.timeline];
+        let batch = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&s.cb)).signal_semaphores(&sem).push_next(&mut values);
+        said("the settle submission", unsafe { self.device.queue_submit(s.queue, &[batch], vk::Fence::null()) })?;
+        st.last = n;
+        st.pending.push_back((n, made));
+        Ok(n)
+    }
+
+    /// Waits until the card's address map holds every range made at or before `made`
+    /// (`addresses_made`), so that work already given to the card reads them as it reads any
+    /// other: the driver puts a new range in the map on the card's own time, and only work given
+    /// after waits for it (on the Radeon a read of the range by earlier work before then faults
+    /// and its waves never return). A settle is a tiny submission on a queue of its own, which the
+    /// driver starts once the map holds every range made before it was submitted; the first
+    /// submitted since the range was made (`address_made` submits one) is waited for. Nothing
+    /// to do for ranges settled before; with no queue for it, nothing.
+    pub fn settle_addresses_to(&self, made: u64) -> Res<()> {
+        if self.settled.load(Ordering::SeqCst) >= made {
+            return Ok(());
+        }
+        let Some(s) = &self.settle else { return Ok(()) };
+        let t = std::time::Instant::now();
+        let (n, covers) = {
+            let mut st = s.lock.lock().unwrap_or_else(|e| e.into_inner());
+            match st.pending.iter().find(|p| p.1 >= made).copied() {
+                Some(p) => p,
+                None => {
+                    let n = self.settle_submitted(s, &mut st)?;
+                    (n, *st.pending.back().map(|p| &p.1).unwrap_or(&made))
+                }
+            }
+        };
+        let values = [n];
+        let sems = [s.timeline];
+        said("the settle wait", unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values), u64::MAX) })?;
+        self.settled.fetch_max(covers, Ordering::SeqCst);
+        {
+            let mut st = s.lock.lock().unwrap_or_else(|e| e.into_inner());
+            while st.pending.front().is_some_and(|p| p.0 <= n) {
+                st.pending.pop_front();
+            }
+        }
+        SETTLES.fetch_add(1, Ordering::Relaxed);
+        let us = t.elapsed().as_micros() as u64;
+        SETTLE_US.fetch_add(us, Ordering::Relaxed);
+        SETTLE_MAX_US.fetch_max(us, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// `settle_addresses_to` every range made by now.
+    pub fn settle_addresses(&self) -> Res<()> {
+        self.settle_addresses_to(self.made.load(Ordering::SeqCst))
+    }
+
     /// The line a placed mapping sits on; None when the card cannot place a mapping.
     pub fn placed_alignment(&self) -> Option<u64> {
         self.placed.as_ref().map(|_| self.placed_alignment.max(1))
@@ -821,7 +984,9 @@ impl Card {
     /// Memory of `size` bytes for `requirements`, with `flags`.
     pub fn allocate(&self, requirements: vk::MemoryRequirements, size: u64, flags: vk::MemoryPropertyFlags) -> Res<vk::DeviceMemory> {
         let ty = self.memory_type(requirements.memory_type_bits, flags).ok_or_else(|| format!("vk: no memory type with {flags:?} for this resource"))?;
-        said("memory", unsafe { self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(size.max(requirements.size)).memory_type_index(ty), None) })
+        let m = said("memory", unsafe { self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(size.max(requirements.size)).memory_type_index(ty), None) })?;
+        self.address_made();
+        Ok(m)
     }
 
     /// All of `memory` (`size` bytes) mapped at `at`, an address range the caller holds (reserved,
@@ -898,6 +1063,7 @@ impl Card {
             info = info.push_next(&mut addressed);
         }
         let m = said("memory", unsafe { self.device.allocate_memory(&info, None) })?;
+        self.address_made();
         self.in_use[self.memory.memory_types[ty as usize].heap_index as usize].fetch_add(size, Ordering::Relaxed);
         Ok(m)
     }
@@ -1014,6 +1180,7 @@ impl Card {
             info = info.push_next(&mut addressed);
         }
         let m = unsafe { self.device.allocate_memory(&info, None) }.map_err(|e| format!("vk: the card refused {size:#x} bytes of processor memory at {at:p}: {e:?}"))?;
+        self.address_made();
         self.in_use[self.memory.memory_types[ty as usize].heap_index as usize].fetch_add(size, Ordering::Relaxed);
         Ok((m, ty))
     }
@@ -1051,6 +1218,7 @@ impl Card {
         }
         match unsafe { self.device.allocate_memory(&info, None) } {
             Ok(m) => {
+                self.address_made();
                 self.in_use[self.memory.memory_types[ty as usize].heap_index as usize].fetch_add(size, Ordering::Relaxed);
                 Ok((m, ty))
             }
@@ -1074,6 +1242,20 @@ impl Card {
             return Err(format!("vk: {} imports no dma-buf (VK_KHR_external_memory_fd and VK_EXT_external_memory_dma_buf)", self.name));
         }
         self.import_dmabuf(udmabuf(memfd, offset, size)?, size)
+    }
+
+    /// The bytes allocated through `allocate_type` and the imports and not yet freed, in the
+    /// card's own heaps and in the others: (device-local, not).
+    pub fn allocated(&self) -> (u64, u64) {
+        let n = self.memory.memory_heap_count as usize;
+        (0..n).fold((0, 0), |(l, o), i| {
+            let b = self.in_use[i].load(Ordering::Relaxed);
+            if self.memory.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                (l + b, o)
+            } else {
+                (l, o + b)
+            }
+        })
     }
 
     /// Each heap's size, budget and use for this process: the driver's own figures
@@ -1168,6 +1350,7 @@ impl Card {
         }
         let info = vk::BufferCreateInfo::default().size(size).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
         let b = said("a sparse buffer", unsafe { self.device.create_buffer(&info, None) })?;
+        self.address_made();
         Ok((b, unsafe { self.device.get_buffer_memory_requirements(b) }))
     }
 
@@ -1392,6 +1575,12 @@ impl Drop for Card {
             if let Some((o, _)) = self.order.take() {
                 self.device.destroy_semaphore(o, None);
             }
+            if let Some(s) = self.settle.take() {
+                self.device.destroy_semaphore(s.timeline, None);
+                self.device.destroy_command_pool(s.pool, None);
+                self.device.destroy_buffer(s.buffer, None);
+                self.device.free_memory(s.memory, None);
+            }
             self.device.destroy_device(None);
             if let Some((utils, m)) = self.messenger.take() {
                 utils.destroy_debug_utils_messenger(m, None);
@@ -1437,3 +1626,34 @@ pub mod bindings;
 
 #[cfg(test)]
 mod tests;
+
+/// The card's fault report read from any thread (`Card::fault_watch`).
+#[derive(Clone)]
+pub struct FaultWatch(ash::ext::device_fault::Device);
+
+impl FaultWatch {
+    /// The addresses the card reports faults at, with their kinds (empty: none reported); None
+    /// when the report cannot be read.
+    pub fn addresses(&self) -> Option<Vec<(u64, vk::DeviceFaultAddressTypeEXT)>> {
+        unsafe {
+            let mut counts = vk::DeviceFaultCountsEXT::default();
+            let r = (self.0.fp().get_device_fault_info_ext)(self.0.device(), &mut counts, std::ptr::null_mut());
+            if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+                return None;
+            }
+            if counts.address_info_count == 0 {
+                return Some(Vec::new());
+            }
+            let mut addresses = vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+            let mut vendors = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+            counts.vendor_binary_size = 0;
+            let mut info = vk::DeviceFaultInfoEXT { p_address_infos: addresses.as_mut_ptr(), p_vendor_infos: vendors.as_mut_ptr(), ..Default::default() };
+            let r = (self.0.fp().get_device_fault_info_ext)(self.0.device(), &mut counts, &mut info);
+            if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+                return None;
+            }
+            addresses.truncate(counts.address_info_count as usize);
+            Some(addresses.iter().map(|a| (a.reported_address, a.address_type)).collect())
+        }
+    }
+}
