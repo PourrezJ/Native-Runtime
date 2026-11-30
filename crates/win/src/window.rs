@@ -649,6 +649,15 @@ unsafe fn create(ex_style: u32, class: ClassName, class_text: *const c_void, tit
         let c_title = std::ffi::CString::new(title.replace('\0', "")).unwrap_or_default();
         XStoreName(d, xid, c_title.as_ptr());
         XChangeProperty(d, xid, dpy.net_wm_name, dpy.utf8_string, 8, 0, c_title.as_bytes().as_ptr(), c_title.as_bytes().len() as c_int);
+        // ONYX_DESKTOP=<n>: the window is made on the window manager's n-th desktop (from 1)
+        // and takes no focus when shown, so a run does not come up over what the person at
+        // the screen is doing (EWMH: _NET_WM_DESKTOP, and a _NET_WM_USER_TIME of 0).
+        if let Some(n) = std::env::var("ONYX_DESKTOP").ok().and_then(|v| v.parse::<c_ulong>().ok()).filter(|n| *n >= 1) {
+            const XA_CARDINAL: c_ulong = 6;
+            let (desktop, never): ([c_ulong; 1], [c_ulong; 1]) = ([n - 1], [0]);
+            XChangeProperty(d, xid, XInternAtom(d, c"_NET_WM_DESKTOP".as_ptr(), 0), XA_CARDINAL, 32, 0, desktop.as_ptr() as *const u8, 1);
+            XChangeProperty(d, xid, XInternAtom(d, c"_NET_WM_USER_TIME".as_ptr(), 0), XA_CARDINAL, 32, 0, never.as_ptr() as *const u8, 1);
+        }
         // The close button asks us (a WM_CLOSE message) instead of cutting the connection.
         let mut protocols = [dpy.wm_delete];
         XSetWMProtocols(d, xid, protocols.as_mut_ptr(), 1);
