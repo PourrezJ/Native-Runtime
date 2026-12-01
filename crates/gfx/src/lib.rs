@@ -2160,7 +2160,7 @@ unsafe extern "win64" fn dev_create_cbv(this: *mut c_void, desc: *const (u64, u3
     }
     // exe: X-416. Constants in the graphics heap stay at the game's offsets in its one home (lane
     // B): shaders address that buffer by view offset, so no ring place of their own.
-    let Some(home) = mem::home_for(addr, mem::Access::Read) else {
+    let Some(home) = buffer_at(addr, bytes as u64, mem::Access::Read) else {
         host::log!("gfx: constant buffer at {addr:#x} ({bytes} bytes) has no home");
         host::stop!("gfx: a constant buffer at an address with no home (a null view)", return viewcache::srv(&dev, std::ptr::null_mut(), Some(&raw(0, 0)), h));
     };
@@ -3448,6 +3448,17 @@ fn zero_watch(game: usize, addr: u64, texture: bool) {
 }
 
 static ACROSS_LOGGED: AtomicU32 = AtomicU32::new(0);
+/// The buffer home of `bytes` bytes at game address `addr`: the home holding them all first (a
+/// smaller resource's home may sit at their start), else the buffer home at the address
+/// (`mem::buffer_home`). Never a texture's home: a buffer the game places where a texture's home
+/// lies (the texture still registered there, or released and its memory given to the buffer)
+/// lives in the memory under it, as a bind at that address reads it (`mem::gpu_at`). Every view
+/// gfx makes of a buffer at an address passes here (shader-resource, unordered-access and
+/// constant-buffer views, and the vertex buffers drawn by address).
+pub(crate) fn buffer_at(addr: u64, bytes: u64, access: mem::Access) -> Option<mem::GpuHome> {
+    mem::home_covering(addr, bytes.max(1), access).or_else(|| mem::buffer_home(addr, access)).filter(mem::GpuHome::is_buffer)
+}
+
 fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
     if VIEWS_AT_LOGGED.fetch_add(1, Relaxed) < 16 {
         host::log!("gfx: view at {addr:#x}: resource dim {} {}x{}x{} format {} flags {:#x}", r.Dimension.0, r.Width, r.Height, r.DepthOrArraySize, r.Format.0, r.Flags.0);
@@ -3455,7 +3466,7 @@ fn home_at(r: &D3D12_RESOURCE_DESC, addr: u64, access: mem::Access) -> AtHome {
     if r.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         tell_gpu_use(GpuUse::Buffer { va: addr, len: r.Width });
         // The home holding the whole buffer first (a smaller resource's home may sit at its start).
-        return match mem::home_covering(addr, r.Width, access).or_else(|| mem::home_for(addr, access)) {
+        return match buffer_at(addr, r.Width, access) {
             Some(h) => {
                 if h.contiguous < r.Width && ACROSS_LOGGED.fetch_add(1, Relaxed) < 32 {
                     host::log!("gfx: a buffer of {} bytes at {addr:#x} with no home over all of it: the home at its start holds {} (offset {:#x}, a {} resource); {}", r.Width, h.contiguous, h.offset, if h.is_buffer() { "buffer" } else { "texture" }, mem::describe(addr as usize));
