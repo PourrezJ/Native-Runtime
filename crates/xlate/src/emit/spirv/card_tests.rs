@@ -144,6 +144,23 @@ impl Gpu {
         }
     }
 
+    /// A buffer of `data` for typed views, with a view of it as `format`.
+    fn texel(&self, data: &[u32], format: v::Format) -> (Buf, v::BufferView) {
+        unsafe {
+            let size = (data.len().max(1) * 4) as u64;
+            let usage = v::BufferUsageFlags::UNIFORM_TEXEL_BUFFER | v::BufferUsageFlags::STORAGE_TEXEL_BUFFER;
+            let buffer = self.device.create_buffer(&v::BufferCreateInfo::default().size(size).usage(usage), None).unwrap();
+            let req = self.device.get_buffer_memory_requirements(buffer);
+            let ty = self.memory_type(req.memory_type_bits, v::MemoryPropertyFlags::HOST_VISIBLE | v::MemoryPropertyFlags::HOST_COHERENT);
+            let memory = self.device.allocate_memory(&v::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None).unwrap();
+            self.device.bind_buffer_memory(buffer, memory, 0).unwrap();
+            let ptr = self.device.map_memory(memory, 0, v::WHOLE_SIZE, v::MemoryMapFlags::empty()).unwrap() as *mut u32;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            let view = self.device.create_buffer_view(&v::BufferViewCreateInfo::default().buffer(buffer).format(format).offset(0).range(v::WHOLE_SIZE), None).unwrap();
+            (Buf { buffer, memory, ptr, dwords: data.len().max(1) }, view)
+        }
+    }
+
     fn read(&self, b: &Buf) -> Vec<u32> {
         unsafe { std::slice::from_raw_parts(b.ptr, b.dwords).to_vec() }
     }
@@ -289,6 +306,14 @@ impl Sets {
         let (ty, _) = self.kinds[&(set, binding)];
         let info = [v::DescriptorBufferInfo { buffer: b.buffer, offset: 0, range: v::WHOLE_SIZE }];
         let w = v::WriteDescriptorSet::default().dst_set(self.sets[set as usize]).dst_binding(binding).dst_array_element(element).descriptor_type(ty).buffer_info(&info);
+        unsafe { g.device.update_descriptor_sets(&[w], &[]) };
+    }
+
+    /// Writes typed buffer view `view` at (set, binding, element) as the binding's kind.
+    fn texel(&self, g: &Gpu, set: u32, binding: u32, element: u32, view: v::BufferView) {
+        let (ty, _) = self.kinds[&(set, binding)];
+        let views = [view];
+        let w = v::WriteDescriptorSet::default().dst_set(self.sets[set as usize]).dst_binding(binding).dst_array_element(element).descriptor_type(ty).texel_buffer_view(&views);
         unsafe { g.device.update_descriptor_sets(&[w], &[]) };
     }
 
@@ -808,4 +833,96 @@ fn a_container_through_the_public_entry_runs_on_the_card() {
     assert_eq!(g.read(&dst), (0..64u32).map(|t| 3 * t).collect::<Vec<_>>(), "on {}", g.name);
     g.free(ub);
     g.free(dst);
+}
+
+/// The face network's tensor access (`compute_graph_ops`, X-736): each of 16 threads reads one
+/// half with `buffer_load_format_d16_x` from table entry 0 (a typed view), stores the VGPR
+/// whole to entry 2 (a raw view), and writes it back with `buffer_store_format_d16_xyzw` to
+/// entry 1 (a typed view), at its thread id.
+fn d16_table_copy() -> crate::native::NativeProgram {
+    use crate::native::{ComputeIo, HwStage, StageIo};
+    use t::{endpgm, int, sop1, vop1, vop2};
+    let mubuf = |op: u32, idxen: bool, offen: bool, vdata: u32, vaddr: u32, srsrc: u32| [0x38 << 26 | op << 18 | u32::from(idxen) << 13 | u32::from(offen) << 12, 0x80 << 24 | (srsrc >> 2) << 16 | vdata << 8 | vaddr];
+    let mut words = vec![
+        sop1("s_mov_b32", 5, int(0)),  // s5 = 0 (the table pointer's high half)
+        0xF408_0202, 0xFA00_0000,      // s_load_dwordx4 s[8:11], s[4:5], 0x0 (entry 0)
+        0xF408_0302, 0xFA00_0020,      // s_load_dwordx4 s[12:15], s[4:5], 0x20 (entry 1)
+        0xF408_0402, 0xFA00_0040,      // s_load_dwordx4 s[16:19], s[4:5], 0x40 (entry 2)
+        vop1("v_mov_b32", 1, int(0)),  // v1 = 0
+    ];
+    words.extend(mubuf(128, true, false, 1, 0, 8)); // buffer_load_format_d16_x v1, v0, s[8:11], 0 idxen
+    words.push(vop2("v_lshlrev_b32", 2, int(2), 0)); // v2 = thread id * 4
+    words.extend(mubuf(28, false, true, 1, 2, 16)); // buffer_store_dword v1, v2, s[16:19], 0 offen
+    words.push(vop1("v_mov_b32", 2, int(0))); // v2 = 0 (channels z and w)
+    words.extend(mubuf(135, true, false, 1, 0, 12)); // buffer_store_format_d16_xyzw v[1:2], v0, s[12:15], 0 idxen
+    words.push(endpgm());
+    let table = |kind, at| crate::UsedResource { kind, root: crate::RootType::Table, table_offset_dwords: at, lower_bound: 0, stride: 4, dwords: 4, user_data: 4, slot: 1 };
+    crate::native::NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![crate::RootParam { root: crate::RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 }],
+        used: vec![table(crate::ResourceType::Srv, 0), table(crate::ResourceType::Uav, 8), table(crate::ResourceType::Uav, 16)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [16, 1, 1] }),
+        code: t::bytes_of(&words),
+    }
+}
+
+/// A `_d16` typed access through a table's view of an integer format passes the half's bits,
+/// as the console's does (its format conversion of an integer is none): the face network keeps
+/// its tensors in R16_UINT views in its operations' tables and reads and writes halves through
+/// them (X-736; VIctory 4243a96a). Read through a float handle, an R16_UINT's 0x3C00 came back
+/// as the float with those bits (a denormal) and its half as 0: every tensor read 0, the face's
+/// mouth shapes never moved. The host's word for the view's slot (`SLOT_STRIDES`, bit 31 an
+/// integer format) says which; a float view (R16_SFLOAT, no bit) keeps the conversion and
+/// gives the same halves. On RADV (`ONYX_VK_CARD=AMD`), whose typed reads through a float
+/// handle pass an integer view's bits.
+#[test]
+fn a_d16_access_through_an_integer_table_view_passes_the_halves_bits() {
+    use crate::emit::{SLOT_STRIDES, VIEW_INTEGER};
+    let Some(g) = card() else { return };
+    let (h, spirv) = through_engine(&d16_table_copy(), &[], &[]);
+    let w = spirv.unwrap();
+    assert!(h.root_srvs.contains(&SLOT_STRIDES), "the program reads its views' words: {:?}", h.root_srvs);
+    // The table at heap slot 1: entries at slots 1 (read), 2 (written typed) and 3 (written raw).
+    let slot = 1u32;
+    let mut user = vec![0u32; (h.user_data_dwords().max(4) as usize).next_multiple_of(4)];
+    for u in &h.user_data {
+        if u.root == crate::RootType::Table {
+            user[u.index as usize] = slot * 32;
+        }
+    }
+    // Integer: any bits, NaNs and denormals among them; float: halves the conversion keeps.
+    let cases: [(&str, v::Format, u32, [u16; 16]); 2] = [
+        ("R16_UINT", v::Format::R16_UINT, VIEW_INTEGER | 2, [0x3C00, 0xC000, 0x0001, 0x7E00, 0xFFFF, 0x8000, 0x3555, 0x7BFF, 0x0400, 0x1234, 0xABCD, 0x7C00, 0xFC00, 0x03FF, 0x5A5A, 0x0000]),
+        ("R16_SFLOAT", v::Format::R16_SFLOAT, 2, [0x3C00, 0xC000, 0x3555, 0x7BFF, 0x0400, 0x1234, 0xABCD, 0x4900, 0xB800, 0x3800, 0x5A5A, 0x0000, 0x8000, 0x2E66, 0x4248, 0xD640]),
+    ];
+    for (name, format, word, halves) in cases {
+        let packed: Vec<u32> = halves.chunks(2).map(|p| u32::from(p[0]) | u32::from(p[1]) << 16).collect();
+        let mut words = vec![0u32; 8];
+        words[slot as usize] = word;
+        words[slot as usize + 1] = word;
+        let (ub, table, raw) = (g.buffer(&user), g.buffer(&words), g.buffer(&[0xDEAD_BEEFu32; 16]));
+        let (src, src_view) = g.texel(&packed, format);
+        let (dst, dst_view) = g.texel(&[0u32; 8], format);
+        dispatch(&g, &w, |s| {
+            s.buffer(&g, super::set::FIXED, super::binding::USER_DATA, 0, &ub);
+            if s.kinds.contains_key(&(super::set::ROOT, u32::from(SLOT_STRIDES))) {
+                s.buffer(&g, super::set::ROOT, u32::from(SLOT_STRIDES), 0, &table);
+            }
+            s.texel(&g, super::set::VIEWS, super::binding::image(false, 0, super::binding::SHAPE_BUFFER), slot, src_view);
+            s.texel(&g, super::set::VIEWS, super::binding::image(true, 0, super::binding::SHAPE_BUFFER), slot + 1, dst_view);
+            s.buffer(&g, super::set::VIEWS, super::binding::HEAP_RW_BUFFER, slot + 2, &raw);
+        });
+        let read: Vec<u32> = g.read(&raw).iter().map(|x| x & 0xFFFF).collect();
+        assert_eq!(read, halves.map(u32::from), "{name}: the halves read, on {}", g.name);
+        assert_eq!(g.read(&dst), packed, "{name}: the halves written back, on {}", g.name);
+        unsafe {
+            g.device.destroy_buffer_view(src_view, None);
+            g.device.destroy_buffer_view(dst_view, None);
+        }
+        for b in [ub, table, raw, src, dst] {
+            g.free(b);
+        }
+    }
 }
