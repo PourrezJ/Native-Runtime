@@ -1,5 +1,5 @@
 //! `ONYX_PROBE_CACHE=0`: the game's light-probe cache (its `indirect_light_probes` pass, the
-//! "Primary" virtual table of probes) never allocates a probe. Default: on (the cache runs).
+//! "Primary" virtual table of probes) never allocates a probe. Default on Linux: this (the owner's decision, 2026-12-01; `ONYX_PROBE_CACHE=1` runs the cache). Default on Windows: the cache runs.
 //!
 //! This exists ONLY because ray-tracing structures are answered empty on Linux (`rt`): the
 //! cache traces each probe it allocates against them, every probe comes out black, and the
@@ -35,9 +35,15 @@ static WITHHELD: host::Counter = host::Counter::new("gfx: dispatches of the ligh
 fn off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| {
-        let off = std::env::var("ONYX_PROBE_CACHE").as_deref() == Ok("0");
+        // Off unless asked for where the structures are empty (not Windows); on Windows the
+        // cache runs unless ONYX_PROBE_CACHE=0.
+        let off = match std::env::var("ONYX_PROBE_CACHE").as_deref() {
+            Ok("0") => true,
+            Ok(_) => false,
+            Err(_) => cfg!(not(windows)),
+        };
         if off {
-            host::log!("gfx: ONYX_PROBE_CACHE=0: the light-probe cache allocates no probe (its allocator, {ALLOCATOR}*, is never dispatched; programs {:?}) - only while ray-tracing structures are answered empty on Linux", keys());
+            host::log!("gfx: the light-probe cache is off (ONYX_PROBE_CACHE=1 runs it): the light-probe cache allocates no probe (its allocator, {ALLOCATOR}*, is never dispatched; programs {:?}) - only while ray-tracing structures are answered empty on Linux", keys());
         }
         off
     })
