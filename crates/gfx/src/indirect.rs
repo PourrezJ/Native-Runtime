@@ -95,6 +95,9 @@ pub(crate) unsafe extern "win64" fn execute(this: *mut c_void, sig: *mut c_void,
     if let Some(l) = crate::lacking(this) {
         return crate::programs::skipped(l, !shape.draws());
     }
+    if !shape.draws() && crate::withheld(this) {
+        return;
+    }
     // The console takes at most 65,535 commands a call (the kit's limit): a larger count is a
     // wrong read of the game's call (named, the first 8).
     if max > 65535 && BIG_COUNTS.hit() <= 8 {

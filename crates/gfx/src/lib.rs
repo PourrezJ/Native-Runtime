@@ -46,6 +46,7 @@ mod memdir;
 pub use memdir::{set_rt_table, structure_view};
 mod pcrange;
 mod programs;
+mod probes; // ONYX_PROBE_CACHE=0: only while ray-tracing structures are empty on Linux
 mod roots;
 mod sched;
 mod stamps;
@@ -818,6 +819,8 @@ struct Pre {
     pending: AtomicBool,
     /// Compute pipelines: lane D's bounded form (DispatchX in threads, a partial last group).
     bounded: OnceLock<Arc<engine::Bounded>>,
+    /// Compute pipelines never dispatched (probes.rs: `ONYX_PROBE_CACHE=0`).
+    withheld: AtomicBool,
     /// Lists: the buffers used so far and the state the debug layer holds for each (states.rs).
     bufs: Mutex<states::Bufs>,
     /// Pipelines: the game's description's key (pipelib::game_*_key; 0: none).
@@ -3838,6 +3841,7 @@ fn pipeline_made(o: *mut c_void, r: Result<ID3D12PipelineState, programs::Lacks>
     let [tx, ty, tz] = programs::take_threads();
     pre(o).threads.store(tx as u64 | (ty as u64) << 21 | (tz as u64) << 42, Relaxed);
     if let Some(t) = programs::take_programs() {
+        pre(o).withheld.store(probes::withheld(&t), Relaxed);
         let _ = pre(o).programs.set(t);
     }
     pre(o).fp16.store(programs::take_fp16(), Relaxed);
@@ -4429,6 +4433,16 @@ fn waited(p: *mut c_void, t: std::time::Duration, queued: bool) {
 }
 
 /// The programs a list's current pipeline lacks (skip mode), if it lacks any.
+/// The list's pipeline is one never dispatched (probes.rs); counted as left out.
+pub(crate) fn withheld(list: *mut c_void) -> bool {
+    let p = pre(list).pipeline.load(Relaxed);
+    let w = !p.is_null() && pre(p).withheld.load(Relaxed);
+    if w {
+        probes::left_out();
+    }
+    w
+}
+
 fn lacking<'a>(list: *mut c_void) -> Option<&'a programs::Lacks> {
     let p = pre(list).pipeline.load(Relaxed);
     if p.is_null() { None } else { pre(p).lacks.get() }
@@ -6334,6 +6348,9 @@ unsafe extern "win64" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u32
     uses::count(this, uses::Use::Dispatch); // lane H: <run>.pipeline-uses.tsv
     if let Some(l) = lacking(this) {
         return programs::skipped(l, true);
+    }
+    if withheld(this) {
+        return;
     }
     if first_draws(this, format_args!("dispatch {x}x{y}x{z}")) {
         return;
