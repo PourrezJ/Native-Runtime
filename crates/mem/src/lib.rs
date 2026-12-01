@@ -50,6 +50,10 @@ pub mod census;
 mod watch;
 mod viewed;
 mod written;
+#[cfg(not(windows))]
+mod shadow;
+#[cfg(windows)]
+#[path = "shadow_off.rs"]
 mod shadow;
 pub use shadow::{want as card_wants, Why as CardWants};
 pub use written::{making, overlaid, pool_viewed, pool_written};
