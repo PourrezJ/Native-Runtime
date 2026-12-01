@@ -163,8 +163,20 @@ fn tables_said(st: &ListState, layout: &Layout) {
             host::log!("gfx: tables said: program {} first called (pipeline {})", b.key, st.program);
         }
     }
+    // Said for a program's first 40 calls, then every 1,000th (the face network's operations run
+    // thousands of times a frame).
+    static CALLS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
     for b in layout.binds.iter().filter(|b| keys.iter().any(|k| *k == b.key)) {
-        let mut line = format!("gfx: tables of {} (pipeline {}, list {:#x}):", b.key, st.program, st.list);
+        let n = {
+            let mut g = CALLS.lock().unwrap();
+            let c = g.get_or_insert_with(HashMap::new).entry(b.key.clone()).or_insert(0);
+            *c += 1;
+            *c
+        };
+        if n > 40 && n % 1000 != 0 {
+            continue;
+        }
+        let mut line = format!("gfx: tables of {} (pipeline {}, list {:#x}, call {n}):", b.key, st.program, st.list);
         for u in b.user.iter().filter(|u| u.kind == UserKind::Table) {
             let Some(h) = get(&st.tables, u.param as u32) else {
                 line += &format!(" param {} unbound;", u.param);
@@ -176,7 +188,9 @@ fn tables_said(st: &ListState, layout: &Layout) {
                 let f = crate::views::facts(game);
                 let s = v.game_slot(game);
                 let (own, twin) = s.and_then(super::slot_entries).unwrap_or((u32::MAX, u32::MAX));
-                line += &format!(" [{i} s{} k{:#x} h{own} t{twin}]", s.map_or(-1, |s| s as i64), f[0]);
+                // A buffer's stride and DXGI format too (facts words 1 and 4).
+                let more = if f[0] & 0xff == 1 { format!(" st{} f{}", f[1], f[4]) } else { String::new() };
+                line += &format!(" [{i} s{} k{:#x}{more} h{own} t{twin}]", s.map_or(-1, |s| s as i64), f[0]);
             }
             line += ";";
         }
@@ -192,16 +206,30 @@ fn watch(st: &ListState, layout: &Layout) {
         return;
     }
     for b in layout.binds.iter().filter(|b| crate::watch::watched(&b.key)) {
-        let entries = b
+        let mut entries: Vec<crate::watch::Seen> = b
             .expects
             .iter()
             .filter_map(|e| {
                 let Entry::Table(i) = e.entry else { return None };
                 let game = get(&st.tables, e.param as u32)? as usize + i as usize * crate::views::RECORD;
                 let f = crate::views::facts(game);
-                Some(crate::watch::Seen { at: format!("table {} entry {i} ({:?} {:?} of {})", e.param, e.access, e.form, e.elem), va: crate::views::address(game), bytes: f[3] as u64 })
+                Some(crate::watch::Seen { at: format!("table {} entry {i} ({:?} {:?} of {}; view kind {:#x} stride {} format {})", e.param, e.access, e.form, e.elem, f[0], f[1], f[4]), va: crate::views::address(game), bytes: f[3] as u64 })
             })
             .collect();
+        // A bind file with no `view` lines (the engine's own `.bind`s): the buffer views among the
+        // first 12 entries of each table it reads, as `tables_said` names them.
+        if b.expects.is_empty() {
+            for u in b.user.iter().filter(|u| u.kind == UserKind::Table) {
+                let Some(h) = get(&st.tables, u.param as u32) else { continue };
+                for i in 0..12usize {
+                    let game = h as usize + i * crate::views::RECORD;
+                    let f = crate::views::facts(game);
+                    if f[0] & 0xff == 1 {
+                        entries.push(crate::watch::Seen { at: format!("table {} entry {i} (view kind {:#x} stride {} format {})", u.param, f[0], f[1], f[4]), va: crate::views::address(game), bytes: f[3] as u64 });
+                    }
+                }
+            }
+        }
         crate::watch::keep(&b.key, st.program, entries, st.consts.clone(), st.list);
     }
 }

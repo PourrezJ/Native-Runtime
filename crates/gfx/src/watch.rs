@@ -164,21 +164,130 @@ pub(crate) fn keep(key: &str, pipeline: u32, entries: Vec<Seen>, consts: Vec<Vec
         entries.iter().for_each(|e| e.va.hash(&mut h));
         format!("{key} (instance {:08x})", h.finish() as u32)
     };
-    let card = (list != 0).then(|| card_copies(&inst, &entries, list as *mut c_void)).flatten();
+    dump(key, &inst, pipeline, &entries, &consts, groups, list);
+    let card = (list != 0).then(|| card_copies(&inst, &entries, list as *mut c_void, CARD_BYTES, false)).flatten();
     let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
     g.get_or_insert_with(Default::default).insert(inst, Use { pipeline, entries, consts, groups, card });
 }
 
-fn card_copies(key: &str, entries: &[Seen], list: *mut c_void) -> Option<(ID3D12Resource, Vec<Option<(u64, u64, usize, u64, u8)>>)> {
+/// Diag `ONYX_WATCH_DUMP=<first>-<last>[,<dir>]` (with `ONYX_WATCH_PROGRAM`, diag builds): at
+/// every use of a watched program in presents `first..=last`, the card copies each table entry
+/// its bind file says it reads (at most `DUMP_BYTES`) into a read-back of that use's own, right
+/// before the call; four presents later each copy is written to
+/// `<dir>/p<present>-<key 8>-<instance>-<n>-e<i>.bin` and a line of `<dir>/uses.tsv` names it
+/// (present, program, instance, use, pipeline, groups, root constants, entry, its label, title
+/// address, bytes, file). Default dir `$ONYX_LOGS/<ONYX_RUN>-watch`. So a program's inputs are
+/// seen frame by frame (the lips: a face's network output over consecutive frames).
+fn dump_config() -> Option<&'static (u64, u64, std::path::PathBuf)> {
+    static C: OnceLock<Option<(u64, u64, std::path::PathBuf)>> = OnceLock::new();
+    C.get_or_init(|| {
+        if !cfg!(debug_assertions) {
+            return None;
+        }
+        let v = std::env::var("ONYX_WATCH_DUMP").ok()?;
+        let mut p = v.splitn(2, ',');
+        let (a, b) = p.next()?.split_once('-')?;
+        let dir = match p.next() {
+            Some(d) => std::path::PathBuf::from(d),
+            None => host::paths::logs_dir().join(format!("{}-watch", std::env::var("ONYX_RUN").unwrap_or_else(|_| "run".into()))),
+        };
+        std::fs::create_dir_all(&dir).ok()?;
+        host::log!("gfx: ONYX_WATCH_DUMP: the watched programs' entries at each use of presents {a}..={b} go to {}", dir.display());
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?, dir))
+    })
+    .as_ref()
+}
+
+/// Bytes of each entry a dump copies at most.
+const DUMP_BYTES: u64 = 1 << 20;
+
+/// A dumped use waiting for the card: its present, file stem, its `uses.tsv` fields, read-back,
+/// and per entry (label, title address, bytes, place in the read-back).
+struct Dumped {
+    present: u64,
+    stem: String,
+    line: String,
+    back: Option<ID3D12Resource>,
+    per: Vec<(String, u64, u64, Option<(u64, u64)>)>,
+}
+unsafe impl Send for Dumped {}
+static DUMPS: Mutex<Vec<Dumped>> = Mutex::new(Vec::new());
+static DUMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn dump(key: &str, inst: &str, pipeline: u32, entries: &[Seen], consts: &[Vec<u32>], groups: Option<[u32; 3]>, list: usize) {
+    let Some((first, last, dir)) = dump_config() else { return };
+    let now = host::meter::presents();
+    if (*first..=*last).contains(&now) && list != 0 {
+        let n = DUMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let short = inst.rsplit(' ').next().unwrap_or("").trim_end_matches(')').to_string();
+        let stem = format!("p{now:05}-{}-{short}-{n}", &key[..key.len().min(8)]);
+        // `ONYX_WATCH_DUMP_ENTRIES=<i>[,<i>...]`: only those table entries (a long window stays small).
+        static ONLY: OnceLock<Vec<String>> = OnceLock::new();
+        let only = ONLY.get_or_init(|| std::env::var("ONYX_WATCH_DUMP_ENTRIES").map(|v| v.split(',').map(|i| format!(" entry {} (", i.trim())).collect()).unwrap_or_default());
+        let kept: Vec<Seen>;
+        let entries = if only.is_empty() {
+            entries
+        } else {
+            kept = entries.iter().filter(|e| only.iter().any(|o| e.at.contains(o.as_str()))).map(|e| Seen { at: e.at.clone(), va: e.va, bytes: e.bytes }).collect();
+            &kept
+        };
+        let card = card_copies(inst, entries, list as *mut c_void, DUMP_BYTES, true);
+        let per = entries.iter().enumerate().map(|(i, e)| (e.at.clone(), e.va, e.bytes, card.as_ref().and_then(|(_, p)| p[i].map(|(o, n, ..)| (o, n))))).collect();
+        let line = format!("{now}\t{key}\t{short}\t{n}\tpipeline {pipeline}\tgroups {groups:?}\tconstants {consts:x?}");
+        DUMPS.lock().unwrap_or_else(|e| e.into_inner()).push(Dumped { present: now, stem, line, back: card.map(|c| c.0), per });
+    }
+    // Uses four presents old (the card is done with them) are written.
+    let ready: Vec<Dumped> = {
+        let mut g = DUMPS.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_empty() {
+            return;
+        }
+        let (r, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *g).into_iter().partition(|d| d.present + 4 <= now);
+        *g = keep;
+        r
+    };
+    use std::io::Write;
+    for d in ready {
+        let mut tsv = String::new();
+        for (i, (label, va, bytes, at)) in d.per.iter().enumerate() {
+            let words = match (&d.back, at) {
+                (Some(b), Some((o, n))) => card_words(b, *o, *n),
+                _ => None,
+            };
+            let file = match &words {
+                Some(w) if !w.iter().all(|&x| x == SENTINEL) => {
+                    let f = format!("{}-e{i}.bin", d.stem);
+                    let raw: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let _ = std::fs::write(dir.join(&f), raw);
+                    f
+                }
+                Some(_) => "(not copied: the card had not reached the use)".into(),
+                None => "(no card copy)".into(),
+            };
+            tsv += &format!("{}\te{i}\t{label}\t{va:#x}\t{bytes}\t{file}\n", d.line);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("uses.tsv")) {
+            let _ = f.write_all(tsv.as_bytes());
+        }
+    }
+}
+
+fn card_copies(key: &str, entries: &[Seen], list: *mut c_void, cap: u64, fresh: bool) -> Option<(ID3D12Resource, Vec<Option<(u64, u64, usize, u64, u8)>>)> {
     let mut plan = Vec::new();
     let mut which = Vec::new();
     for (i, e) in entries.iter().enumerate() {
-        let n = e.bytes.min(CARD_BYTES) & !3;
+        let mut n = e.bytes.min(cap) & !3;
         if e.va == 0 || n == 0 {
             continue;
         }
-        let Some(h) = mem::registered_covering(e.va, n) else { continue };
-        if !h.is_buffer() || h.contiguous < n {
+        // A dump opens the home for a read as the range watch does (the write-only pool's
+        // card-written tiles have no registered home), and copies what is contiguous there.
+        let h = if fresh { mem::home_covering(e.va, 4, mem::Access::Read) } else { mem::registered_covering(e.va, n) };
+        let Some(h) = h else { continue };
+        if fresh {
+            n = n.min(h.contiguous) & !3;
+        }
+        if !h.is_buffer() || n == 0 || h.contiguous < n {
             continue;
         }
         // Every buffer home, card memory or PC memory: a home in PC memory need not be the title
@@ -199,7 +308,7 @@ fn card_copies(key: &str, entries: &[Seen], list: *mut c_void) -> Option<(ID3D12
     }
     let total: u64 = plan.iter().map(|p| p.2.div_ceil(256) * 256).sum();
     let dev = crate::passes::device_of(crate::real_of(list))?;
-    let back = back(key, &dev, total)?;
+    let back = if fresh { crate::passes::readback(&dev, total)? } else { back(key, &dev, total)? };
     let (v, r) = unsafe { crate::pc::<crate::List>(list) };
     let at = copy_on_card(v, r, &back, &plan);
     let mut per = vec![None; entries.len()];
