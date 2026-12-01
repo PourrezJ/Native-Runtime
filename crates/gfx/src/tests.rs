@@ -4659,3 +4659,46 @@ fn the_games_hang_trap_is_not_taken() {
     unsafe { trap() };
     assert_eq!(HANG_TRAPS.get(), before + 1);
 }
+
+/// A buffer at an address where a texture's home lies is never made over the texture: every view
+/// gfx makes of a buffer at an address (constant-buffer, shader-resource and unordered-access
+/// views, drawn vertex buffers) takes its home from `buffer_at`, which answers the buffer memory
+/// under the texture. The light-probe cache's constants (560 bytes) land, in some launches, in a
+/// 64 KiB texture's home still registered at boot; their constant-buffer view took that texture
+/// (`mem::home_for` answers the innermost home), the cache read its budget as 0 and allocated no
+/// probe for the whole run.
+#[test]
+fn a_buffer_at_an_address_under_a_textures_home_is_never_the_texture() {
+    use mem::Access::Read;
+    crate::use_warp();
+    let dev = std::thread::Builder::new().stack_size(1 << 20).spawn(|| crate::make_device().unwrap()).unwrap().join().unwrap();
+    let make = |desc: D3D12_RESOURCE_DESC| {
+        let mut r: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.unwrap();
+        r.unwrap()
+    };
+    let buf = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 1 << 20, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let tex = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+    let (big, t, small) = (make(buf), make(tex), make(D3D12_RESOURCE_DESC { Width: 65536, ..buf }));
+    let at = 0x7ffc_0000_0000u64; // a game address no other test uses
+    mem::set_home(at as usize, 65536, &t, 0);
+    mem::set_home(at as usize + 65536, 65536, &small, 0);
+    // What the constant-buffer view took: the address's innermost home, the texture.
+    assert!(mem::home_for(at + 0x700, Read).is_some_and(|h| !h.is_buffer()), "the address's own home is the texture");
+    // No buffer holds the bytes there (no enclosing home, no region of the game's): none (a null
+    // view), never the texture.
+    assert!(buffer_at(at + 0x700, 560, Read).is_none(), "never the texture");
+    // The memory under the texture (here an enclosing buffer home): the bytes are its.
+    mem::set_outer_home(at as usize, 1 << 20, &big, 0);
+    let h = buffer_at(at + 0x700, 560, Read).expect("the buffer under the texture");
+    assert_eq!((h.resource.as_raw(), h.offset), (big.as_raw(), 0x700));
+    // A range from the texture's home into the next buffer's: the home holding all of it.
+    let h = buffer_at(at + 65536 - 0x100, 0x200, Read).expect("the enclosing buffer");
+    assert_eq!((h.resource.as_raw(), h.offset), (big.as_raw(), 65536 - 0x100));
+    // A buffer's own home answers itself.
+    let h = buffer_at(at + 65536 + 0x40, 64, Read).expect("the inner buffer");
+    assert_eq!((h.resource.as_raw(), h.offset), (small.as_raw(), 0x40));
+    mem::clear_home(at as usize, 65536);
+    mem::clear_home(at as usize + 65536, 65536);
+    mem::clear_outer_home(at as usize);
+}
