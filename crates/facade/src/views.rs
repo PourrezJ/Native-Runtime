@@ -510,10 +510,29 @@ impl HeapSet {
     /// each live (a write naming a view or buffer about to go is made null first: `unhold`).
     fn apply_all(&self, ws: &[Write]) {
         let mut w = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        if writes_free() {
+            // Measuring switch `ONYX_HEAP_WRITES=free`: the set's lock is held for the slots'
+            // bookkeeping only, and the Vulkan call is made after it is given back. Five
+            // recording threads make their batches under this one lock (run k-p1: a tenth of
+            // their time waiting for it); the run tells what that wait costs a frame. Two
+            // threads' writes of one slot may then reach the card in either order.
+            let made = self.prepare(&mut w, ws);
+            drop(w);
+            return self.send(made);
+        }
         self.apply_locked(&mut w, ws);
     }
 
     fn apply_locked(&self, writing: &mut Writing, ws: &[Write]) {
+        let made = self.prepare(writing, ws);
+        self.send(made);
+    }
+
+    /// The writes `ws` that are still their slots' last, as what the Vulkan call needs: the
+    /// infos, and for each (index, the descriptor's kind of write, its info's place, null in
+    /// pictures, null in buffers, its type). The slots' kinds and typed views are noted here.
+    #[allow(clippy::type_complexity)]
+    fn prepare(&self, writing: &mut Writing, ws: &[Write]) -> (Vec<raw::DescriptorImageInfo>, Vec<raw::DescriptorBufferInfo>, Vec<raw::BufferView>, Vec<(u32, u8, usize, bool, bool, raw::DescriptorType)>) {
         let Writing { kinds, texels: shows } = writing;
         use std::sync::atomic::Ordering::Acquire;
         // The infos first, so that the writes can point into them (no vector grows after).
@@ -578,6 +597,12 @@ impl HeapSet {
             let (pictures_null, buffers_null) = (matches!(was, KIND_BUFFER | KIND_NULL), matches!(was, KIND_PICTURE | KIND_NULL));
             plan.push((w.index, what, at, kind != KIND_PICTURE && !pictures_null, kind != KIND_BUFFER && !buffers_null, ty));
         }
+        (images, buffers, texels, plan)
+    }
+
+    /// The Vulkan call for what `prepare` gave.
+    #[allow(clippy::type_complexity)]
+    fn send(&self, (images, buffers, texels, plan): (Vec<raw::DescriptorImageInfo>, Vec<raw::DescriptorBufferInfo>, Vec<raw::BufferView>, Vec<(u32, u8, usize, bool, bool, raw::DescriptorType)>)) {
         if plan.is_empty() {
             return;
         }
@@ -604,6 +629,12 @@ impl HeapSet {
             unsafe { self.card.device.update_descriptor_sets(&all, &[]) };
         }
     }
+}
+
+/// `ONYX_HEAP_WRITES=free` (`HeapSet::apply_all`), read once.
+fn writes_free() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ONYX_HEAP_WRITES").as_deref() == Ok("free"))
 }
 
 /// One slot write not yet made: the set (its address; a set going takes its writes out first),
