@@ -101,18 +101,43 @@ fn entry(st: &crate::engine::ListState, param: u8, i: u32) -> Option<(u32, [u32;
     Some((own, crate::views::facts(game)))
 }
 
-/// The texture views a program writes through its tables, in the order of its bind file:
-/// (host slot, facts).
-fn written(st: &crate::engine::ListState, bind: &crate::engine::Bind) -> Vec<(u32, [u32; crate::views::FACT_WORDS])> {
-    bind.expects
-        .iter()
-        .filter(|e| e.access == crate::engine::Access::Uav && e.form == crate::engine::Form::Texture && e.dim == 4)
-        .filter_map(|e| match e.entry {
-            crate::engine::Entry::Table(i) => entry(st, e.param, i),
-            _ => None,
-        })
-        .filter(|(_, f)| f[0] == 0x102)
-        .collect()
+/// By program key: the table entries the program writes through as textures, from its container
+/// (the console program's used resources: an unordered-access range of 8-dword descriptors in a
+/// table at title root parameter `slot`, entry = offset / 8), in the container's order. The
+/// engine cache's bind files say nothing of views (no `view` lines), so they come from here.
+static WRITES: std::sync::Mutex<Option<std::collections::HashMap<String, Vec<(u8, u32)>>>> = std::sync::Mutex::new(None);
+
+/// A compute pipeline is being made from container `cs`: the entries it writes are kept, for the
+/// programs the hold needs.
+pub(crate) fn note(cs: &[u8]) {
+    if multiple().is_none() {
+        return;
+    }
+    let Some(key) = shader::overrides::digest(cs) else { return };
+    if role(&key) == 0 {
+        return;
+    }
+    let entries = (|| {
+        let c = xlate::dxbc::Container::parse(cs).ok()?;
+        let part = c.part(xlate::dxbc::FourCC(*b"DXIL"))?;
+        let programs = xlate::native::native_programs(part.data).ok()?;
+        Some(
+            programs
+                .iter()
+                .flat_map(|p| p.used.iter())
+                .filter(|u| u.kind == xlate::native::ResourceType::Uav && u.root == xlate::native::RootType::Table && u.dwords == 8)
+                .map(|u| (u.slot, u.table_offset_dwords / 8))
+                .collect::<Vec<_>>(),
+        )
+    })()
+    .unwrap_or_default();
+    WRITES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key, entries);
+}
+
+/// The texture views program `key` writes, as the list's tables have them: (host slot, facts).
+fn written(st: &crate::engine::ListState, key: &str) -> Vec<(u32, [u32; crate::views::FACT_WORDS])> {
+    let entries = WRITES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(key).cloned()).unwrap_or_default();
+    entries.into_iter().filter_map(|(param, i)| entry(st, param, i)).filter(|(_, f)| f[0] == 0x102).collect()
 }
 
 /// DXGI formats the light is read from (float colour, storage-readable).
@@ -126,8 +151,14 @@ pub(crate) fn after(list: *mut c_void, p: *mut c_void, role: u8) {
     let Some((_, layout)) = crate::pre(p).engine.get() else { return };
     let Some(bind) = layout.binds.first() else { return };
     let st = crate::pre(list).ceng.lock().unwrap();
-    let views = written(&st, bind);
+    let views = written(&st, &bind.key);
     drop(st);
+    // Each pipeline's first call: what it writes, said once (which view is held, which is light).
+    static SAID: std::sync::Mutex<Option<HashSet<usize>>> = std::sync::Mutex::new(None);
+    if SAID.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(p as usize) {
+        let w: Vec<String> = views.iter().map(|(s, f)| format!("slot {s} format {} {}x{}", f[1], f[2], f[3])).collect();
+        host::log!("gfx: ONYX_REFLECT_HOLD: program {} ({}): textures it writes: [{}]", bind.key, if role == 1 { "held" } else { "light" }, w.join("; "));
+    }
     match role {
         2 => {
             if let Some(&(slot, _)) = views.iter().find(|(_, f)| light_format(f[1]) && f[2] >= 64) {

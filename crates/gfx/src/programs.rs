@@ -556,6 +556,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
     LAST.set(n);
     describe_compute(n, cs, root_key);
     let entry = [("CS", digest(cs), cs.len(), cs)];
+    crate::reflect::note(cs); // ONYX_REFLECT_HOLD: the entries the hold's programs write
     // ONYX_SHADERS=engine: the engine program and its root signature (engine.rs).
     if crate::engine::on() {
         let made = crate::engine::compute(dev, cs).and_then(|(root, layout, dxil)| {
