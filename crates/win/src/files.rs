@@ -861,6 +861,44 @@ mod tests {
         }
     }
 
+    /// A measure, not a check (ignored; run alone with `--ignored --nocapture`): two threads
+    /// hand an auto-reset event back and forth while sixty others wait on events of their own,
+    /// as the game's job threads do: the time of one hand-over (66.9 us with one condition every
+    /// signal woke, 4.8 us with each waiter woken alone: 2026-12-02, Ryzen 7 5800X).
+    #[test]
+    #[ignore]
+    fn what_a_hand_over_costs_beside_sixty_waiting_threads() {
+        unsafe {
+            let idle: Vec<isize> = (0..60).map(|_| CreateEventW(0, 0, 0, std::ptr::null())).collect();
+            let sleepers: Vec<_> = idle.iter().map(|&e| std::thread::spawn(move || unsafe { WaitForSingleObject(e, INFINITE) })).collect();
+            let (ping, pong) = (CreateEventW(0, 0, 0, std::ptr::null()), CreateEventW(0, 0, 0, std::ptr::null()));
+            const N: u32 = 20_000;
+            let other = std::thread::spawn(move || unsafe {
+                for _ in 0..N {
+                    assert_eq!(WaitForSingleObject(ping, 5000), WAIT_OBJECT_0, "a hand-over lost");
+                    SetEvent(pong);
+                }
+            });
+            let t = Instant::now();
+            for _ in 0..N {
+                SetEvent(ping);
+                assert_eq!(WaitForSingleObject(pong, 5000), WAIT_OBJECT_0, "a hand-over lost");
+            }
+            let each = t.elapsed().as_nanos() as f64 / N as f64 / 2.0;
+            other.join().unwrap();
+            for &e in &idle {
+                SetEvent(e);
+            }
+            for s in sleepers {
+                assert_eq!(s.join().unwrap(), WAIT_OBJECT_0);
+            }
+            eprintln!("one hand-over beside sixty waiting threads: {each:.0} ns");
+            for h in idle.into_iter().chain([ping, pong]) {
+                CloseHandle(h);
+            }
+        }
+    }
+
     #[test]
     fn a_threads_stack_is_its_reserve_not_its_first_commit() {
         assert_eq!(stack_reserve(0, 0), 1 << 20, "the default");
