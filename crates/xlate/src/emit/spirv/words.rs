@@ -213,6 +213,8 @@ pub mod op {
 pub mod cap {
     pub const SHADER: u32 = 1;
     pub const GEOMETRY: u32 = 2;
+    pub const VULKAN_MEMORY_MODEL: u32 = 5345;
+    pub const VULKAN_MEMORY_MODEL_DEVICE_SCOPE: u32 = 5346;
     pub const FLOAT64: u32 = 10;
     pub const INT64: u32 = 11;
     pub const INT64_ATOMICS: u32 = 12;
@@ -367,6 +369,17 @@ pub mod mem {
     pub const UNIFORM_MEMORY: u32 = 0x40;
     pub const WORKGROUP_MEMORY: u32 = 0x100;
     pub const IMAGE_MEMORY: u32 = 0x800;
+    pub const MAKE_AVAILABLE: u32 = 0x2000;
+    pub const MAKE_VISIBLE: u32 = 0x4000;
+    /// Image operands (the Vulkan memory model's per-access operations): a read made visible,
+    /// a write made available, both ordered with other invocations (not private).
+    pub const MAKE_TEXEL_AVAILABLE: u32 = 0x100;
+    pub const MAKE_TEXEL_VISIBLE: u32 = 0x200;
+    pub const NON_PRIVATE_TEXEL: u32 = 0x400;
+    /// Memory operands of a load or store, the same for a pointer.
+    pub const MAKE_POINTER_AVAILABLE: u32 = 0x8;
+    pub const MAKE_POINTER_VISIBLE: u32 = 0x10;
+    pub const NON_PRIVATE_POINTER: u32 = 0x20;
 }
 
 /// The GLSL.std.450 extended instructions (the "GLSL.std.450" specification, table 1).

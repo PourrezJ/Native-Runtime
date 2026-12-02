@@ -178,6 +178,13 @@ pub(crate) struct Conv<'a> {
     distance_at: HashMap<usize, (u32, u32)>,
     /// Heap buffer arrays: the pointer type to one of their blocks.
     block_pointers: HashMap<u32, u32>,
+    /// The Vulkan memory model (`uav_exchange`): the scope its per-access operations name.
+    vmm: Option<u32>,
+}
+
+/// A view the program may write (a root UAV, or a heap view with the UAV bit).
+fn writable_view(h: Handle) -> bool {
+    matches!(h.res, Res::RootUav(_)) || h.props.is_some_and(|p| p.0 & 0x1000 != 0)
 }
 
 /// Converts a finished DXIL module to SPIR-V words.
@@ -264,7 +271,54 @@ impl<'a> Conv<'a> {
             mesh_position: None,
             distance_at: HashMap::new(),
             block_pointers: HashMap::new(),
+            vmm: None,
         })
+    }
+
+    /// Whether the program's threads hand each other what they write to its views across a
+    /// memory barrier (`barrier` with a device or group-visible memory fence): then the module
+    /// takes the Vulkan memory model, and each view access is made available (a write) or
+    /// visible (a read) at the widest of those barriers' scopes. Under the GLSL memory model
+    /// only a `Coherent` view is visible to the group's other threads after a barrier, and RADV
+    /// keeps no such qualifier on a texel buffer's loads: a group of 1,024 threads runs on both
+    /// compute units of a work-group processor, each with its own cache, and a thread read the
+    /// line its unit had cached before another unit's thread wrote it (the face network's
+    /// FormulaOperation read 0 or an old value in 1 of 10 of its results, l-fo2). On the
+    /// console the group's waves share one cache and the title's program needs nothing more.
+    fn uav_exchange(&self) -> Option<u32> {
+        let mut scope = None;
+        for blk in &self.m.blocks {
+            for &i in &blk.body {
+                if let Op::Call(_, args) = &self.m.insts[i as usize].op
+                    && args.len() > 1
+                    && self.m.int_value(args[0]) == Some(80)
+                    && let Some(flags) = self.m.int_value(args[1])
+                    && flags & 6 != 0
+                {
+                    scope = Some(if flags & 2 != 0 || scope == Some(mem::DEVICE) { mem::DEVICE } else { mem::WORKGROUP });
+                }
+            }
+        }
+        scope
+    }
+
+    /// The image operands that order a view read (`write` false) or write with the other
+    /// threads' accesses under the memory model (none outside it), after `mask`'s own operands.
+    fn texel_ops(&mut self, write: bool, mask: u32, own: &[u32]) -> Vec<u32> {
+        let Some(scope) = self.vmm else {
+            return if mask == 0 { vec![] } else { std::iter::once(mask).chain(own.iter().copied()).collect() };
+        };
+        let m = mask | mem::NON_PRIVATE_TEXEL | if write { mem::MAKE_TEXEL_AVAILABLE } else { mem::MAKE_TEXEL_VISIBLE };
+        let sc = self.u32c(scope);
+        std::iter::once(m).chain(own.iter().copied()).chain([sc]).collect()
+    }
+
+    /// The memory operands of a load (`store` false) or store through a view's pointer under
+    /// the memory model (none outside it).
+    fn pointer_ops(&mut self, store: bool) -> Vec<u32> {
+        let Some(scope) = self.vmm else { return vec![] };
+        let sc = self.u32c(scope);
+        vec![mem::NON_PRIVATE_POINTER | if store { mem::MAKE_POINTER_AVAILABLE } else { mem::MAKE_POINTER_VISIBLE }, sc]
     }
 
     // ---- types and values ----
@@ -486,7 +540,14 @@ impl<'a> Conv<'a> {
             self.b.extension("SPV_EXT_mesh_shader");
             self.b.capability(cap::MESH_SHADING);
         }
-        self.b.memory_model(0, 1);
+        self.vmm = self.uav_exchange();
+        if self.vmm.is_some() {
+            self.b.capability(cap::VULKAN_MEMORY_MODEL);
+            self.b.capability(cap::VULKAN_MEMORY_MODEL_DEVICE_SCOPE);
+            self.b.memory_model(0, 3);
+        } else {
+            self.b.memory_model(0, 1);
+        }
         let void = self.b.void();
         let fnty = self.b.ty(Type::Function(void, vec![]));
         let main = self.b.id();
@@ -777,14 +838,25 @@ impl<'a> Conv<'a> {
             }
             Op::Load(p) => {
                 let ty = self.ty(ins.ty)?;
+                let shared = self.scope_of(p) == mem::WORKGROUP;
                 let p = self.val(p)?;
                 let id = self.def(v);
-                self.emit_to(id, op::LOAD, ty, &[p]);
+                // (group-shared memory under the memory model: ordered by the barriers)
+                let mut ops = vec![p];
+                if shared && self.vmm.is_some() {
+                    ops.push(mem::NON_PRIVATE_POINTER);
+                }
+                self.emit_to(id, op::LOAD, ty, &ops);
                 Ok(())
             }
             Op::Store(p, x) => {
+                let shared = self.scope_of(p) == mem::WORKGROUP;
                 let (p, x) = (self.val(p)?, self.val(x)?);
-                self.void(op::STORE, &[p, x]);
+                let mut ops = vec![p, x];
+                if shared && self.vmm.is_some() {
+                    ops.push(mem::NON_PRIVATE_POINTER);
+                }
+                self.void(op::STORE, &ops);
                 Ok(())
             }
             Op::AtomicRmw(o, p, x) => {
@@ -1255,6 +1327,9 @@ impl<'a> Conv<'a> {
                 if flags & 6 != 0 {
                     sem |= mem::UNIFORM_MEMORY | mem::IMAGE_MEMORY;
                 }
+                if self.vmm.is_some() && flags & 14 != 0 {
+                    sem |= mem::MAKE_AVAILABLE | mem::MAKE_VISIBLE;
+                }
                 let scope = if flags & 2 != 0 { mem::DEVICE } else { mem::WORKGROUP };
                 let (wg, ms, sm) = (self.u32c(mem::WORKGROUP), self.u32c(scope), self.u32c(sem));
                 if flags & 1 != 0 {
@@ -1377,7 +1452,11 @@ impl<'a> Conv<'a> {
                         continue;
                     }
                     let ptr = self.raw_dword_ptr(h, a[1], Some((a[2], k)), "a raw load")?;
-                    let x = self.emit(op::LOAD, u32t, &[ptr]);
+                    let mut ops = vec![ptr];
+                    if writable_view(h) {
+                        ops.extend(self.pointer_ops(false));
+                    }
+                    let x = self.emit(op::LOAD, u32t, &ops);
                     fields.push(Field::Id(if float { self.emit(op::BITCAST, f32t, &[x]) } else { x }));
                 }
                 fields.push(Field::No("a raw load's status (CheckAccessFullyMapped)"));
@@ -1399,7 +1478,9 @@ impl<'a> Conv<'a> {
                         xv = self.emit(op::BITCAST, u32t, &[xv]);
                     }
                     let ptr = self.raw_dword_ptr(h, a[1], Some((a[2], k)), "a raw store")?;
-                    self.void(op::STORE, &[ptr, xv]);
+                    let mut ops = vec![ptr, xv];
+                    ops.extend(self.pointer_ops(true));
+                    self.void(op::STORE, &ops);
                 }
                 Ok(())
             }
@@ -1505,7 +1586,9 @@ impl<'a> Conv<'a> {
                 }
                 let v4 = self.b.vector(scalar, 4);
                 let texel = self.emit(op::COMPOSITE_CONSTRUCT, v4, &parts);
-                self.void(op::IMAGE_WRITE, &[img, coords, texel]);
+                let mut ops = vec![img, coords, texel];
+                ops.extend(self.texel_ops(true, 0, &[]));
+                self.void(op::IMAGE_WRITE, &ops);
                 Ok(())
             }
             // attributeAtVertex(id, row, col, vertex)
@@ -1684,7 +1767,8 @@ impl<'a> Conv<'a> {
         if read_only {
             self.b.member_decorate(s, 0, deco::NON_WRITABLE, &[]);
         }
-        if coherent {
+        // (under the memory model each access says it instead: `Coherent` is not allowed there)
+        if coherent && self.vmm.is_none() {
             self.b.member_decorate(s, 0, deco::COHERENT, &[]);
         }
         s
@@ -2169,9 +2253,9 @@ impl<'a> Conv<'a> {
             return Err("a texture load with offsets".into());
         }
         let r = if uav {
-            if ms == 1 {
-                ops.extend([0x40, self.val(a[1])?]);
-            }
+            let own = if ms == 1 { (0x40, vec![self.val(a[1])?]) } else { (0, vec![]) };
+            let more = self.texel_ops(false, own.0, &own.1);
+            ops.extend(more);
             self.emit(op::IMAGE_READ, v4, &ops)
         } else {
             if ms == 1 {
@@ -2200,7 +2284,11 @@ impl<'a> Conv<'a> {
             _ => self.b.ty(Type::Int(32, true)),
         };
         let v4 = self.b.vector(scalar, 4);
-        let r = self.emit(if uav { op::IMAGE_READ } else { op::IMAGE_FETCH }, v4, &[img, i]);
+        let mut ops = vec![img, i];
+        if uav {
+            ops.extend(self.texel_ops(false, 0, &[]));
+        }
+        let r = self.emit(if uav { op::IMAGE_READ } else { op::IMAGE_FETCH }, v4, &ops);
         self.four(v, r, dx.ends_with(".f32"), st)
     }
 

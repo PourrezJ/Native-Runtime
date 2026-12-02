@@ -91,7 +91,9 @@ fn gpu() -> Result<Gpu, String> {
             .descriptor_binding_partially_bound(true)
             .shader_storage_buffer_array_non_uniform_indexing(true)
             .shader_sampled_image_array_non_uniform_indexing(f12.shader_sampled_image_array_non_uniform_indexing == v::TRUE)
-            .shader_uniform_buffer_array_non_uniform_indexing(f12.shader_uniform_buffer_array_non_uniform_indexing == v::TRUE);
+            .shader_uniform_buffer_array_non_uniform_indexing(f12.shader_uniform_buffer_array_non_uniform_indexing == v::TRUE)
+            .vulkan_memory_model(f12.vulkan_memory_model == v::TRUE)
+            .vulkan_memory_model_device_scope(f12.vulkan_memory_model_device_scope == v::TRUE);
         let mut on13 = v::PhysicalDeviceVulkan13Features::default().shader_demote_to_helper_invocation(true);
         let features = v::PhysicalDeviceFeatures::default().fragment_stores_and_atomics(true).shader_int64(core.shader_int64 == v::TRUE);
         let queues = [v::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&[1.0])];
@@ -924,5 +926,101 @@ fn a_d16_access_through_an_integer_table_view_passes_the_halves_bits() {
         for b in [ub, table, raw, src, dst] {
             g.free(b);
         }
+    }
+}
+
+/// Threads that hand each other values through a typed view across a group barrier: 1,024
+/// threads (32 host waves), each first reads a slot of some other wave (thread id * 7 mod
+/// 1,024; 0 yet, so every wave's unit has most lines cached), then, after a barrier, writes its
+/// own slot, and after a second barrier reads its partner's (thread id * 13 + 5 mod 1,024) and
+/// stores it plus the first read. The console's group of 16 waves shares one cache and
+/// reads the partner's write; on RADV a group runs over both compute units of a work-group
+/// processor, and under the GLSL memory model (where a texel buffer's `Coherent` is dropped) a
+/// thread re-read the line its unit cached at its first read: the face network's
+/// FormulaOperation read 0 or an old value in a tenth of its results (run l-fo2). The
+/// program takes the Vulkan memory model and each view access its availability or visibility
+/// (`uav_exchange`).
+#[test]
+fn threads_exchanging_through_a_view_across_a_group_barrier_read_each_others_writes() {
+    use crate::emit::{SLOT_STRIDES, VIEW_INTEGER};
+    let (h, spirv) = through_engine(&exchange_program(), &[], &[]);
+    let w = spirv.unwrap();
+    // The module's memory model is Vulkan's, and every view read names its visibility.
+    let model = w.windows(3).any(|x| x == [0x0003_000E, 0, 3]);
+    assert!(model, "OpMemoryModel Logical Vulkan");
+    let Some(g) = card() else { return };
+    let slot = 1u32;
+    let mut user = vec![0u32; (h.user_data_dwords().max(4) as usize).next_multiple_of(4)];
+    for u in &h.user_data {
+        if u.root == crate::RootType::Table {
+            user[u.index as usize] = slot * 32;
+        }
+    }
+    let mut words = vec![0u32; 8];
+    words[slot as usize] = VIEW_INTEGER | 4;
+    words[slot as usize + 1] = VIEW_INTEGER | 4;
+    for run in 0..4 {
+        let (ub, table) = (g.buffer(&user), g.buffer(&words));
+        let (ex, ex_view) = g.texel(&[0u32; 1024], v::Format::R32_UINT);
+        let (out, out_view) = g.texel(&[0u32; 1024], v::Format::R32_UINT);
+        dispatch(&g, &w, |s| {
+            s.buffer(&g, super::set::FIXED, super::binding::USER_DATA, 0, &ub);
+            if s.kinds.contains_key(&(super::set::ROOT, u32::from(SLOT_STRIDES))) {
+                s.buffer(&g, super::set::ROOT, u32::from(SLOT_STRIDES), 0, &table);
+            }
+            s.texel(&g, super::set::VIEWS, super::binding::image(true, 0, super::binding::SHAPE_BUFFER), slot, ex_view);
+            s.texel(&g, super::set::VIEWS, super::binding::image(true, 0, super::binding::SHAPE_BUFFER), slot + 1, out_view);
+        });
+        let read = g.read(&out);
+        let wrong: Vec<(usize, u32)> = read.iter().enumerate().filter(|&(t, &x)| x != (t as u32 * 13 + 5) % 1024 + 1).map(|(t, &x)| (t, x)).take(8).collect();
+        assert!(wrong.is_empty(), "run {run}: threads that did not read their partner's write (thread, value): {wrong:?}, on {}", g.name);
+        unsafe {
+            g.device.destroy_buffer_view(ex_view, None);
+            g.device.destroy_buffer_view(out_view, None);
+        }
+        for b in [ub, table, ex, out] {
+            g.free(b);
+        }
+    }
+}
+
+/// The exchange: table entry 0 the shared slots, entry 1 the results (typed views, R32_UINT).
+fn exchange_program() -> crate::native::NativeProgram {
+    use crate::native::{ComputeIo, HwStage, StageIo};
+    use t::{endpgm, int, sop1, vop1, vop2};
+    let mubuf = |op: u32, vdata: u32, vaddr: u32, srsrc: u32| [0x38 << 26 | op << 18 | 1 << 13, 0x80 << 24 | (srsrc >> 2) << 16 | vdata << 8 | vaddr];
+    let mut words = vec![
+        sop1("s_mov_b32", 5, int(0)), // s5 = 0 (the table pointer's high half)
+        0xF408_0202, 0xFA00_0000,     // s_load_dwordx4 s[8:11], s[4:5], 0x0 (entry 0)
+        0xF408_0302, 0xFA00_0020,     // s_load_dwordx4 s[12:15], s[4:5], 0x20 (entry 1)
+        vop2("v_mul_u32_u24", 6, int(7), 0), // v6 = thread id * 7 (a slot of some other wave)
+        vop2("v_and_b32", 6, 255, 6), 0x3FF, //   mod 1024
+        vop2("v_mul_u32_u24", 8, int(13), 0), // v8 = (thread id * 13 + 5) mod 1024 (its partner)
+        vop2("v_add_nc_u32", 8, int(5), 8),
+        vop2("v_and_b32", 8, 255, 8), 0x3FF,
+        vop1("v_mov_b32", 3, int(0)), // v[3:5] = 0 (the stores' other channels)
+        vop1("v_mov_b32", 4, int(0)),
+        vop1("v_mov_b32", 5, int(0)),
+        0xBF8C_C07F,                  // s_waitcnt lgkmcnt(0)
+    ];
+    words.extend(mubuf(0, 7, 6, 8)); // buffer_load_format_x v7, v6, s[8:11], 0 idxen (lines of every wave, 0 yet)
+    words.extend([0xBF8C_0070, 0xBF8A_0000]); // s_waitcnt vmcnt(0) & lgkmcnt(0); s_barrier
+    words.push(vop2("v_add_nc_u32", 2, int(1), 0)); // v2 = thread id + 1
+    words.extend(mubuf(7, 2, 0, 8)); // buffer_store_format_xyzw v[2:5], v0, s[8:11], 0 idxen
+    words.extend([0xBBFD_0000, 0xBF8A_0000]); // s_waitcnt_vscnt null, 0; s_barrier
+    words.extend(mubuf(0, 1, 8, 8)); // buffer_load_format_x v1, v8, s[8:11], 0 idxen (the partner's write)
+    words.push(0xBF8C_3F70); // s_waitcnt vmcnt(0)
+    words.push(vop2("v_add_nc_u32", 2, t::vr(7), 1)); // v2 = the partner's value, plus the 0 read first (kept)
+    words.extend(mubuf(7, 2, 0, 12)); // buffer_store_format_xyzw v[2:5], v0, s[12:15], 0 idxen
+    words.push(endpgm());
+    let table = |at| crate::UsedResource { kind: crate::ResourceType::Uav, root: crate::RootType::Table, table_offset_dwords: at, lower_bound: 0, stride: 4, dwords: 4, user_data: 4, slot: 1 };
+    crate::native::NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![crate::RootParam { root: crate::RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 }],
+        used: vec![table(0), table(8)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1024, 1, 1] }),
+        code: t::bytes_of(&words),
     }
 }
