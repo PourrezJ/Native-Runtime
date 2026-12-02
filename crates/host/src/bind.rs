@@ -1328,13 +1328,27 @@ unsafe extern "win64" fn get_module_handle_w(name: *const u16) -> usize {
     if name.is_null() {
         return EXE_BASE.load(Ordering::Relaxed);
     }
-    handle_of(&wide(name)).unwrap_or_else(|| GetModuleHandleW(name))
+    module_handle(&wide(name)).unwrap_or_else(|| GetModuleHandleW(name))
 }
 unsafe extern "win64" fn get_module_handle_a(name: *const u8) -> usize {
     if name.is_null() {
         return EXE_BASE.load(Ordering::Relaxed);
     }
-    handle_of(&narrow(name)).unwrap_or_else(|| GetModuleHandleA(name))
+    module_handle(&narrow(name)).unwrap_or_else(|| GetModuleHandleA(name))
+}
+
+/// GetModuleHandle's answer where it is ours to give: a module we mapped or a console library
+/// (`handle_of`), and 0 with ERROR_MOD_NOT_FOUND for a library of the game's folder that is not
+/// loaded yet, as Windows answers (a caller that asks before loading, as the game's upscaler
+/// loader does, then loads it: a handle by name there would stand for nothing, and every
+/// GetProcAddress on it would give 0). None: Windows' own libraries.
+fn module_handle(name: &str) -> Option<usize> {
+    handle_of(name).or_else(|| {
+        Host::is_game_dll(&norm(name)).map(|_| {
+            unsafe { SetLastError(126) };
+            0
+        })
+    })
 }
 
 /// The file a handle of ours stands for: the game's exe for no handle, as Windows would say.

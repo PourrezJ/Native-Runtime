@@ -18,6 +18,7 @@ pub mod affinity;
 pub mod audio;
 pub mod com;
 mod crt;
+pub mod env;
 pub mod extra;
 pub mod fault;
 pub mod files;

@@ -164,6 +164,7 @@ pub fn written() -> &'static [(&'static str, usize)] {
         ]);
         all.extend(crate::window::written());
         all.extend(crate::extra::written());
+        all.extend(crate::env::written());
         all
     })
 }
