@@ -913,6 +913,24 @@ fn in_waves_of_32<'a>(card: &vk::Card, stage: raw::PipelineShaderStageCreateInfo
     if lanes == 32 && (f.min_subgroup_size == 0 || f.max_subgroup_size == 32) {
         return Ok(stage);
     }
+    // Measuring switch `ONYX_WAVE_FREE=1`: a program with no wave operation is left at the width
+    // the card runs it by itself (64 lanes on AMD), not held to 32: what holding every program
+    // to 32 costs. Counted by kind, said every 2^k programs.
+    {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+        let free = *FREE.get_or_init(|| std::env::var("ONYX_WAVE_FREE").as_deref() == Ok("1"));
+        let n = COUNTS[lane_dependent as usize].fetch_add(1, Relaxed) + 1;
+        let all = COUNTS[0].load(Relaxed) + COUNTS[1].load(Relaxed);
+        if all.is_power_of_two() && all >= 256 {
+            eprintln!("facade: programs given a wave width so far: {} with no wave operation ({}), {} with wave operations (held to 32 lanes); the card's own width is {lanes}", COUNTS[0].load(Relaxed), if free { "left at the card's width: ONYX_WAVE_FREE=1" } else { "held to 32 lanes" }, COUNTS[1].load(Relaxed));
+        }
+        let _ = n;
+        if free && !lane_dependent {
+            return Ok(stage);
+        }
+    }
     if !(f.min_subgroup_size..=f.max_subgroup_size).contains(&32) || !f.required_subgroup_size_stages.contains(stage.stage) {
         return unpinned(lanes, lane_dependent).map(|()| stage).map_err(|e| format!("a {:?} program with wave operations: {} {e}", stage.stage, card.name()));
     }
