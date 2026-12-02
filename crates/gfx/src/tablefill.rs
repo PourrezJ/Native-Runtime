@@ -24,6 +24,11 @@ static REFRESHED: host::Counter = host::Counter::new("gfx: bound objects our tab
 static CHECKED: host::Counter = host::Counter::new("gfx table check: tables walked again after the game filled them (site gfx_table_check)");
 static COMPARED: host::Counter = host::Counter::new("gfx table check: records compared");
 static DIFFER: host::Counter = host::Counter::new("gfx table check: records our walk would have filled otherwise than the game did");
+static SAME_PRESENT: host::Counter = host::Counter::new("gfx table check: tables whose layout and records were those of a table filled earlier in the same present");
+static LAST_PRESENT: host::Counter = host::Counter::new("gfx table check: tables whose layout and records were last filled in the present before");
+static RECENT: host::Counter = host::Counter::new("gfx table check: tables whose layout and records were last filled 2 to 60 presents before");
+static FRESH: host::Counter = host::Counter::new("gfx table check: tables whose layout and records were not filled in the 60 presents before");
+static REPEAT_RECORDS: host::Counter = host::Counter::new("gfx table check: records of tables filled before within 60 presents (the copies a kept table would spare)");
 static DIRTY_AFTER: host::Counter = host::Counter::new("gfx table check: dirty words still set after the game's fill (our walk would refresh there)");
 
 /// The context's fields, as offsets from the context the routine is given (exe: X-737).
@@ -179,9 +184,15 @@ pub(crate) unsafe extern "win64" fn check(_returned: usize, ctx: usize, layout: 
     crate::soon(&CHECKED);
     let mut n = 0u64;
     let mut differ = 0u64;
+    // What a kept table would be known by: the layout, and each record's place and bytes.
+    let mut key = 0x9e37_79b9_7f4a_7c15u64 ^ layout as u64;
     let dirty = unsafe {
         walk(ctx, layout, g, None, &mut |src, off| {
             n += 1;
+            key = (key ^ off as u64).wrapping_mul(0x2545_f491_4f6c_dd1d).rotate_left(29);
+            for w in 0..RECORD / 8 {
+                key = (key ^ *((src + w * 8) as *const u64)).wrapping_mul(0x2545_f491_4f6c_dd1d).rotate_left(29);
+            }
             let (ours, theirs) = (std::slice::from_raw_parts(src as *const u8, RECORD), std::slice::from_raw_parts((table + off) as *const u8, RECORD));
             if ours != theirs {
                 differ += 1;
@@ -192,10 +203,39 @@ pub(crate) unsafe extern "win64" fn check(_returned: usize, ctx: usize, layout: 
         })
     };
     COMPARED.add(n);
+    seen(key, n);
     if dirty > 0 {
         DIRTY_AFTER.add(dirty as u64);
     }
     let _ = differ;
+}
+
+/// A table of this key (layout and records) filled now: counted by how long ago one of the same
+/// key was filled. Keys of the last 60 presents are kept.
+fn seen(key: u64, records: u64) {
+    static KEPT: std::sync::Mutex<Option<(std::collections::HashMap<u64, u64>, u64)>> = std::sync::Mutex::new(None);
+    let now = host::meter::presents();
+    let mut g = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let (kept, pruned) = g.get_or_insert_with(|| (Default::default(), 0));
+    match kept.insert(key, now) {
+        Some(at) if at == now => {
+            crate::soon(&SAME_PRESENT);
+            REPEAT_RECORDS.add(records);
+        }
+        Some(at) if at + 1 == now => {
+            crate::soon(&LAST_PRESENT);
+            REPEAT_RECORDS.add(records);
+        }
+        Some(at) if at + 60 >= now => {
+            crate::soon(&RECENT);
+            REPEAT_RECORDS.add(records);
+        }
+        _ => crate::soon(&FRESH),
+    }
+    if now >= *pruned + 120 {
+        *pruned = now;
+        kept.retain(|_, at| *at + 60 >= now);
+    }
 }
 
 #[cfg(test)]
