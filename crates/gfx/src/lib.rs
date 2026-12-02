@@ -3402,12 +3402,15 @@ fn buffer_elem(format: u32) -> u64 {
 
 
 /// Whether `n` bytes at `p` can be read (committed, readable), to log what a pointer argument holds.
+/// Write-only pool tiles on the card are closed to the processor only while their bytes are
+/// there: they come back first (`mem::processor_reads`), as a read's fault would bring them.
 #[allow(dead_code)]
 pub fn readable(p: usize, n: usize) -> bool {
     use windows::Win32::System::Memory::*;
     if p < 0x10000 {
         return false;
     }
+    mem::processor_reads(p, n);
     let mut m = MEMORY_BASIC_INFORMATION::default();
     let got = unsafe { VirtualQuery(Some(p as *const c_void), &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
     got != 0 && m.State == MEM_COMMIT && (m.Protect.0 & 0xee) != 0 && (m.Protect.0 & 0x101) == 0 && p + n <= m.BaseAddress as usize + m.RegionSize
