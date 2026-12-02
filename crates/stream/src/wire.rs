@@ -667,6 +667,15 @@ fn check_look(l: &mut Live) {
         }
         *at = Some(std::time::Instant::now());
     }
+    // The texture ledger every 30 s as well: a run ended by a time limit writes none at its end.
+    static LEDGER: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    {
+        let mut at = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+        if at.is_none_or(|t| t.elapsed().as_secs() >= 30) {
+            *at = Some(std::time::Instant::now());
+            crate::ledger::write();
+        }
+    }
     let Some(c) = l.card.as_ref() else { return };
     let mut again = Vec::new();
     for (key, ticket, at, len) in crate::check::due(if crate::check::resend() { 128 << 20 } else { 32 << 20 }) {
