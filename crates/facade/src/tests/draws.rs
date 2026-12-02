@@ -1383,6 +1383,79 @@ fn typed_buffer_views_start_at_any_texel() {
     }
 }
 
+/// A typed buffer view goes once no shader-visible slot has shown it for two sweeps (one kept
+/// until its buffer went was a leak: 1.63 million views at second 450, run t-final): a slot's view
+/// replaced, the view is dead after the sweeps, and a copy of a record that still keeps its
+/// descriptor (a CPU-only heap's, as gfx's view cache's) makes it again; a view still shown stays.
+#[test]
+fn a_typed_buffer_view_shown_nowhere_goes_and_a_copy_makes_it_again() {
+    use crate::views::{texel_live, texel_sweep, Descriptor};
+    // Every write made, those held for the card's address map too.
+    let flush_batches = || crate::views::flush_held(false);
+    unsafe {
+        let dev = device();
+        let data = uploaded(&dev, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let ty = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let (_heap, start) = visible(&dev, ty, 4);
+        let cpu: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: ty, NumDescriptors: 2, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 }).unwrap();
+        let staged = cpu.GetCPUDescriptorHandleForHeapStart();
+        // R32_UINT views at elements 1 and 2.
+        let typed = |first: u64| D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT(42), ViewDimension: D3D12_SRV_DIMENSION(1), Shader4ComponentMapping: 0x1688, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: 3, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAGS(0) } } };
+        dev.CreateShaderResourceView(&data, Some(&typed(1)), staged);
+        dev.CopyDescriptorsSimple(1, slot(start, 0), staged, ty);
+        dev.CreateShaderResourceView(&data, Some(&typed(2)), slot(start, 1));
+        flush_batches();
+        let id_at = |k: usize| match crate::descriptors::made_at(slot(start, k)) {
+            Some(Descriptor::Texel(_, _, id)) => id,
+            other => panic!("slot {k}: {other:?}"),
+        };
+        let (first, second) = (id_at(0), id_at(1));
+        assert!(texel_live(first) && texel_live(second));
+        // Slot 0 shows a null view now: its typed view is shown nowhere.
+        dev.CreateShaderResourceView(None, Some(&typed(1)), slot(start, 0));
+        flush_batches();
+        for _ in 0..3 {
+            texel_sweep();
+        }
+        assert!(!texel_live(first), "a view shown nowhere for two sweeps goes");
+        assert!(texel_live(second), "a view a slot shows stays");
+        // The staged record keeps the descriptor of the view that went: a copy makes it again.
+        dev.CopyDescriptorsSimple(1, slot(start, 2), staged, ty);
+        flush_batches();
+        let again = id_at(2);
+        assert!(again != first && texel_live(again), "the copy made the view again ({again:#x}, the one that went {first:#x})");
+        assert!(matches!(crate::descriptors::made_at(staged), Some(Descriptor::Texel(_, _, id)) if id == again), "the staged record keeps the new one");
+    }
+}
+
+/// The list of where a resource is shown is kept short (each slot's notes in turn, the slots
+/// showing another resource now taken out), and a slot that showed it, then others, then it
+/// again is still found: made null when the resource goes, and a slot that shows another now is
+/// left as it is.
+#[test]
+fn a_slot_showing_a_resource_again_after_many_others_is_made_null_when_it_goes() {
+    use crate::views::Descriptor;
+    unsafe {
+        let dev = device();
+        let ty = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let (_heap, start) = visible(&dev, ty, 2);
+        let raw = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT(1), ViewDimension: D3D12_SRV_DIMENSION(1), Shader4ComponentMapping: 0x1688, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 4, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAGS(1) } } };
+        let (a, b) = (uploaded(&dev, &[1; 4]), uploaded(&dev, &[2; 4]));
+        // Slot 0 shows a and b in turn, many times (each a note), and a at the end; slot 1 shows a, then b.
+        for k in 0..200 {
+            dev.CreateShaderResourceView(if k % 2 == 0 { &b } else { &a }, Some(&raw), slot(start, 0));
+        }
+        dev.CreateShaderResourceView(&a, Some(&raw), slot(start, 1));
+        dev.CreateShaderResourceView(&b, Some(&raw), slot(start, 1));
+        crate::views::flush_held(false);
+        assert!(matches!(crate::descriptors::made_at(slot(start, 0)), Some(Descriptor::Buffer(..))));
+        drop(a);
+        crate::views::flush_held(false);
+        assert!(matches!(crate::descriptors::made_at(slot(start, 0)), Some(Descriptor::Null(_))), "the slot showing a when it went: null ({:?})", crate::descriptors::made_at(slot(start, 0)));
+        assert!(matches!(crate::descriptors::made_at(slot(start, 1)), Some(Descriptor::Buffer(..))), "the slot showing b: as it was");
+    }
+}
+
 /// A shader-visible slot showing a view of a resource that is then let go is given the null
 /// descriptor: a program that reads it afterwards reads zeros (not memory the resource's
 /// address went on to), and the card goes on.

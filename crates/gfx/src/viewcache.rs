@@ -6,7 +6,13 @@
 //! An entry holds a reference on its resources, so their addresses cannot be reused under it.
 //! Every 64 presents the entries whose resources only the cache still holds, and those not used
 //! in the last 64 presents (views of per-frame data at addresses that do not come back), are
-//! let go and their slots reused: the cache holds about 64 presents' distinct views at most.
+//! let go and their slots reused 64 presents later: the cache holds about 128 presents' distinct
+//! views at most.
+//!
+//! Each thread keeps the views it asked for (`NEAR`: key -> slot and the slot's generation), so
+//! a view asked again takes no shared lock: its slot's generation, read before and after the copy,
+//! says it was not let go meanwhile (a slot let go is taken again only 64 presents later, so a
+//! copy that read an unchanged generation on both sides copied the view it asked for).
 
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -25,8 +31,6 @@ type Key = (u8, usize, usize, [u64; 5]);
 
 struct Entry {
     slot: u32,
-    /// The present it was last used at.
-    used: u64,
     _res: Option<ID3D12Resource>,
     _counter: Option<ID3D12Resource>,
 }
@@ -37,14 +41,35 @@ struct Entry {
 const SHARDS: usize = 64;
 static CACHE: [Mutex<Option<host::fast::FastMap<Key, Entry>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
 
-/// The cache's slots: its heaps of `CHUNK` each, the next never used, the given back.
+/// The cache's slots: its heaps of `CHUNK` each, the next never used, the given back (taken
+/// again), and those let go at the last 64th present (given back at the next).
 #[derive(Default)]
 struct Slots {
     heaps: Vec<ID3D12DescriptorHeap>,
     next: u32,
     free: Vec<u32>,
+    resting: Vec<u32>,
 }
-static SLOTS: Mutex<Slots> = Mutex::new(Slots { heaps: Vec::new(), next: 0, free: Vec::new() });
+static SLOTS: Mutex<Slots> = Mutex::new(Slots { heaps: Vec::new(), next: 0, free: Vec::new(), resting: Vec::new() });
+
+/// Per slot, read with no lock: the present its view was last used at, and its generation (one
+/// more at each letting go).
+struct Meta {
+    used: std::sync::atomic::AtomicU64,
+    generation: std::sync::atomic::AtomicU32,
+}
+static METAS: [std::sync::OnceLock<Box<[Meta]>>; MOST_HEAPS] = [const { std::sync::OnceLock::new() }; MOST_HEAPS];
+fn meta(slot: u32) -> &'static Meta {
+    &METAS[(slot / CHUNK) as usize].get().expect("a slot of a heap made")[(slot % CHUNK) as usize]
+}
+
+thread_local! {
+    /// The views this thread asked for: key -> (slot, the slot's generation then).
+    static NEAR: std::cell::RefCell<host::fast::FastMap<Key, (u32, u32)>> = std::cell::RefCell::new(Default::default());
+}
+/// Views a thread keeps (`NEAR`) before it lets all go.
+const NEAR_MOST: usize = 1 << 15;
+static NEAR_HITS: host::Counter = host::Counter::new("gfx: views copied from the view cache found in the thread's own list (no lock)");
 /// Each heap's first handle (0: not made), read with no lock at every copy.
 const MOST_HEAPS: usize = 256;
 static STARTS: [std::sync::atomic::AtomicUsize; MOST_HEAPS] = [const { std::sync::atomic::AtomicUsize::new(0) }; MOST_HEAPS];
@@ -106,6 +131,7 @@ fn take_slot(dev: &ID3D12Device) -> Option<u32> {
             }
         };
         INCR.store(unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize, std::sync::atomic::Ordering::Relaxed);
+        let _ = METAS[g.heaps.len()].set((0..CHUNK).map(|_| Meta { used: Default::default(), generation: Default::default() }).collect());
         STARTS[g.heaps.len()].store(unsafe { h.GetCPUDescriptorHandleForHeapStart() }.ptr, std::sync::atomic::Ordering::Release);
         g.heaps.push(h);
     }
@@ -118,14 +144,33 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
     if !on() {
         return make(dest);
     }
-    let now = PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let now = PRESENTS.load(Relaxed);
     let _part = crate::part(211, "part the view cache (lookup, and the copy after)");
+    let used = |m: &Meta| {
+        if m.used.load(Relaxed) != now {
+            m.used.store(now, Relaxed);
+        }
+    };
+    // The thread's own list first: no lock.
+    if let Some((slot, generation)) = NEAR.with(|n| n.borrow().get(&key).copied()).filter(|_| !crate::views::off('n')) {
+        let m = meta(slot);
+        if m.generation.load(Acquire) == generation {
+            used(m);
+            unsafe { dev.CopyDescriptorsSimple(1, dest, handle(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+            if m.generation.load(Acquire) == generation {
+                crate::soon(&NEAR_HITS);
+                return;
+            }
+        }
+        NEAR.with(|n| n.borrow_mut().remove(&key));
+    }
     let mut g = CACHE[shard(&key)].lock().unwrap();
     let map = g.get_or_insert_with(Default::default);
     let slot = match map.get_mut(&key) {
         Some(e) => {
             crate::soon(&HITS);
-            e.used = now;
+            used(meta(e.slot));
             e.slot
         }
         None => {
@@ -137,10 +182,20 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
             };
             make(handle(slot));
             crate::soon(&MADE);
-            map.insert(key, Entry { slot, used: now, _res: owned(res), _counter: owned(counter) });
+            used(meta(slot));
+            map.insert(key, Entry { slot, _res: owned(res), _counter: owned(counter) });
             slot
         }
     };
+    // Its generation is the entry's while the shard's lock is held (a slot is let go under it).
+    let generation = meta(slot).generation.load(Acquire);
+    NEAR.with(|n| {
+        let mut n = n.borrow_mut();
+        if n.len() >= NEAR_MOST {
+            n.clear();
+        }
+        n.insert(key, (slot, generation));
+    });
     // The copy outside the lock (on Linux a copy into a shader-visible heap writes the Vulkan
     // descriptor: every thread's views queued behind it). The entry stays: it was used at this
     // present, and its resources are the caller's too, so `frame_done` lets go of neither.
@@ -482,13 +537,20 @@ pub(crate) fn frame_done() {
         let mut g = shard.lock().unwrap();
         let Some(map) = g.as_mut() else { continue };
         map.retain(|_, e| {
-            let keep = now - e.used <= 64 && refs(&e._res) > 1 && refs(&e._counter) > 1;
+            let m = meta(e.slot);
+            let keep = now.saturating_sub(m.used.load(std::sync::atomic::Ordering::Relaxed)) <= 64 && refs(&e._res) > 1 && refs(&e._counter) > 1;
             if !keep {
+                // A thread's own list finds it let go (`NEAR`).
+                m.generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 gone.push(e.slot);
             }
             keep
         });
     }
     FREED.add(gone.len() as u64);
-    SLOTS.lock().unwrap().free.extend(gone);
+    // Taken again only at the next letting go: a copy from a slot let go (its generation read
+    // before) is long over by then.
+    let mut s = SLOTS.lock().unwrap();
+    let rested = std::mem::replace(&mut s.resting, gone);
+    s.free.extend(rested);
 }

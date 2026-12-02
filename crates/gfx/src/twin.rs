@@ -8,13 +8,15 @@
 //! unordered layout except around its copies.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// Real depth texture -> its twin.
-static TWINS: Mutex<Option<HashMap<usize, Arc<Twin>>>> = Mutex::new(None);
+/// Read at every view made of a texture (`of`), by the game's threads at once, and changed at a
+/// depth texture's making and release: a lock whose readers write no shared line.
+static TWINS: host::ReadMostly<Option<HashMap<usize, Arc<Twin>>>> = host::ReadMostly::new(None);
 
 pub(crate) static MADE: host::Counter = host::Counter::new("gfx: depth textures the console lets shaders write, given a colour twin the shaders write");
 /// ponytail: the twin takes no target views (none seen, lane H); a target view on a twinned
@@ -142,16 +144,16 @@ const SYNC_KB: [&str; 2] = ["gfx: depth-twin sync KB copied twin -> depth", "gfx
 
 pub(crate) fn add(depth: usize, twin: Twin) {
     ANY.store(true, std::sync::atomic::Ordering::Relaxed);
-    TWINS.lock().unwrap().get_or_insert_with(HashMap::new).insert(depth, Arc::new(twin));
+    TWINS.write().get_or_insert_with(HashMap::new).insert(depth, Arc::new(twin));
 }
 
 pub(crate) fn of(depth: usize) -> Option<Arc<Twin>> {
-    TWINS.lock().unwrap().as_ref()?.get(&depth).cloned()
+    TWINS.read().as_ref()?.get(&depth).cloned()
 }
 
 /// At the depth texture's release: the twin, to be held until the card is past.
 pub(crate) fn remove(depth: usize) -> Option<Arc<Twin>> {
-    TWINS.lock().unwrap().as_mut()?.remove(&depth)
+    TWINS.write().as_mut()?.remove(&depth)
 }
 
 /// What a game barrier entry on a depth texture with a twin needs around the game's batch.

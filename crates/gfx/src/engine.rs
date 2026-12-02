@@ -1516,7 +1516,8 @@ fn decoded(rec: [u64; 4], buffer: bool) -> String {
 /// counts) holds a view of its own; one that does not (never written, or its host slot since
 /// another slot's) is given a null view of the program's kind before the draw.
 fn fill_holes(st: &ListState, layout: &Layout) {
-    let Some(dev) = crate::device() else { return };
+    // Borrowed: a reference taken at each draw was a count every recording thread wrote.
+    let Some(dev) = crate::device_ref() else { return };
     let mut filled = false;
     let now = host::meter::presents();
     for b in &layout.binds {
@@ -1549,7 +1550,7 @@ fn fill_holes(st: &ListState, layout: &Layout) {
                 if NAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
                     host::log!("gfx: a null view given at table {param} entry {i} ({}; game slot {:?}, the game's record {rec:x?}) of program {}", if crate::views::written(game) == Some(true) { "its host slot taken by another game slot" } else { "never written" }, crate::views::get().and_then(|v| v.game_slot(game)), b.key);
                 }
-                crate::views::fill_null(&dev, game, uav, dim);
+                crate::views::fill_null(dev, game, uav, dim);
                 filled = true;
             }
         };

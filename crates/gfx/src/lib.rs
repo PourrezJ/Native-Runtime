@@ -1811,7 +1811,9 @@ unsafe extern "win64" fn dev_create_heap(this: *mut c_void, desc: *const D3D12_D
         if start == 0 {
             host::stop!("gfx: no memory for a descriptor heap's game handles", return E_OUTOFMEMORY);
         }
-        add_heap(Range { start, end: start + bytes, step, real, real_start });
+        // Never let go, as the heap's game handles are not (`HEAPS`).
+        let side: Option<&'static [views::Side]> = (d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV).then(|| &*Box::leak((0..d.NumDescriptors).map(|_| views::Side::default()).collect::<Box<[_]>>()));
+        add_heap(Range { start, end: start + bytes, step, real, real_start, side });
         let hr = unsafe { give(Kind::Heap, r.clone(), out, "a descriptor heap") };
         if hr.is_ok() {
             pre(unsafe { *out }).shadow.store(start, Relaxed);
@@ -1935,6 +1937,8 @@ fn record_root(key: u64, blob: &[u8]) {
 struct Range {
     /// The game's handles: memory of its own (X-548) from `start` to `end`.
     start: usize,
+    /// A view heap's: what gfx keeps beside each slot's view (views.rs `Side`), by slot.
+    side: Option<&'static [views::Side]>,
     /// The driver's first handle.
     real_start: usize,
     end: usize,
@@ -1974,9 +1978,37 @@ fn find_heap<T>(f: impl Fn(&Range) -> Option<T>) -> Option<T> {
     MORE_HEAPS.read().unwrap().iter().find_map(f)
 }
 
+/// Which of our ordinary heaps holds game handle `h`, the heap this thread found last looked at
+/// first (a view maker asks several times for one handle, and a thread's handles are mostly in
+/// one heap): `f` of it.
+fn heap_of<T>(h: usize, f: impl Fn(&Range) -> T) -> Option<T> {
+    thread_local! {
+        static LAST: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    let n = HEAPS_N.load(Acquire);
+    let has = |r: &&Range| (r.start..r.end).contains(&h);
+    let last = LAST.get();
+    if let Some(r) = HEAPS[..n].get(last).and_then(|r| r.get()).filter(has) {
+        return Some(f(r));
+    }
+    if let Some(i) = HEAPS[..n].iter().position(|r| r.get().is_some_and(|r| has(&r))) {
+        LAST.set(i);
+        return HEAPS[i].get().map(f);
+    }
+    if n < MOST_HEAPS {
+        return None;
+    }
+    MORE_HEAPS.read().unwrap().iter().find(has).map(f)
+}
+
+/// What gfx keeps beside the view at a game handle in one of our ordinary view heaps (None: no
+/// slot of one).
+pub(crate) fn side(h: usize) -> Option<&'static views::Side> {
+    heap_of(h, |r| r.side.and_then(|s| s.get((h - r.start) / r.step))).flatten()
+}
 /// The real handle behind a game handle in one of our ordinary heaps.
 pub(crate) fn in_heaps(h: usize) -> Option<usize> {
-    find_heap(|r| (r.start..r.end).contains(&h).then(|| r.real_start + (h - r.start) / r.step * r.real))
+    heap_of(h, |r| r.real_start + (h - r.start) / r.step * r.real)
 }
 /// The game handle behind a real handle in one of our ordinary heaps (`in_heaps` the other way).
 pub(crate) fn game_handle_of(real: usize) -> Option<usize> {
@@ -2023,8 +2055,8 @@ impl Drop for Copied {
 }
 fn show(game: usize) {
     if in_heaps(game).is_none() {
-        if let (Some(v), Some(dev)) = (views::get(), device()) {
-            v.publish(&dev, game);
+        if let (Some(v), Some(dev)) = (views::get(), device_ref()) {
+            v.publish(dev, game);
         }
     }
 }

@@ -8,9 +8,10 @@
 //! contiguous host range. Any other slot gets a host slot at its first write and keeps it (the
 //! game never frees persistent slots, X-237).
 //!
-//! A shader-visible heap cannot be read by the processor, not even by a descriptor copy, so every
-//! host slot also lives in a CPU-only mirror heap: views are written and copied there, and each
-//! written slot is then copied into the shader-visible heap.
+//! A shader-visible heap cannot be read by the processor, not even by a descriptor copy, so on
+//! Windows every host slot also lives in a CPU-only mirror heap: views are written and copied
+//! there, and each written slot is then copied into the shader-visible heap. On Linux the host
+//! heap is its own mirror (`MIRROR`).
 
 use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::sync::{Arc, OnceLock};
@@ -64,13 +65,34 @@ pub(crate) fn host_slots_on(dev: Option<&ID3D12Device>) -> u32 {
     })
 }
 
+/// Whether the host heap has a CPU-only mirror. Direct3D 12 lets no descriptor copy read a
+/// shader-visible heap, so on Windows every view is written into the mirror and copied from there
+/// into the shader-visible heap. The Linux device (facade) reads a shader-visible heap's records
+/// as it reads any heap's, so there the host heap is its own mirror: a view is written once, and
+/// each descriptor copy between table slots is one copy, not two (with a raw twin, two, not
+/// four), each the Vulkan descriptor write it was before.
+const MIRROR_ON_WINDOWS: bool = !cfg!(target_os = "linux");
+#[allow(non_snake_case)]
+fn MIRROR() -> bool {
+    MIRROR_ON_WINDOWS || off('m')
+}
+
+/// Diag `ONYX_VIEWS2_OFF=<letters>`: round 2 of the view changes turned back, each by its letter
+/// (m the mirror heap kept, f twins by game handle in a map, n no per-thread view cache, p no
+/// per-thread spare host slots): to find which one a fault follows.
+pub(crate) fn off(c: char) -> bool {
+    static S: OnceLock<String> = OnceLock::new();
+    S.get_or_init(|| std::env::var("ONYX_VIEWS2_OFF").unwrap_or_default()).contains(c)
+}
+
 pub(crate) struct Views {
     pub(crate) base: usize,
     slots: usize,
     pub(crate) host: ID3D12DescriptorHeap,
     host_cpu: usize,
-    /// Kept alive: the handles above point into it.
-    _mirror: ID3D12DescriptorHeap,
+    /// Kept alive: the handles above point into it. None where the host heap is its own mirror
+    /// (`MIRROR`).
+    _mirror: Option<ID3D12DescriptorHeap>,
     mirror_cpu: usize,
     host_gpu: u64,
     incr: usize,
@@ -116,6 +138,21 @@ pub(crate) struct Views {
     spare: std::sync::Mutex<std::collections::VecDeque<(u32, u64)>>,
 }
 
+/// A thread's own given-back host slots (`Views::give_back`), in the order given back: handed to
+/// the shared list when the thread ends.
+struct MySpare(std::cell::RefCell<std::collections::VecDeque<(u32, u64)>>);
+impl Drop for MySpare {
+    fn drop(&mut self) {
+        if let Some(v) = get() {
+            v.spare.lock().unwrap_or_else(|e| e.into_inner()).extend(self.0.borrow_mut().drain(..));
+        }
+    }
+}
+thread_local! {
+    static MY_SPARE: MySpare = MySpare(std::cell::RefCell::new(std::collections::VecDeque::new()));
+}
+const MY_SPARE_MOST: usize = 1 << 14;
+
 /// Presents a given-back host slot waits before it is taken again (lists in flight: two frames).
 const SPARE_AFTER: u64 = 3;
 /// Tests: presents added to the count (the meter counts none without a window).
@@ -147,7 +184,7 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
     let d = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: host_slots(), Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
     let host: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&d) }?;
     mem::ledger::descriptors("gfx: the view table's heap", &host);
-    let mirror: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, ..d }) }?;
+    let mirror: Option<ID3D12DescriptorHeap> = if MIRROR() { Some(unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, ..d }) }?) } else { None };
     let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
     let tdesc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: slots as u64 * 4, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
@@ -164,7 +201,7 @@ pub(crate) fn make(dev: &ID3D12Device, base: usize, slots: usize) -> windows::co
         slots,
         host_cpu: unsafe { host.GetCPUDescriptorHandleForHeapStart() }.ptr,
         host_gpu: unsafe { host.GetGPUDescriptorHandleForHeapStart() }.ptr,
-        mirror_cpu: unsafe { mirror.GetCPUDescriptorHandleForHeapStart() }.ptr,
+        mirror_cpu: unsafe { mirror.as_ref().unwrap_or(&host).GetCPUDescriptorHandleForHeapStart() }.ptr,
         _mirror: mirror,
         incr: unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize,
         host,
@@ -400,6 +437,14 @@ impl Views {
     /// when both run out.
     fn take_slot(&self) -> Option<u32> {
         let now = presents_now();
+        // The thread's own given-back slots first: no lock.
+        if let Some(h) = (!off('p')).then(|| MY_SPARE.with(|m| {
+            let mut m = m.0.borrow_mut();
+            m.front().is_some_and(|&(_, at)| at + SPARE_AFTER <= now).then(|| m.pop_front().unwrap().0)
+        })).flatten() {
+            crate::soon(&SPARES_TAKEN);
+            return Some(h);
+        }
         {
             let mut s = self.spare.lock().unwrap_or_else(|e| e.into_inner());
             if s.front().is_some_and(|&(_, at)| at + SPARE_AFTER <= now) {
@@ -411,8 +456,23 @@ impl Views {
         (n < self.ring_base()).then_some(n)
     }
     /// Host slot `h` (below the ring) is free from now on.
+    /// Into the thread's own list (`MY_SPARE`), which hands its oldest half to the shared one
+    /// once it holds `MY_SPARE_MOST`: a ring slot whose view changes between one with a twin and
+    /// one without gives its twin's slot back and takes one again, 87,000 times a second over
+    /// the game's threads under one lock (run u-s1).
     fn give_back(&self, h: u32) {
-        self.spare.lock().unwrap_or_else(|e| e.into_inner()).push_back((h, presents_now()));
+        let now = presents_now();
+        if off('p') {
+            return self.spare.lock().unwrap_or_else(|e| e.into_inner()).push_back((h, now));
+        }
+        let over = MY_SPARE.with(|m| {
+            let mut m = m.0.borrow_mut();
+            m.push_back((h, now));
+            (m.len() > MY_SPARE_MOST).then(|| m.drain(..MY_SPARE_MOST / 2).collect::<Vec<_>>())
+        });
+        if let Some(over) = over {
+            self.spare.lock().unwrap_or_else(|e| e.into_inner()).extend(over);
+        }
     }
     /// The host slot of a game slot, given at its first use.
     fn host_slot(&self, s: usize) -> u32 {
@@ -462,7 +522,7 @@ impl Views {
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
             }
         };
-        for base in [self.host_cpu, self.mirror_cpu] {
+        for base in if MIRROR() { vec![self.host_cpu, self.mirror_cpu] } else { vec![self.host_cpu] } {
             unsafe { dev.CreateShaderResourceView(None, Some(&d), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + n as usize * self.incr }) };
         }
         n
@@ -484,7 +544,10 @@ impl Views {
         self.slot_of(game).map(|s| self.host_slot(s))
     }
     fn mark(&self, h: u32) {
-        self.written[h as usize / 64].fetch_or(1 << (h % 64), Relaxed);
+        let w = &self.written[h as usize / 64];
+        if w.load(Relaxed) & 1 << (h % 64) == 0 {
+            w.fetch_or(1 << (h % 64), Relaxed);
+        }
     }
     fn was_written(&self, h: u32) -> bool {
         self.written[h as usize / 64].load(Relaxed) & (1 << (h % 64)) != 0
@@ -492,7 +555,16 @@ impl Views {
     /// After a write into the mirror at a game address: show it to the card.
     pub(crate) fn publish(&self, dev: &ID3D12Device, game: usize) {
         if let Some(s) = self.slot_of(game) {
-            self.publish_slot(dev, game, s, self.host_slot(s), None);
+            // A copy from another table slot (`carry_twin`) takes that slot's twin.
+            let from = match take_fresh(game) {
+                Some(Fresh::From(h)) => Some((h, self.twin_key(h))),
+                Some(f) => {
+                    FRESH.with(|c| *c.borrow_mut() = Some((game, f)));
+                    None
+                }
+                None => None,
+            };
+            self.publish_slot(dev, game, s, self.host_slot(s), from);
         }
     }
     /// `publish` of game slot `s` at game address `game`, host slot `hs`; `from`: the host slot of
@@ -505,18 +577,30 @@ impl Views {
             self.by[hs as usize].store(s as u32 + 1, Relaxed);
             self.when[hs as usize].store(host::meter::presents() as u32 + 1, Relaxed);
             let tw = crate::part(224, "part publish: the twin");
-            let twin = match from.and_then(|(f, key)| self.twin_copied(dev, hs, s, f, key)) {
-                Some(t) => Some(t),
+            let twin = match from {
+                // A copy between table slots: the source's twin, by host slot (`twin_keys`).
+                Some((_, [0, 0, 0])) if !off('f') => self.no_twin(dev, hs),
+                Some((f, key)) if off('f') => match self.twin_copied(dev, hs, s, f, key) {
+                    Some(t) => Some(t),
+                    None => self.twin(dev, game, hs, s),
+                },
+                Some((f, key)) => match self.twin_copied(dev, hs, s, f, key) {
+                    Some(t) => Some(t),
+                    None => {
+                        if TWINS_NOT_COPIED.hit() <= 4 {
+                            host::log!("gfx: the raw twin of host slot {f} not copied with its view to host slot {hs} (game slot {s}): none there");
+                        }
+                        self.no_twin(dev, hs)
+                    }
+                },
                 None => self.twin(dev, game, hs, s),
             };
             drop(tw);
             let sm = crate::part(225, "part publish: engine slot_mapped");
             crate::engine::slot_mapped(s, hs, twin);
             drop(sm);
-            let h = hs as usize * self.incr;
-            let (to, from) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + h }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + h });
             let _part = crate::part(213, "part publish's copy into the shader-visible heap (the device's)");
-            unsafe { dev.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+            self.mirrored(dev, hs);
             truth::published(game, hs, twin);
         }
     }
@@ -543,8 +627,7 @@ impl Views {
         };
         let (at, from_at) = (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + th as usize * self.incr }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + src_twin as usize * self.incr });
         unsafe { dev.CopyDescriptorsSimple(1, at, from_at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
-        let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + th as usize * self.incr };
-        unsafe { dev.CopyDescriptorsSimple(1, to, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        self.mirrored(dev, th);
         self.mark(th);
         self.by[th as usize].store(s as u32 + 1, Relaxed);
         if let Some(r) = REMAINDERS.get() {
@@ -555,9 +638,19 @@ impl Views {
         crate::soon(&TWINS_COPIED);
         Some(th)
     }
+    /// Host slot `h`'s view, just written into the mirror, copied into the shader-visible heap
+    /// (nothing where the host heap is its own mirror: `MIRROR`).
+    fn mirrored(&self, dev: &ID3D12Device, h: u32) {
+        if MIRROR() {
+            let at = h as usize * self.incr;
+            unsafe { dev.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + at }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + at }, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        }
+    }
     fn set_twin_key(&self, hs: u32, key: [u64; 3]) {
         for (k, v) in self.twin_keys[hs as usize].iter().zip(key) {
-            k.store(v, Release);
+            if k.load(Relaxed) != v {
+                k.store(v, Release);
+            }
         }
     }
     /// The raw twin of the view just written at game handle `game` (host slot `hs`, game slot `s`):
@@ -567,24 +660,7 @@ impl Views {
         if !crate::engine::raw_twins() {
             return None;
         }
-        let Some(t) = TWIN_SRC.get(game, Arc::clone) else {
-            // (lane I2) This view needs no twin of its own (raw, structured: raw in its own slot,
-            // a texture, null): a twin the slot had is given back.
-            self.set_twin_key(hs, [0; 3]);
-            if let Some(th) = self.twins[hs as usize].swap(0, AcqRel).checked_sub(1) {
-                crate::soon(&TWINS_GIVEN_BACK);
-                self.give_back(th);
-            }
-            // A texture has no raw form: its twin is the null raw view (xlate's contract,
-            // `raw_views`: "a null raw view of everything else"), never the texture's own
-            // descriptor, which a raw read would take for a buffer's (on an AMD card a texture's
-            // descriptor read as a buffer's is a wild address: the card faults or stops).
-            if twin_is_null(self.host_facts(hs)) {
-                crate::soon(&TEXTURE_TWINS_NULL);
-                return Some(self.null_raw(dev));
-            }
-            return None;
-        };
+        let Some(t) = twin_src_of(game) else { return self.no_twin(dev, hs) };
         let th = match self.twins[hs as usize].load(Acquire) {
             0 => {
                 let Some(n) = self.take_slot() else {
@@ -602,8 +678,7 @@ impl Views {
         } else {
             crate::viewcache::srv(dev, windows::core::Interface::as_raw(&t.res), Some(&crate::raw_srv(t.first, t.n)), at);
         }
-        let to = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + th as usize * self.incr };
-        unsafe { dev.CopyDescriptorsSimple(1, to, at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        self.mirrored(dev, th);
         self.mark(th);
         self.by[th as usize].store(s as u32 + 1, Relaxed);
         if let Some(r) = REMAINDERS.get() {
@@ -613,6 +688,35 @@ impl Views {
         self.set_twin_key(hs, t.key());
         crate::soon(&TWINS_MADE);
         Some(th)
+    }
+    /// Host slot `hs`'s view needs no twin of its own (raw, structured: raw in its own slot, a
+    /// texture, null): a twin the slot had is given back (lane I2). The twin then: none (a raw
+    /// read reads the slot's own view), or for a texture the null raw view.
+    fn no_twin(&self, dev: &ID3D12Device, hs: u32) -> Option<u32> {
+        if !crate::engine::raw_twins() {
+            return None;
+        }
+        self.set_twin_key(hs, [0; 3]);
+        // Read first: most slots have none, and a locked exchange at each copy waited for memory
+        // (a fortieth of the recording threads' time, run u-s1).
+        let t = &self.twins[hs as usize];
+        if let Some(th) = (t.load(Acquire) != 0).then(|| t.swap(0, AcqRel)).and_then(|x| x.checked_sub(1)) {
+            crate::soon(&TWINS_GIVEN_BACK);
+            self.give_back(th);
+        }
+        // A texture has no raw form: its twin is the null raw view (xlate's contract,
+        // `raw_views`: "a null raw view of everything else"), never the texture's own
+        // descriptor, which a raw read would take for a buffer's (on an AMD card a texture's
+        // descriptor read as a buffer's is a wild address: the card faults or stops).
+        if twin_is_null(self.host_facts(hs)) {
+            crate::soon(&TEXTURE_TWINS_NULL);
+            return Some(self.null_raw(dev));
+        }
+        None
+    }
+    /// What the raw twin of host slot `h` was made of (`TwinSrc::key`; zeros: it has none).
+    fn twin_key(&self, h: u32) -> [u64; 3] {
+        self.twin_keys[h as usize].each_ref().map(|k| k.load(Acquire))
     }
     /// The facts of the view in host slot `h` (zeros before any, or with no facts table).
     fn host_facts(&self, h: u32) -> [u32; FACT_WORDS] {
@@ -633,7 +737,9 @@ impl Views {
         let h = self.in_ring(s).or_else(|| self.map[s].load(Acquire).checked_sub(1))?;
         let th = self.twins[h as usize].load(Acquire).checked_sub(1)?;
         // A twin is the slot's only while the slot's view has one.
-        TWIN_SRC.get(game, |_| ())?;
+        if self.twin_key(h) == [0; 3] {
+            return None;
+        }
         REMAINDERS.get().map(|r| r.facts(th))
     }
     /// The host GPU handle for a table bound at a game GPU handle (the game's GPU handles equal
@@ -680,14 +786,88 @@ impl TwinSrc {
     }
 }
 
-/// By game handle (a slot of the view table, or a handle in one of the game's CPU-only heaps,
-/// which the game copies into the table): what the raw twin of the view written there covers. A
-/// handle whose view is anything else (a raw or constant-buffer view, a texture, a null view) has
-/// no entry: its twin is its own view.
-/// Shared by the handles a view was copied to (a copy takes a reference to the record, not to
-/// the resource: the resources these name are a few homes every thread's views are over, and
-/// each copy taking a reference to one was a line every copying thread wrote).
-static TWIN_SRC: Shards<Arc<TwinSrc>> = Shards::new();
+// By game handle (a slot of the view table, or a handle in one of the game's CPU-only heaps,
+// which the game copies into the table): what the raw twin of the view written there covers. A
+// handle whose view is anything else (a raw or constant-buffer view, a texture, a null view) has
+// none: its twin is its own view. Kept by slot, never by a map: a table slot's twin goes with its
+// view by host slot (`twin_keys`, the twin's own host slot) and its source is kept only from the
+// view maker's call to the `publish` that makes the twin (`FRESH`); a handle of one of the game's
+// CPU-only heaps keeps its source beside it (`Side`). (A map by handle in shards, read and written
+// at every copy, was where the game's threads queued: a sixth of their recording time, run u-base1.)
+thread_local! {
+    static FRESH: std::cell::RefCell<Option<(usize, Fresh)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What gfx keeps beside the view at a handle of one of the game's CPU-only view heaps
+/// (`crate::side`): its constant remainder, facts, title address and raw twin's source, which a
+/// copy into the view table carries. One per slot, beside the heap: no lock but the twin's own
+/// (the game's threads make views in those heaps and copy them on, all at once).
+#[derive(Default)]
+pub(crate) struct Side {
+    rem: AtomicU32,
+    facts: [AtomicU32; FACT_WORDS],
+    addr: std::sync::atomic::AtomicU64,
+    twin: std::sync::Mutex<Option<Arc<TwinSrc>>>,
+}
+
+/// A table slot's raw twin as given to its next `publish` (`FRESH`): of this source (None: the
+/// view needs none), or the twin of the table slot at this host slot, the view copied from there.
+enum Fresh {
+    Src(Option<Arc<TwinSrc>>),
+    From(u32),
+}
+
+/// What `FRESH` holds for game handle `game`, taken (None: nothing for it).
+fn take_fresh(game: usize) -> Option<Fresh> {
+    FRESH.with(|f| {
+        let mut f = f.borrow_mut();
+        match f.take() {
+            Some((g, t)) if g == game => Some(t),
+            other => {
+                *f = other;
+                None
+            }
+        }
+    })
+}
+
+/// Whether game handle `game` is a slot of the view table.
+fn in_table(game: usize) -> bool {
+    get().is_some_and(|v| v.slot_of(game).is_some())
+}
+
+/// `off('f')`: the twin sources by game handle in a map, as before round 2.
+static TWIN_MAP: Shards<Arc<TwinSrc>> = Shards::new();
+
+/// The raw twin's source of the view at game handle `game` is `t`.
+fn put_twin_src(game: usize, t: Option<Arc<TwinSrc>>) {
+    if off('f') {
+        return TWIN_MAP.put(game, t);
+    }
+    if in_table(game) {
+        FRESH.with(|f| *f.borrow_mut() = Some((game, Fresh::Src(t))));
+    } else if let Some(e) = crate::side(game) {
+        *e.twin.lock().unwrap_or_else(|e| e.into_inner()) = t;
+    }
+}
+
+/// The raw twin's source of the view at game handle `game`: a table slot's as its view maker or
+/// copy gave it (taken: none is kept at a table slot after its `publish`), a CPU-only heap slot's
+/// as kept beside it.
+fn twin_src_of(game: usize) -> Option<Arc<TwinSrc>> {
+    if off('f') {
+        return TWIN_MAP.get(game, Arc::clone);
+    }
+    if in_table(game) {
+        return match take_fresh(game) {
+            Some(Fresh::Src(t)) => t,
+            _ => None,
+        };
+    }
+    crate::side(game).and_then(|e| e.twin.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+static TWINS_NOT_COPIED: host::Counter = host::Counter::new("gfx: raw twins not copied with their view between table slots (none there: the source's twin slot was gone)");
+static TWINS_OUT_OF_TABLE: host::Counter = host::Counter::new("gfx: views with a raw twin copied out of the view table into a CPU-only heap (the twin's source is not kept for table slots: none carried)");
 
 
 /// A map by game handle in shards, each under a lock of its own: every descriptor copy of the
@@ -753,7 +933,7 @@ pub(crate) fn set_twin(game: usize, t: Option<TwinSrc>) {
     if !crate::engine::raw_twins() {
         return;
     }
-    TWIN_SRC.put(game, t.map(Arc::new));
+    put_twin_src(game, t.map(Arc::new));
 }
 
 /// A descriptor copy from game handle `src` to `dst` carries the twin's source with it.
@@ -766,27 +946,53 @@ pub(crate) fn carry_twin(dst: usize, src: usize) {
         return;
     }
     let _p = crate::part(227, "part carry: the twin's source");
-    TWIN_SRC.put(dst, TWIN_SRC.get(src, Arc::clone));
+    if off('f') {
+        return TWIN_MAP.put(dst, TWIN_MAP.get(src, Arc::clone));
+    }
+    let t = match get().and_then(|v| v.slot_of(src).map(|s| (v, s))) {
+        // Between table slots (the device's copy): the source's twin, by host slot, at `publish`.
+        Some((v, s)) if in_table(dst) => {
+            let h = v.host_slot(s);
+            FRESH.with(|f| *f.borrow_mut() = Some((dst, Fresh::From(h))));
+            return;
+        }
+        // Out of the table: its twin's source is not kept (a table slot's twin goes by host slot).
+        Some((v, s)) => {
+            let h = v.in_ring(s).or_else(|| v.map[s].load(Acquire).checked_sub(1));
+            if h.is_some_and(|h| v.twin_key(h) != [0; 3]) && TWINS_OUT_OF_TABLE.hit() <= 4 {
+                host::log!("gfx: a view with a raw twin copied from table slot {s} to {dst:#x}: its twin's source is not carried");
+            }
+            None
+        }
+        None => crate::side(src).and_then(|e| e.twin.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+    };
+    put_twin_src(dst, t);
 }
 
-/// `carry_twin`, and what the twin source carried is made of (`TwinSrc::key`; zeros: none).
-fn carry_twin_key(dst: usize, src: usize) -> [u64; 3] {
+/// A copy between table slots (`src` at host slot `hsrc`): a kept view goes with it, and what
+/// the source's twin is made of (`TwinSrc::key`; zeros: none), which `publish` copies by host slot.
+fn carry_twin_key(v: &Views, dst: usize, src: usize, hsrc: u32) -> [u64; 3] {
     let p = crate::part(226, "part carry: pending (kept and noted views)");
     crate::pending::carry(dst, src);
     drop(p);
     if !crate::engine::raw_twins() {
         return [0; 3];
     }
-    let _p = crate::part(227, "part carry: the twin's source");
-    let t = TWIN_SRC.get(src, Arc::clone);
-    let key = t.as_ref().map_or([0; 3], |t| t.key());
-    TWIN_SRC.put(dst, t);
-    key
+    if off('f') {
+        let t = TWIN_MAP.get(src, Arc::clone);
+        let key = t.as_ref().map_or([0; 3], |t| t.key());
+        TWIN_MAP.put(dst, t);
+        return key;
+    }
+    v.twin_key(hsrc)
 }
 
-/// Whether a raw twin's source is recorded for game handle `game` (diag: the contract's form line).
+/// Whether the view at game handle `game` has a raw twin's source (diag: the contract's form line).
 pub(crate) fn twin_src(game: usize) -> bool {
-    TWIN_SRC.get(game, |_| ()).is_some()
+    match get().and_then(|v| v.slot_of(game).map(|s| (v, s))) {
+        Some((v, s)) => v.in_ring(s).or_else(|| v.map[s].load(Acquire).checked_sub(1)).is_some_and(|h| v.twin_key(h) != [0; 3]),
+        None => crate::side(game).is_some_and(|e| e.twin.lock().unwrap_or_else(|e| e.into_inner()).is_some()),
+    }
 }
 
 /// (lane I2) A table bound at game handle `game` on game list `_list`: in a folded ring, its game
@@ -1079,8 +1285,8 @@ pub(crate) fn own_view(res: Option<&ID3D12Resource>, d: &D3D12_SHADER_RESOURCE_V
     v.mark(n);
     unsafe {
         dev.CreateShaderResourceView(res, Some(d), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.mirror_cpu + at });
-        dev.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.host_cpu + at }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: v.mirror_cpu + at }, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     }
+    v.mirrored(&dev, n);
     Some(n)
 }
 
@@ -1103,8 +1309,8 @@ impl Views {
         self.mark(n);
         unsafe {
             dev.CreateUnorderedAccessView(r, None, Some(&d), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + at });
-            dev.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.host_cpu + at }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.mirror_cpu + at }, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
+        self.mirrored(dev, n);
         Some(n)
     }
 }
@@ -1224,7 +1430,7 @@ pub unsafe extern "win64" fn copy_descriptor(dst: usize, src: usize) {
         unsafe { dev.CopyDescriptorsSimple(1, d, s, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         drop(mirror);
         let carry = crate::part(223, "part copy_descriptor: twin, remainder, facts, address carried");
-        let key = carry_twin_key(dst, src);
+        let key = carry_twin_key(v, dst, src, hsrc);
         truth::copied(dst, src);
         let rfa = crate::part(228, "part carry: remainder, facts, address");
         if let Some(r) = REMAINDERS.get() {
@@ -1310,7 +1516,9 @@ impl Remainders {
     }
     /// Host slot `h`'s remainder set (in the card's table when it changes).
     fn set_rem(&self, h: u32, v: u32) {
-        if self.rem_copy[h as usize].swap(v, Relaxed) != v {
+        let c = &self.rem_copy[h as usize];
+        if c.load(Relaxed) != v {
+            c.store(v, Relaxed);
             unsafe { std::ptr::write_volatile((self.ptr as *mut u32).add(h as usize), v) };
         }
     }
@@ -1320,10 +1528,15 @@ impl Remainders {
     }
     /// Host slot `h`'s view facts set (in the card's table when they change).
     fn set_facts(&self, h: u32, f: [u32; FACT_WORDS]) {
+        // Read first, written only where it changed: a locked exchange of each of the eight words
+        // at every copy was a twentieth of the game's threads' recording time (run u-base1).
         let c = &self.facts_copy[h as usize];
         let mut changed = false;
         for (w, v) in c.iter().zip(f) {
-            changed |= w.swap(v, Relaxed) != v;
+            if w.load(Relaxed) != v {
+                w.store(v, Relaxed);
+                changed = true;
+            }
         }
         if changed {
             unsafe { std::ptr::write_volatile((self.facts_ptr as *mut [u32; FACT_WORDS]).add(h as usize), f) };
@@ -1375,13 +1588,8 @@ pub(crate) fn facts_va() -> Option<u64> {
     REMAINDERS.get().map(|r| unsafe { r.facts.GetGPUVirtualAddress() })
 }
 
-/// Remainder and facts of views at handles outside the view table (the game's CPU-only heaps),
-/// by game handle: a copy into the table carries them. In shards: the game's threads make their
-/// views in those heaps and copy them in, all at once.
-static SIDE: Shards<(u32, [u32; FACT_WORDS])> = Shards::new();
-
-/// Title addresses of buffer views at handles outside the view table (a copy carries them).
-static SIDE_ADDRESSES: Shards<u64> = Shards::new();
+// Remainder, facts and title address of views at handles outside the view table (the game's
+// CPU-only heaps) are kept beside their slots (`Side`): a copy into the table carries them.
 
 /// Engine runs: the title address the buffer view at game address `game` starts at (0: none).
 pub(crate) fn set_address(game: usize, va: u64) {
@@ -1390,7 +1598,11 @@ pub(crate) fn set_address(game: usize, va: u64) {
     }
     match get().and_then(|v| v.slot_of(game)) {
         Some(s) => crate::engine::slot_address(s, va),
-        None => SIDE_ADDRESSES.put(game, Some(va)),
+        None => {
+            if let Some(e) = crate::side(game) {
+                e.addr.store(va, Relaxed);
+            }
+        }
     }
 }
 pub(crate) fn address(game: usize) -> u64 {
@@ -1399,7 +1611,7 @@ pub(crate) fn address(game: usize) -> u64 {
     }
     match get().and_then(|v| v.slot_of(game)) {
         Some(s) => crate::engine::slot_address_of(s),
-        None => SIDE_ADDRESSES.get(game, |a| *a).unwrap_or(0),
+        None => crate::side(game).map_or(0, |e| e.addr.load(Relaxed)),
     }
 }
 
@@ -1411,7 +1623,13 @@ pub(crate) fn set_facts(game: usize, f: [u32; FACT_WORDS]) {
     if let (Some(v), Some(r)) = (get(), REMAINDERS.get()) {
         match v.slot_at(game) {
             Some(h) => r.set_facts(h, f),
-            None => SIDE.update(game, |e| e.1 = f),
+            None => {
+                if let Some(e) = crate::side(game) {
+                    for (w, v) in e.facts.iter().zip(f) {
+                        w.store(v, Relaxed);
+                    }
+                }
+            }
         }
     }
 }
@@ -1419,7 +1637,7 @@ pub(crate) fn facts(game: usize) -> [u32; FACT_WORDS] {
     match (get(), REMAINDERS.get()) {
         (Some(v), Some(r)) => match v.slot_at(game) {
             Some(h) => r.facts(h),
-            None => SIDE.get(game, |e| e.1).unwrap_or([0; FACT_WORDS]),
+            None => crate::side(game).map_or([0; FACT_WORDS], |e| e.facts.each_ref().map(|w| w.load(Relaxed))),
         },
         _ => [0; FACT_WORDS],
     }
@@ -1435,7 +1653,11 @@ pub(crate) fn set_remainder(game: usize, rem: u32) {
     if let (Some(v), Some(r)) = (get(), REMAINDERS.get()) {
         match v.slot_at(game) {
             Some(h) => r.set_rem(h, rem),
-            None => SIDE.update(game, |e| e.0 = rem),
+            None => {
+                if let Some(e) = crate::side(game) {
+                    e.rem.store(rem, Relaxed);
+                }
+            }
         }
     }
 }
@@ -1443,7 +1665,7 @@ pub(crate) fn remainder(game: usize) -> u32 {
     match (get(), REMAINDERS.get()) {
         (Some(v), Some(r)) => match v.slot_at(game) {
             Some(h) => r.rem(h),
-            None => SIDE.get(game, |e| e.0).unwrap_or(0),
+            None => crate::side(game).map_or(0, |e| e.rem.load(Relaxed)),
         },
         _ => 0,
     }
@@ -1467,7 +1689,7 @@ pub(crate) unsafe extern "win64" fn copy_record(src: usize, off: usize, base: us
 
 /// A descriptor copy between game handles carries what gfx keeps beside the view: its twin, title
 /// address, remainder, facts and owner, wherever either end is (a handle in a CPU-only heap keeps
-/// them in SIDE): a view staged through CPU-only heaps reaches the table with all of them.
+/// them beside the slot, `Side`): a view staged through CPU-only heaps reaches the table with all of them.
 pub(crate) fn copy_remainder(dst: usize, src: usize) {
     carry_twin(dst, src);
     set_address(dst, address(src));

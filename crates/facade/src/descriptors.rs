@@ -113,7 +113,7 @@ impl Made {
         let (kind, ty, a, b, c) = match *d {
             D::Image(ty, v) => (1, ty, v.as_raw(), 0, 0),
             D::Buffer(ty, buffer, offset, range) => (2, ty, buffer.as_raw(), offset, range),
-            D::Texel(ty, v) => (3, ty, v.as_raw(), 0, 0),
+            D::Texel(ty, v, id) => (3, ty, v.as_raw(), id, 0),
             D::Sampler(s) => (4, vk::ash::vk::DescriptorType::SAMPLER, s.as_raw(), 0, 0),
             D::Null(ty) => (5, ty, 0, 0, 0),
         };
@@ -136,7 +136,7 @@ impl Made {
         Some(match w & 0xff {
             1 => D::Image(ty, raw::ImageView::from_raw(a)),
             2 => D::Buffer(ty, raw::Buffer::from_raw(a), b, c),
-            3 => D::Texel(ty, raw::BufferView::from_raw(a)),
+            3 => D::Texel(ty, raw::BufferView::from_raw(a), b),
             4 => D::Sampler(raw::Sampler::from_raw(a)),
             5 => D::Null(ty),
             _ => return None,
@@ -269,37 +269,34 @@ struct Heap {
 }
 
 thread_local! {
-    /// The heaps this thread looked in last (the list's state then, and up to four heaps), so that
-    /// a thread copying between the same heaps call after call takes no lock and no reference.
-    static LAST_HEAPS: std::cell::RefCell<(u64, [Option<Heap>; 4], usize)> = const { std::cell::RefCell::new((0, [None, None, None, None], 0)) };
+    /// The list of heaps as this thread last took it (the list's state then, and every live heap
+    /// by first address), so that a thread finds a heap with no lock and no reference while the
+    /// list does not change. (Four heaps remembered were too few: a thread copies from many of
+    /// the view cache's heaps, and each miss took the list's lock, a line every thread wrote.)
+    static LAST_HEAPS: std::cell::RefCell<(u64, Vec<Heap>)> = const { std::cell::RefCell::new((0, Vec::new())) };
 }
 
 impl Heap {
-    /// The heap `handle` is in (None: no live heap's memory), with `f`. A heap this thread looked
-    /// in since the list last changed is found again with no lock.
+    /// The heap `handle` is in (None: no live heap's memory), with `f`. While the list of heaps
+    /// does not change, found in the thread's own copy of it, with no lock.
     fn with<R>(handle: usize, f: impl FnOnce(Option<&Heap>) -> R) -> R {
-        let now = HEAPS_CHANGED.load(Ordering::Acquire);
-        LAST_HEAPS.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.0 != now {
-                *c = (now, [None, None, None, None], 0);
-            }
-            if let Some(h) = c.1.iter().flatten().find(|h| handle >= h.base && handle < h.end) {
-                return f(Some(h));
-            }
+        if crate::views::off('h') {
             let found = {
                 let h = heaps().read().unwrap_or_else(|e| e.into_inner());
                 h.range(..=handle).next_back().and_then(|(&base, (end, ty, set, made))| (handle < *end).then(|| Heap { base, end: *end, ty: *ty, set: set.clone(), made: *made as *const Made }))
             };
-            // Gone in the meantime: not remembered (the next look takes the new list).
-            if HEAPS_CHANGED.load(Ordering::Acquire) == now {
-                if let Some(h) = &found {
-                    let k = c.2 % 4;
-                    c.1[k] = Some(h.clone());
-                    c.2 += 1;
-                }
+            return f(found.as_ref());
+        }
+        let now = HEAPS_CHANGED.load(Ordering::Acquire);
+        LAST_HEAPS.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.0 != now {
+                let all: Vec<Heap> = heaps().read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&base, (end, ty, set, made))| Heap { base, end: *end, ty: *ty, set: set.clone(), made: *made as *const Made }).collect();
+                // Changed meanwhile: used for this look only (the next takes the new list).
+                *c = (if HEAPS_CHANGED.load(Ordering::Acquire) == now { now } else { 0 }, all);
             }
-            f(found.as_ref())
+            let i = c.1.partition_point(|h| h.base <= handle);
+            f(i.checked_sub(1).map(|i| &c.1[i]).filter(|h| handle < h.end))
         })
     }
     /// The heap `handle` is in (None: no live heap's memory).
@@ -331,21 +328,31 @@ pub(crate) fn read(handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Slot> {
 
 /// `slot` written at `handle`, when the handle is a slot of a heap of type `ty`. A handle
 /// that is no slot's, or a heap of another type, is said (once a kind) and nothing is written.
-fn write(handle: D3D12_CPU_DESCRIPTOR_HANDLE, ty: D3D12_DESCRIPTOR_HEAP_TYPE, slot: Slot, what: &str) {
+fn write(handle: D3D12_CPU_DESCRIPTOR_HANDLE, ty: D3D12_DESCRIPTOR_HEAP_TYPE, slot: Slot, what: &str, res: Option<&ID3D12Resource>) {
     let heap = Heap::at(handle.ptr);
     match heap.as_ref().and_then(|h| h.index(handle.ptr).map(|i| (h, i))) {
         Some((heap, i)) if heap.ty == ty.0 => {
             unsafe { (handle.ptr as *mut Slot).write(slot) };
-            // A new record: its descriptor is made anew (at its first copy into a set, or here).
+            // A new record: its descriptor is made anew, here, with the resource the caller
+            // holds: into the set of a shader-visible heap, kept beside a view's record in any
+            // view heap (a view made in a heap that is not shader-visible is there to be copied
+            // into one: each copy then takes it as it is). One that cannot be made here is made
+            // at its copy, which says why.
             heap.made(i).clear();
-            if let Some(set) = &heap.set {
-                if let Some(d) = set.write(i as u32, &slot) {
-                    show(set, &slot, heap.base, i as u32);
-                    if keepable(&slot) {
+            crate::views::with_given(res, || {
+                if let Some(set) = &heap.set {
+                    if let Some(d) = set.write(i as u32, &slot) {
+                        show(set, &slot, heap.base, i as u32);
+                        if keepable(&slot) {
+                            heap.made(i).set(&d);
+                        }
+                    }
+                } else if ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && keepable(&slot) && !crate::views::off('g') {
+                    if let Ok(Some(d)) = crate::views::descriptor(&slot) {
                         heap.made(i).set(&d);
                     }
                 }
-            }
+            });
         }
         Some((heap, _)) => eprintln!("facade: {what} at a handle of a descriptor heap of type {}, which holds no such thing: nothing is written", heap.ty),
         None => eprintln!("facade: {what} at {:#x}, which is no slot of a descriptor heap: nothing is written", handle.ptr),
@@ -353,24 +360,24 @@ fn write(handle: D3D12_CPU_DESCRIPTOR_HANDLE, ty: D3D12_DESCRIPTOR_HEAP_TYPE, sl
 }
 
 pub(crate) fn render_target_view(resource: Option<&ID3D12Resource>, desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    write(at, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, Slot::view(RTV, resource, None, desc), "CreateRenderTargetView");
+    write(at, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, Slot::view(RTV, resource, None, desc), "CreateRenderTargetView", None);
 }
 pub(crate) fn depth_stencil_view(resource: Option<&ID3D12Resource>, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    write(at, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, Slot::view(DSV, resource, None, desc), "CreateDepthStencilView");
+    write(at, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, Slot::view(DSV, resource, None, desc), "CreateDepthStencilView", None);
 }
 pub(crate) fn shader_resource_view(resource: Option<&ID3D12Resource>, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    write(at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Slot::view(SRV, resource, None, desc), "CreateShaderResourceView");
+    write(at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Slot::view(SRV, resource, None, desc), "CreateShaderResourceView", resource);
 }
 pub(crate) fn unordered_access_view(resource: Option<&ID3D12Resource>, counter: Option<&ID3D12Resource>, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    write(at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Slot::view(UAV, resource, counter, desc), "CreateUnorderedAccessView");
+    write(at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Slot::view(UAV, resource, counter, desc), "CreateUnorderedAccessView", resource);
 }
 pub(crate) fn constant_buffer_view(desc: Option<&D3D12_CONSTANT_BUFFER_VIEW_DESC>, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    write(at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Slot::view(CBV, None, None, desc), "CreateConstantBufferView");
+    write(at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, Slot::view(CBV, None, None, desc), "CreateConstantBufferView", None);
 }
 pub(crate) fn sampler(desc: &D3D12_SAMPLER_DESC, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let mut s = Slot { kind: SAMPLER, described: 1, _pad: [0; 2], data: [0; 60] };
     unsafe { std::ptr::copy_nonoverlapping(desc as *const D3D12_SAMPLER_DESC as *const u8, s.data.as_mut_ptr(), size_of::<D3D12_SAMPLER_DESC>()) };
-    write(at, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, s, "CreateSampler");
+    write(at, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, s, "CreateSampler", None);
 }
 
 /// CopyDescriptorsSimple: `count` records from `from` on to `to` on, both in heaps of type
@@ -431,6 +438,8 @@ pub(crate) fn copy(count: u32, to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_
                 // (A reference taken is let go after: its going may make views go, `unhold`.)
                 let mut taken = None;
                 let kept = crate::views::in_batch(|| match slot.resource() {
+                    // A typed buffer view that went (shown nowhere for a while: views.rs's sweep): made again.
+                    _ if matches!(d, crate::views::Descriptor::Texel(_, _, id) if !crate::views::texel_live(id)) => None,
                     _ if slot.kind == SAMPLER => Some(set.write_after(index, d, crate::views::WRITTEN_KEPT, 0)),
                     0 => Some(set.write_after(index, d, crate::views::WRITTEN_KEPT, 0)),
                     n if set.card_settled() => live(n).then(|| set.write_after(index, d, crate::views::WRITTEN_KEPT, 0)),
@@ -630,7 +639,7 @@ pub(crate) fn census(faults: &[u64]) -> Vec<String> {
     let range = |d: &D| -> Option<Vec<(u64, u64)>> {
         match *d {
             D::Buffer(_, b, off, len) => buffers.get(&b.as_raw()).map(|&(s, e)| vec![((s + off) & LOW48, ((s + off + len).min(e)) & LOW48)]),
-            D::Texel(_, v) => texels.get(&v.as_raw()).and_then(|&(b, off, len)| buffers.get(&b).map(|&(s, e)| vec![((s + off) & LOW48, ((s + off + len).min(e)) & LOW48)])),
+            D::Texel(_, v, _) => texels.get(&v.as_raw()).and_then(|&(b, off, len)| buffers.get(&b).map(|&(s, e)| vec![((s + off) & LOW48, ((s + off + len).min(e)) & LOW48)])),
             D::Image(_, v) => pictures.get(&v.as_raw()).map(|i| images.get(i).map(|l| l.iter().map(|r| (r.0, r.1)).collect()).unwrap_or_default()),
             D::Sampler(_) | D::Null(_) => Some(Vec::new()),
         }
@@ -656,7 +665,7 @@ pub(crate) fn census(faults: &[u64]) -> Vec<String> {
                 let rec = unsafe { ((base + i * STEP) as *const Slot).read() };
                 let view = match d {
                     D::Image(_, v) => Some(v.as_raw()),
-                    D::Texel(_, v) => Some(v.as_raw()),
+                    D::Texel(_, v, _) => Some(v.as_raw()),
                     _ => None,
                 };
                 let gone = view.and_then(crate::views::destroyed_at).map_or(String::new(), |t| format!(", its view destroyed {} ms ago", now.saturating_sub(t)));
@@ -665,7 +674,7 @@ pub(crate) fn census(faults: &[u64]) -> Vec<String> {
             match range(&d) {
                 None => {
                     let kind = format!("{:?}", match d {
-                        D::Buffer(t, ..) | D::Texel(t, _) | D::Image(t, _) | D::Null(t) => t,
+                        D::Buffer(t, ..) | D::Texel(t, ..) | D::Image(t, _) | D::Null(t) => t,
                         D::Sampler(_) => vk::ash::vk::DescriptorType::SAMPLER,
                     });
                     let g = gone.entry(kind).or_default();
@@ -721,7 +730,16 @@ pub(crate) fn census(faults: &[u64]) -> Vec<String> {
 
 /// By resource number, the shader-visible slots (heap's first address, index) whose Vulkan
 /// descriptor was made from a view of it, in shards by number.
+/// By run of `SHOWN_RUN` slots (heap's first address, run): a resource's view shown in a slot of
+/// the run since it was last looked through. At its release the runs are looked through for the
+/// slots showing it now (`HeapSet::shows`). (A set by slot was a fortieth of the game's threads'
+/// recording time, run u-base1, hashed at every note: their ring slots show a home's views by the
+/// hundred thousand; a list by slot kept short by looking through it, more, run u-s3.)
 type ShownSlots = std::collections::HashSet<(usize, u32), FastBuild>;
+const SHOWN_RUN: u32 = 256;
+fn shown_run() -> u32 {
+    if crate::views::off('s') { 1 } else { SHOWN_RUN }
+}
 static SHOWN: [std::sync::Mutex<Option<FastMap<u64, ShownSlots>>>; 64] = [const { std::sync::Mutex::new(None) }; 64];
 
 /// Slots whose Vulkan descriptor was of a resource that went, made null descriptors.
@@ -749,9 +767,25 @@ thread_local! {
 
 /// Notes into `SHOWN`.
 fn note_all(notes: &mut Vec<(u64, usize, u32)>) {
-    for (n, base, index) in notes.drain(..) {
-        shown_at(n).get_or_insert_with(Default::default).entry(n).or_default().insert((base, index));
+    // By run, once each; by shard, each shard's lock taken once.
+    for e in notes.iter_mut() {
+        e.2 /= shown_run();
     }
+    notes.sort_unstable_by_key(|&(n, base, run)| (n % 64, n, base, run));
+    notes.dedup();
+    let mut at = 0;
+    while at < notes.len() {
+        let shard = notes[at].0 % 64;
+        let to = notes[at..].iter().position(|e| e.0 % 64 != shard).map_or(notes.len(), |k| at + k);
+        let mut g = shown_at(notes[at].0);
+        let m = g.get_or_insert_with(Default::default);
+        for &(n, base, run) in &notes[at..to] {
+            m.entry(n).or_default().insert((base, run));
+        }
+        drop(g);
+        at = to;
+    }
+    notes.clear();
 }
 
 /// Every thread's notes into `SHOWN`.
@@ -797,17 +831,30 @@ fn show(set: &crate::views::HeapSet, slot: &Slot, base: usize, index: u32) {
 /// the slot now gives zeros, and each slot so made is counted.
 fn unshow(number: u64) {
     note_logs();
-    let Some(slots) = shown_at(number).as_mut().and_then(|m| m.remove(&number)) else { return };
-    for (base, index) in slots {
+    let Some(runs) = shown_at(number).as_mut().and_then(|m| m.remove(&number)) else { return };
+    for (base, run) in runs {
         let Some(heap) = Heap::at(base).filter(|h| h.base == base) else { continue };
         let Some(set) = &heap.set else { continue };
+        for index in run * shown_run()..(run + 1) * shown_run() {
+            if set.shows(index, number) {
+                null_at_release(&heap, set, index, number);
+            }
+        }
+    }
+}
+
+/// Slot `index` of `heap` (its set `set`), noted as showing resource `number` that went: given
+/// the null descriptor of its kind of view, when its record still names it.
+fn null_at_release(heap: &Heap, set: &crate::views::HeapSet, index: u32, number: u64) {
+    let base = heap.base;
+    {
         let at = base + index as usize * STEP;
         if at >= heap.end {
-            continue;
+            return;
         }
         let slot = unsafe { (at as *const Slot).read() };
         if slot.resource() != number || !matches!(slot.kind, SRV | UAV) {
-            continue;
+            return;
         }
         // The same view of no resource: its null descriptor of that kind.
         let mut null = slot;

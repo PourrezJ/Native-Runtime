@@ -571,9 +571,10 @@ fn a_descriptor_heap_is_a_table_of_records_a_million_slots_cheap() {
     }
 }
 
-/// A view's Vulkan descriptor is made once and goes with its copies: copied from a heap that is
-/// not shader-visible into one that is, again and through other heaps, it is the one made at the
-/// first copy; a new record drops it; a view whose resource is gone is never written from it.
+/// A view's Vulkan descriptor is made once and goes with its copies: made at its create into a
+/// heap that is not shader-visible (with the resource the caller hands), copied from there into one
+/// that is, again and through other heaps, it is the one made at the create; a new record drops
+/// it; a view whose resource is gone is never written from it.
 #[test]
 fn a_views_vulkan_descriptor_is_made_once_and_goes_with_its_copies() {
     unsafe {
@@ -586,9 +587,9 @@ fn a_views_vulkan_descriptor_is_made_once_and_goes_with_its_copies() {
         let vis = visible.GetCPUDescriptorHandleForHeapStart();
         let picture = texture(&dev, &texture_of(8, 8, 1, 1, RGBA8, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON);
         dev.CreateShaderResourceView(&picture, None, slot(cpu, 0));
-        assert_eq!(crate::descriptors::made_at(slot(cpu, 0)), None, "nothing made at a create into a heap no program reads");
+        let first = crate::descriptors::made_at(slot(cpu, 0)).expect("made at the create, and kept at the record");
         dev.CopyDescriptorsSimple(1, slot(vis, 0), slot(cpu, 0), ty);
-        let first = crate::descriptors::made_at(slot(cpu, 0)).expect("made at the first copy into a set, and kept at the source");
+        assert_eq!(crate::descriptors::made_at(slot(cpu, 0)), Some(first), "the copy into a set takes it as it is");
         assert!(matches!(first, crate::views::Descriptor::Image(..)));
         assert_eq!(crate::descriptors::made_at(slot(vis, 0)), Some(first));
         dev.CopyDescriptorsSimple(1, slot(cpu, 1), slot(cpu, 0), ty);
@@ -597,7 +598,7 @@ fn a_views_vulkan_descriptor_is_made_once_and_goes_with_its_copies() {
         assert_eq!(crate::descriptors::made_at(slot(vis, 1)), Some(first));
         // A new record drops what the old one made.
         dev.CreateShaderResourceView(None::<&ID3D12Resource>, None, slot(cpu, 1));
-        assert_eq!(crate::descriptors::made_at(slot(cpu, 1)), None);
+        assert!(matches!(crate::descriptors::made_at(slot(cpu, 1)), Some(crate::views::Descriptor::Null(_))), "the new record's own: {:?}", crate::descriptors::made_at(slot(cpu, 1)));
         // A sampler's too is kept (it names no resource).
         let (_samplers, s_cpu) = heap_of(&dev, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2);
         if let Ok(s_vis) = dev.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: 2, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) {

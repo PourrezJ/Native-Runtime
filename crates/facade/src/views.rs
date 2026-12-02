@@ -71,8 +71,25 @@ pub(crate) struct Tally {
 pub(crate) static TALLY: Tally = Tally { pipelines: AtomicU64::new(0), refused: AtomicU64::new(0), recorded: AtomicU64::new(0), left_out: AtomicU64::new(0), descriptors: AtomicU64::new(0), not_made: AtomicU64::new(0) };
 
 impl Tally {
-    pub(crate) fn add(&self, what: &std::sync::atomic::AtomicU64) {
-        what.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    pub(crate) fn add(&self, what: &'static std::sync::atomic::AtomicU64) {
+        // The draws' count is added to the shared one 64 at a time by each thread: every
+        // recording thread counts each draw, and one count all of them wrote at once was a line
+        // they passed between them. (The others are rare, and exact where a test reads them.)
+        thread_local! {
+            static DRAWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        let n = if std::ptr::eq(what, &self.recorded) {
+            DRAWS.with(|c| {
+                let n = c.get() + 1;
+                c.set(if n >= 64 { 0 } else { n });
+                if n >= 64 { n } else { 0 }
+            })
+        } else {
+            1
+        };
+        if n != 0 {
+            what.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
             let _ = std::thread::Builder::new().name("facade: the tally".into()).spawn(|| {
@@ -95,7 +112,7 @@ impl Tally {
                             let (ours_local, ours_other) = s.card.allocated();
                             format!("; card memory used {} of {} MiB, processor memory given {} of {} MiB (of which allocated or imported by us: {} and {} MiB; pinned processor memory {} MiB, processor-memory heaps {} MiB, allocators' upload blocks {} MiB, allocators {}, their resets {})", of(true, |x| x.usage), of(true, |x| x.budget), of(false, |x| x.usage), of(false, |x| x.budget), ours_local >> 20, ours_other >> 20, crate::card::pinned_bytes() >> 20, crate::card::SYSTEM_HEAPS.load(r) >> 20, crate::work::UPLOAD_CHUNKS.load(r) >> 20, crate::work::ALLOCATORS.load(r), crate::work::RESETS.load(r))
                         });
-                        eprintln!("facade: pipelines made {}, refused {}; draws and dispatches recorded {}, left out {}; heap descriptors written {}, not made {}; resources let go while the card had work given before (kept until it was done) {kept}; shown slots of resources that went made null {nulled}; empty records given the null descriptor {empty}; queue waits on the card {waits}; address map settles waited for {settles} ({settle_us} us in all, the longest {settle_max} us); slot writes held for the address map {} (processor signals raised behind them {}; the processor's waits for them: at a submission {}, {} us; at a processor's signal {}, {} us; settles seen done after their submission, under 0.25/1/4/16/64 ms and over: {:?}){memory}", now[0], now[1], now[2], now[3], now[4], now[5], HELD_EVER.load(r), SIGNALS_HELD.load(r), FLUSH_WAITS[0].load(r), FLUSH_WAIT_US[0].load(r), FLUSH_WAITS[1].load(r), FLUSH_WAIT_US[1].load(r), vk::SETTLE_LATENCY.each_ref().map(|a| a.load(r)));
+                        eprintln!("facade: pipelines made {}, refused {}; draws and dispatches recorded {}, left out {}; heap descriptors written {}, not made {}; resources let go while the card had work given before (kept until it was done) {kept}; shown slots of resources that went made null {nulled}; empty records given the null descriptor {empty}; queue waits on the card {waits}; address map settles waited for {settles} ({settle_us} us in all, the longest {settle_max} us); slot writes held for the address map {} (processor signals raised behind them {}; the processor's waits for them: at a submission {}, {} us; at a processor's signal {}, {} us; settles seen done after their submission, under 0.25/1/4/16/64 ms and over: {:?}); typed buffer views made {}, let go {} (shown nowhere) and {} (with their buffer), kept by a write waiting {}{memory}", now[0], now[1], now[2], now[3], now[4], now[5], HELD_EVER.load(r), SIGNALS_HELD.load(r), FLUSH_WAITS[0].load(r), FLUSH_WAIT_US[0].load(r), FLUSH_WAITS[1].load(r), FLUSH_WAIT_US[1].load(r), vk::SETTLE_LATENCY.each_ref().map(|a| a.load(r)), TEXELS_MADE.load(r), TEXELS_SWEPT.load(r), TEXELS_WITH_BUFFER.load(r), TEXELS_KEPT_BY_WRITE.load(r));
                         last = now;
                     }
                 }
@@ -207,8 +224,8 @@ pub(crate) struct HeapSet {
     count: u32,
     samplers: bool,
     /// Under the lock: each slot's kind now (`KIND_*`), so that the null descriptor of the other
-    /// set is written only when a slot changes kind.
-    writing: Mutex<Box<[u8]>>,
+    /// set is written only when a slot changes kind; and the typed buffer view each shows.
+    writing: Mutex<Writing>,
     /// Diag `ONYX_SLOT_LOG=1`: each slot's last Vulkan descriptor written, when and how
     /// (`SlotLog`), for the census at a loss (`crate::descriptors::census`).
     pub(crate) log: Option<SlotLog>,
@@ -219,6 +236,13 @@ pub(crate) struct HeapSet {
     /// a thread's batch (`Batch`) or held for the address map is made only while it is still its
     /// slot's last, so a slot ends with the write made last, whichever thread's batch goes first.
     vers: Box<[std::sync::atomic::AtomicU32]>,
+}
+
+/// What a set's writer keeps of each slot (`HeapSet::writing`): its kind (`KIND_*`), and the
+/// typed buffer view it shows (its index + 1 in `TEXELS`; 0: none), counted as shown there.
+pub(crate) struct Writing {
+    pub(crate) kinds: Box<[u8]>,
+    texels: Box<[u32]>,
 }
 
 /// A view heap's slot's kind (`HeapSet::writing`): none written yet, a picture (the buffer set
@@ -310,9 +334,10 @@ impl HeapSet {
             SlotLog { cells: (0..count).map(|_| crate::descriptors::Made::default()).collect(), when: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect() }
         });
         let kinds = if samplers { Box::default() } else { vec![KIND_NULL; count as usize].into_boxed_slice() };
+        let texels = if samplers { Box::default() } else { vec![0u32; count as usize].into_boxed_slice() };
         let shown = if samplers { Box::default() } else { (0..count).map(|_| AtomicU64::new(0)).collect() };
         let vers = (0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
-        let made = HeapSet { card: card.clone(), pool, set: sets[0], buffers: sets.get(1).copied().unwrap_or_default(), count, samplers, writing: Mutex::new(kinds), log, shown, vers };
+        let made = HeapSet { card: card.clone(), pool, set: sets[0], buffers: sets.get(1).copied().unwrap_or_default(), count, samplers, writing: Mutex::new(Writing { kinds, texels }), log, shown, vers };
         // Every slot of a view heap null in both sets from the start: a slot never written reads
         // zeros, as a zeroed console descriptor does, never what the pool's memory held.
         if !samplers {
@@ -376,6 +401,10 @@ impl HeapSet {
     pub(crate) fn note_shown(&self, index: u32, number: u64) -> bool {
         self.shown.get(index as usize).is_none_or(|s| s.load(std::sync::atomic::Ordering::Relaxed) != number && s.swap(number, std::sync::atomic::Ordering::Relaxed) != number)
     }
+    /// Whether slot `index` is noted as showing resource `number` now.
+    pub(crate) fn shows(&self, index: u32, number: u64) -> bool {
+        self.shown.get(index as usize).is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed) == number)
+    }
     /// Slot `index` no longer shows resource `number` (made null at its release).
     pub(crate) fn forget_shown(&self, index: u32, number: u64) {
         if let Some(s) = self.shown.get(index as usize) {
@@ -391,6 +420,11 @@ impl HeapSet {
         if index >= self.count {
             return None;
         }
+        // Made and written as one step for a typed buffer view's going (`texel_sweep`): one found
+        // in the list of views is in the batch before the sweep looks there.
+        in_batch(|| self.write_in_batch(index, slot))
+    }
+    fn write_in_batch(&self, index: u32, slot: &Slot) -> Option<Descriptor> {
         let d = match descriptor(slot) {
             Ok(Some(d)) => d,
             // An empty record (zero bytes: the console's null descriptor) or one that makes no
@@ -475,11 +509,12 @@ impl HeapSet {
     /// descriptor, when the slot held something else of that set's kind before. The handles of
     /// each live (a write naming a view or buffer about to go is made null first: `unhold`).
     fn apply_all(&self, ws: &[Write]) {
-        let mut kinds = self.writing.lock().unwrap_or_else(|e| e.into_inner());
-        self.apply_locked(&mut kinds, ws);
+        let mut w = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply_locked(&mut w, ws);
     }
 
-    fn apply_locked(&self, kinds: &mut [u8], ws: &[Write]) {
+    fn apply_locked(&self, writing: &mut Writing, ws: &[Write]) {
+        let Writing { kinds, texels: shows } = writing;
         use std::sync::atomic::Ordering::Acquire;
         // The infos first, so that the writes can point into them (no vector grows after).
         let mut images: Vec<raw::DescriptorImageInfo> = Vec::with_capacity(ws.len());
@@ -513,7 +548,7 @@ impl HeapSet {
                     buffers.push(raw::DescriptorBufferInfo { buffer, offset, range });
                     (1, buffers.len() - 1, ty, KIND_BUFFER)
                 }
-                Descriptor::Texel(ty, view) => {
+                Descriptor::Texel(ty, view, _) => {
                     texels.push(view);
                     (2, texels.len() - 1, ty, KIND_BUFFER)
                 }
@@ -523,6 +558,20 @@ impl HeapSet {
             if self.samplers {
                 plan.push((w.index, what, at, false, false, ty));
                 continue;
+            }
+            // The typed buffer view the slot shows now, counted (`texel_shown`).
+            let now = match w.d {
+                Descriptor::Texel(_, _, id) => id as u32 + 1,
+                _ => 0,
+            };
+            let before = std::mem::replace(&mut shows[w.index as usize], now);
+            if before != now {
+                if now != 0 {
+                    texel_shown(now - 1, true);
+                }
+                if before != 0 {
+                    texel_shown(before - 1, false);
+                }
             }
             let was = std::mem::replace(&mut kinds[w.index as usize], kind);
             // The other set's null descriptor, unless the slot's last write left it there already.
@@ -826,12 +875,12 @@ fn unhold(images: &[u64], texels: &[u64], buffer: Option<raw::Buffer>) {
     use raw::Handle;
     let gone = |d: &Descriptor| match *d {
         Descriptor::Image(_, v) => images.contains(&v.as_raw()),
-        Descriptor::Texel(_, v) => texels.contains(&v.as_raw()),
+        Descriptor::Texel(_, v, _) => texels.contains(&v.as_raw()),
         Descriptor::Buffer(_, b, _, _) => Some(b) == buffer,
         _ => false,
     };
     let null = |d: &Descriptor| match *d {
-        Descriptor::Image(t, _) | Descriptor::Texel(t, _) | Descriptor::Buffer(t, ..) => Descriptor::Null(t),
+        Descriptor::Image(t, _) | Descriptor::Texel(t, ..) | Descriptor::Buffer(t, ..) => Descriptor::Null(t),
         _ => Descriptor::Null(raw::DescriptorType::SAMPLED_IMAGE),
     };
     // Every thread's batch, each under its lock: a writer adds under it (`batched`), so no write
@@ -856,6 +905,12 @@ fn unhold(images: &[u64], texels: &[u64], buffer: Option<raw::Buffer>) {
 
 impl Drop for HeapSet {
     fn drop(&mut self) {
+        // The typed buffer views its slots show are shown there no more.
+        for &t in self.writing.get_mut().unwrap_or_else(|e| e.into_inner()).texels.iter() {
+            if t != 0 {
+                texel_shown(t - 1, false);
+            }
+        }
         // Its writes out of every thread's batch (they name its sets).
         let me = self as *const HeapSet as usize;
         each_batch(|b| b.retain(|w| w.set != me));
@@ -872,13 +927,22 @@ impl Drop for HeapSet {
     }
 }
 
+/// Diag `ONYX_VIEWS2_OFF=<letters>`: round 2 of the view changes turned back, each by its letter
+/// (t no typed-view sweep, h no per-thread list of heaps, g no handed resource and no descriptor
+/// made at a create into a heap no program reads, s where views are shown kept by slot).
+pub(crate) fn off(c: char) -> bool {
+    static S: OnceLock<String> = OnceLock::new();
+    S.get_or_init(|| std::env::var("ONYX_VIEWS2_OFF").unwrap_or_default()).contains(c)
+}
+
 /// One Vulkan descriptor, as a slot's record makes it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Descriptor {
     Image(raw::DescriptorType, raw::ImageView),
     /// A uniform or storage buffer: (kind, buffer, offset, range).
     Buffer(raw::DescriptorType, raw::Buffer, u64, u64),
-    Texel(raw::DescriptorType, raw::BufferView),
+    /// A typed buffer view: (kind, view, its id in the list of typed views: `texel_live`).
+    Texel(raw::DescriptorType, raw::BufferView, u64),
     Sampler(raw::Sampler),
     /// A null view of this kind (Direct3D's null descriptor: reads give zeros).
     Null(raw::DescriptorType),
@@ -898,11 +962,57 @@ pub(crate) fn descriptor(slot: &Slot) -> Result<Option<Descriptor>, String> {
     }
 }
 
+thread_local! {
+    /// The resource the caller making a view handed (its number and the reference it holds),
+    /// while `with_given` runs.
+    static GIVEN: std::cell::Cell<(u64, *const ID3D12Resource)> = const { std::cell::Cell::new((0, std::ptr::null())) };
+}
+
+/// `f` with `res`, which the caller holds, taken for its number's resource by `resource_of`: a
+/// view made where the game hands its resource looks it up by number nowhere (each look took
+/// a reference to it, a count the game's threads wrote at once for the few homes all their views
+/// are over).
+pub(crate) fn with_given<R>(res: Option<&ID3D12Resource>, f: impl FnOnce() -> R) -> R {
+    let Some(r) = res.filter(|_| !off('g')) else { return f() };
+    let before = GIVEN.replace((r.number(), r as *const ID3D12Resource));
+    struct Back((u64, *const ID3D12Resource));
+    impl Drop for Back {
+        fn drop(&mut self) {
+            GIVEN.set(self.0);
+        }
+    }
+    let _back = Back(before);
+    f()
+}
+
+/// A view's resource: the one its maker handed (`with_given`), or one more reference taken.
+enum HeldRes {
+    Given(std::mem::ManuallyDrop<ID3D12Resource>),
+    Taken(ID3D12Resource),
+}
+impl std::ops::Deref for HeldRes {
+    type Target = ID3D12Resource;
+    fn deref(&self) -> &ID3D12Resource {
+        match self {
+            HeldRes::Given(r) => r,
+            HeldRes::Taken(r) => r,
+        }
+    }
+}
+
 /// The live resource a view's record names (None: a null view).
-fn resource_of(slot: &Slot) -> Result<Option<ID3D12Resource>, String> {
+fn resource_of(slot: &Slot) -> Result<Option<HeldRes>, String> {
     match slot.resource() {
         0 => Ok(None),
-        n => crate::descriptors::resource(n).map(Some).ok_or_else(|| "a view of a resource that is gone".to_string()),
+        n => {
+            let (given, at) = GIVEN.get();
+            if given == n && !at.is_null() {
+                // SAFETY: the caller of `with_given` holds it while this runs; no reference is
+                // taken nor let go (ManuallyDrop).
+                return Ok(Some(HeldRes::Given(std::mem::ManuallyDrop::new(unsafe { std::ptr::read(at) }))));
+            }
+            crate::descriptors::resource(n).map(|r| Some(HeldRes::Taken(r))).ok_or_else(|| "a view of a resource that is gone".to_string())
+        }
     }
 }
 
@@ -992,7 +1102,8 @@ fn shader_resource(slot: &Slot) -> Result<Descriptor, String> {
                 let (buffer, offset, range) = buffer_range(&res, b.FirstElement, b.NumElements, stride, Line::Storage)?;
                 Ok(Descriptor::Buffer(raw::DescriptorType::STORAGE_BUFFER, buffer, offset, range))
             } else {
-                Ok(Descriptor::Texel(raw::DescriptorType::UNIFORM_TEXEL_BUFFER, texel_view(&res, d.Format, b.FirstElement, b.NumElements, false)?))
+                let (v, id) = texel_view(&res, d.Format, b.FirstElement, b.NumElements, false)?;
+                Ok(Descriptor::Texel(raw::DescriptorType::UNIFORM_TEXEL_BUFFER, v, id))
             }
         }
         11 => Err("a ray-tracing acceleration structure's view (ray tracing is not written over Vulkan)".into()),
@@ -1086,7 +1197,8 @@ fn unordered_access(slot: &Slot) -> Result<Descriptor, String> {
         let (buffer, offset, range) = buffer_range(&res, b.FirstElement, b.NumElements, stride, Line::Storage)?;
         Ok(Descriptor::Buffer(raw::DescriptorType::STORAGE_BUFFER, buffer, offset, range))
     } else {
-        Ok(Descriptor::Texel(raw::DescriptorType::STORAGE_TEXEL_BUFFER, texel_view(&res, d.Format, b.FirstElement, b.NumElements, true)?))
+        let (v, id) = texel_view(&res, d.Format, b.FirstElement, b.NumElements, true)?;
+        Ok(Descriptor::Texel(raw::DescriptorType::STORAGE_TEXEL_BUFFER, v, id))
     }
 }
 
@@ -1136,10 +1248,251 @@ fn image_views() -> &'static Mutex<HashMap<u64, HashMap<ViewKey, raw::ImageView>
     V.get_or_init(Default::default)
 }
 
-/// Every buffer's typed views, by buffer: (format, offset, range).
-fn buffer_views() -> &'static Mutex<HashMap<u64, HashMap<(i32, u64, u64), raw::BufferView>>> {
-    static V: OnceLock<Mutex<HashMap<u64, HashMap<(i32, u64, u64), raw::BufferView>>>> = OnceLock::new();
+/// Every buffer's typed views, by buffer: (format, offset, range) -> the view and its id
+/// (`TEXELS`); and by index, what each live one is of.
+#[derive(Default)]
+struct BufferViews {
+    by_buffer: HashMap<u64, HashMap<TexelKey, (raw::BufferView, u64)>>,
+    /// By index: (buffer, key, view) of each live view (None: free).
+    of: Vec<Option<(u64, TexelKey, raw::BufferView)>>,
+    /// Views kept by a sweep after their place in `by_buffer` was given to another (a write of
+    /// them was found waiting): let go at the next sweep that finds them shown nowhere.
+    stray: Vec<(u64, TexelKey, raw::BufferView, u32)>,
+}
+type TexelKey = (i32, u64, u64);
+fn buffer_views() -> &'static Mutex<BufferViews> {
+    static V: OnceLock<Mutex<BufferViews>> = OnceLock::new();
     V.get_or_init(Default::default)
+}
+
+// ---- Typed buffer views' lives. ----
+//
+// A typed buffer view is one per (buffer, format, offset, range), made at its first ask; the
+// game's typed views are over its few large home buffers, at an offset of their own each frame,
+// so one kept until its buffer goes was a leak (1.63 million views at second 450, 5,800 more a
+// second: run t-final). Each view has an index in `TEXELS` and an id (its index and the index's
+// generation): a descriptor of it (`Descriptor::Texel`) and a slot's kept descriptor
+// (`crate::descriptors::Made`) carry the id. Each shader-visible slot showing a view counts it
+// (`HeapSet::apply_locked`). A view shown by no slot for two sweeps running (`texel_sweep`,
+// twice a second) goes: taken out of the list (a new ask makes a new one), marked dead (a kept
+// descriptor of it is made again: `texel_live`), and destroyed once the card has done the work
+// given before (`crate::work::Engine::after_card`). A write of it found waiting in a batch keeps
+// it. Its index is taken again, with the next generation, once no slot counts it.
+
+/// One view's cell: its state (generation << 3 | `USED` | `DEAD` | `FREED`), the slots showing
+/// it, and the sweep at which it was first seen shown nowhere (0: shown, or not seen yet).
+struct TexelCell {
+    state: AtomicU64,
+    shown: std::sync::atomic::AtomicU32,
+    idle_since: std::sync::atomic::AtomicU32,
+}
+const USED: u64 = 4;
+const DEAD: u64 = 1;
+const FREED: u64 = 2;
+const TEXEL_CHUNK: usize = 1 << 16;
+const TEXEL_CHUNKS: usize = 1 << 8;
+static TEXELS: [std::sync::atomic::AtomicPtr<TexelCell>; TEXEL_CHUNKS] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; TEXEL_CHUNKS];
+/// Indices given back (dead, shown nowhere), taken again before new ones.
+static TEXEL_FREE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// The next index never given.
+static TEXEL_NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Typed buffer views made, and let go by the sweep (shown nowhere) or with their buffer.
+pub(crate) static TEXELS_MADE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TEXELS_SWEPT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TEXELS_WITH_BUFFER: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TEXELS_KEPT_BY_WRITE: AtomicU64 = AtomicU64::new(0);
+
+/// Cell `i` (made when `make` and not yet; None past the table or not made).
+fn texel_cell(i: u32, make: bool) -> Option<&'static TexelCell> {
+    use std::sync::atomic::Ordering::*;
+    let c = TEXELS.get(i as usize / TEXEL_CHUNK)?;
+    let mut p = c.load(Acquire);
+    if p.is_null() {
+        if !make {
+            return None;
+        }
+        let cells: Box<[TexelCell]> = (0..TEXEL_CHUNK).map(|_| TexelCell { state: AtomicU64::new(0), shown: Default::default(), idle_since: Default::default() }).collect();
+        let new = Box::into_raw(cells) as *mut TexelCell;
+        p = match c.compare_exchange(std::ptr::null_mut(), new, AcqRel, Acquire) {
+            Ok(_) => new,
+            Err(other) => {
+                // SAFETY: ours, never shared.
+                drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(new, TEXEL_CHUNK)) });
+                other
+            }
+        };
+    }
+    // SAFETY: a chunk is never freed, and the index is inside it.
+    Some(unsafe { &*p.add(i as usize % TEXEL_CHUNK) })
+}
+
+/// Whether the typed view of id `id` lives (not marked dead, its index not taken again since).
+pub(crate) fn texel_live(id: u64) -> bool {
+    texel_cell(id as u32, false).is_some_and(|c| c.state.load(std::sync::atomic::Ordering::Acquire) == ((id >> 32) << 3 | USED))
+}
+
+/// A new view's index and id (under the list's lock).
+fn texel_new() -> Option<(u32, u64)> {
+    use std::sync::atomic::Ordering::*;
+    let i = match TEXEL_FREE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        Some(i) => i,
+        None => TEXEL_NEXT.fetch_add(1, AcqRel),
+    };
+    let c = texel_cell(i, true)?;
+    let generation = (c.state.load(Acquire) >> 3).wrapping_add(1) & 0xffff_ffff;
+    c.shown.store(0, Relaxed);
+    c.idle_since.store(0, Relaxed);
+    c.state.store(generation << 3 | USED, Release);
+    TEXELS_MADE.fetch_add(1, Relaxed);
+    texel_sweeper();
+    Some((i, generation << 32 | i as u64))
+}
+
+/// A slot shows view `i` (`on`), or no longer does.
+fn texel_shown(i: u32, on: bool) {
+    use std::sync::atomic::Ordering::*;
+    let Some(c) = texel_cell(i, false) else { return };
+    if on {
+        c.shown.fetch_add(1, AcqRel);
+        c.idle_since.store(0, Relaxed);
+    } else if c.shown.fetch_sub(1, AcqRel) == 1 && c.state.load(Acquire) & DEAD != 0 {
+        texel_free(i);
+    }
+}
+
+/// Index `i` taken back when its view is dead and shown nowhere (once: the state says so).
+fn texel_free(i: u32) {
+    use std::sync::atomic::Ordering::*;
+    let Some(c) = texel_cell(i, false) else { return };
+    let s = c.state.load(Acquire);
+    if s & (USED | DEAD | FREED) != USED | DEAD || c.shown.load(Acquire) != 0 {
+        return;
+    }
+    if c.state.compare_exchange(s, (s & !(USED | DEAD)) | FREED, AcqRel, Acquire).is_ok() {
+        TEXEL_FREE.lock().unwrap_or_else(|e| e.into_inner()).push(i);
+    }
+}
+
+/// Typed views about to be destroyed (dead), destroyed once the card has done the work given
+/// before their last write was replaced.
+struct TexelsGone(Arc<vk::Card>, Vec<raw::BufferView>);
+impl Drop for TexelsGone {
+    fn drop(&mut self) {
+        for v in self.1.drain(..) {
+            destroyed(raw::Handle::as_raw(v));
+            unsafe { self.0.device.destroy_buffer_view(v, None) };
+            vk::census::gone(vk::census::Kind::BufferView, 1);
+        }
+    }
+}
+
+/// The sweeper's thread, started with the first typed view.
+fn texel_sweeper() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("facade: typed views".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            texel_sweep();
+        });
+    });
+}
+
+/// One sweep: the views shown by no slot since the sweep before last go.
+pub(crate) fn texel_sweep() {
+    if off('t') {
+        return;
+    }
+    use std::sync::atomic::Ordering::*;
+    static SWEEPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let sweep = SWEEPS.fetch_add(1, AcqRel) + 1;
+    let n = TEXEL_NEXT.load(Acquire);
+    let mut idle = Vec::new();
+    for i in 0..n {
+        let Some(c) = texel_cell(i, false) else { continue };
+        if c.state.load(Acquire) & (USED | DEAD) != USED || c.shown.load(Acquire) != 0 {
+            continue;
+        }
+        match c.idle_since.load(Relaxed) {
+            0 => c.idle_since.store(sweep, Relaxed),
+            s if sweep.wrapping_sub(s) >= 2 => idle.push(i),
+            _ => {}
+        }
+    }
+    if idle.is_empty() {
+        return;
+    }
+    // Out of the list (no new ask finds them), marked dead (no kept descriptor of them is
+    // written again: `texel_live`, checked in the writer's batch).
+    let mut gone: Vec<(u32, u64, TexelKey, raw::BufferView)> = Vec::new();
+    {
+        let mut all = buffer_views().lock().unwrap_or_else(|e| e.into_inner());
+        for i in idle {
+            let c = texel_cell(i, false).unwrap();
+            if c.shown.load(Acquire) != 0 || c.idle_since.load(Relaxed) == 0 {
+                continue;
+            }
+            let Some(Some((buffer, key, view))) = all.of.get_mut(i as usize).map(Option::take) else { continue };
+            if let Some(m) = all.by_buffer.get_mut(&buffer) {
+                if m.get(&key).is_some_and(|e| e.0 == view) {
+                    m.remove(&key);
+                }
+            }
+            all.stray.retain(|s| s.3 != i);
+            c.state.fetch_or(DEAD, AcqRel);
+            gone.push((i, buffer, key, view));
+        }
+    }
+    // A write of one already in a batch or held (found alive before it was marked): it stays.
+    let mut kept: std::collections::HashSet<u32> = Default::default();
+    {
+        let mut note = |w: &Descriptor| {
+            if let Descriptor::Texel(_, _, id) = *w {
+                kept.insert(id as u32);
+            }
+        };
+        each_batch(|b| b.iter().for_each(|w| note(&w.d)));
+        if HELD_N.load(Acquire) != 0 {
+            held().writes.iter().for_each(|w| note(&w.d));
+        }
+    }
+    let mut views = Vec::new();
+    let mut back = Vec::new();
+    for (i, buffer, key, view) in gone {
+        let c = texel_cell(i, false).unwrap();
+        // Every write made since was in a batch the look above waited for: a count of 0 now stays.
+        if kept.contains(&i) || c.shown.load(Acquire) != 0 {
+            c.state.fetch_and(!DEAD, AcqRel);
+            c.idle_since.store(0, Relaxed);
+            back.push((i, buffer, key, view));
+            continue;
+        }
+        views.push(view);
+        texel_free(i);
+    }
+    if !back.is_empty() {
+        TEXELS_KEPT_BY_WRITE.fetch_add(back.len() as u64, Relaxed);
+        let mut all = buffer_views().lock().unwrap_or_else(|e| e.into_inner());
+        for (i, buffer, key, view) in back {
+            all.of[i as usize] = Some((buffer, key, view));
+            let id = (texel_cell(i, false).unwrap().state.load(Acquire) >> 3) << 32 | i as u64;
+            match all.by_buffer.entry(buffer).or_default().entry(key) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((view, id));
+                }
+                std::collections::hash_map::Entry::Occupied(_) => all.stray.push((buffer, key, view, i)),
+            }
+        }
+    }
+    if views.is_empty() {
+        return;
+    }
+    TEXELS_SWEPT.fetch_add(views.len() as u64, Relaxed);
+    let Ok(card) = crate::card::shared() else { return };
+    let gone = TexelsGone(card, views);
+    match crate::work::engine() {
+        Ok(e) => e.after_card(Box::new(gone)),
+        Err(_) => drop(gone),
+    }
 }
 
 /// Diagnostics (a loss's census): each live picture view's picture, by view handle.
@@ -1151,7 +1504,7 @@ pub(crate) fn view_images() -> HashMap<u64, u64> {
 /// Diagnostics (a loss's census): each live typed buffer view's (buffer, offset, range), by view handle.
 pub(crate) fn texel_ranges() -> HashMap<u64, (u64, u64, u64)> {
     let all = buffer_views().lock().unwrap_or_else(|e| e.into_inner());
-    all.iter().flat_map(|(&buffer, views)| views.iter().map(move |(k, v)| (raw::Handle::as_raw(*v), (buffer, k.1, k.2)))).collect()
+    all.of.iter().flatten().map(|&(buffer, k, v)| (raw::Handle::as_raw(v), (buffer, k.1, k.2))).collect()
 }
 
 /// Diag `ONYX_SLOT_LOG=1`: picture and typed-buffer views destroyed, with when (`run_ms`), for
@@ -1193,14 +1546,35 @@ pub(crate) fn forget_image(card: &vk::Card, image: raw::Image) {
 /// The buffer is going: its typed views go first.
 pub(crate) fn forget_buffer(card: &vk::Card, buffer: raw::Buffer) {
     use raw::Handle;
-    let views = buffer_views().lock().unwrap_or_else(|e| e.into_inner()).remove(&buffer.as_raw());
-    unhold(&[], &views.as_ref().map_or(Vec::new(), |v| v.values().map(|v| v.as_raw()).collect()), Some(buffer));
-    if let Some(views) = views {
-        for v in views.into_values() {
-            destroyed(v.as_raw());
-            unsafe { card.device.destroy_buffer_view(v, None) };
-            vk::census::gone(vk::census::Kind::BufferView, 1);
+    use std::sync::atomic::Ordering::*;
+    let views: Vec<(raw::BufferView, u32)> = {
+        let mut all = buffer_views().lock().unwrap_or_else(|e| e.into_inner());
+        let mut v: Vec<(raw::BufferView, u32)> = all.by_buffer.remove(&buffer.as_raw()).map_or(Vec::new(), |m| m.into_values().map(|(v, id)| (v, id as u32)).collect());
+        let b = buffer.as_raw();
+        all.stray.retain(|s| {
+            if s.0 == b {
+                v.push((s.2, s.3));
+            }
+            s.0 != b
+        });
+        for &(_, i) in &v {
+            if let Some(e) = all.of.get_mut(i as usize) {
+                *e = None;
+            }
+            if let Some(c) = texel_cell(i, false) {
+                c.state.fetch_or(DEAD, AcqRel);
+            }
         }
+        v
+    };
+    unhold(&[], &views.iter().map(|v| v.0.as_raw()).collect::<Vec<_>>(), Some(buffer));
+    TEXELS_WITH_BUFFER.fetch_add(views.len() as u64, Relaxed);
+    for (v, i) in views {
+        // Its index is taken again once no slot shows it (`texel_shown`).
+        texel_free(i);
+        destroyed(v.as_raw());
+        unsafe { card.device.destroy_buffer_view(v, None) };
+        vk::census::gone(vk::census::Kind::BufferView, 1);
     }
 }
 
@@ -1298,7 +1672,7 @@ pub(crate) fn image_view(t: &crate::card::Texture, a: ViewAsk) -> Result<(raw::I
 }
 
 /// A typed buffer's view: `count` elements of `format` from element `first`.
-fn texel_view(res: &ID3D12Resource, format: DXGI_FORMAT, first: u64, count: u32, written: bool) -> Result<raw::BufferView, String> {
+fn texel_view(res: &ID3D12Resource, format: DXGI_FORMAT, first: u64, count: u32, written: bool) -> Result<(raw::BufferView, u64), String> {
     let info = crate::formats::info(format).filter(|i| i.block == (1, 1)).ok_or_else(|| format!("a typed buffer view of DXGI format {}, which is not in the table of formats", format.0))?;
     let channels = if matches!(format.0, 5..=8) { 3 } else { 1 };
     let (buffer, offset, range) = buffer_range(res, first, count, info.bytes as u64, Line::Texel { written, channels })?;
@@ -1306,15 +1680,29 @@ fn texel_view(res: &ID3D12Resource, format: DXGI_FORMAT, first: u64, count: u32,
     let range = range.min(card.limits.max_texel_buffer_elements as u64 * info.bytes as u64);
     use raw::Handle;
     let mut all = buffer_views().lock().unwrap_or_else(|e| e.into_inner());
-    let views = all.entry(buffer.as_raw()).or_default();
     let key = (info.vk.as_raw(), offset, range);
-    if let Some(v) = views.get(&key) {
+    if let Some(v) = all.by_buffer.get(&buffer.as_raw()).and_then(|m| m.get(&key)) {
         return Ok(*v);
     }
-    let v = unsafe { card.device.create_buffer_view(&raw::BufferViewCreateInfo::default().buffer(buffer).format(info.vk).offset(offset).range(range), None) }.map_err(|e| format!("vk: a buffer's view as {:?}: {e:?}", info.vk))?;
+    let (i, id) = texel_new().ok_or("more typed buffer views than the list of them holds")?;
+    let v = match unsafe { card.device.create_buffer_view(&raw::BufferViewCreateInfo::default().buffer(buffer).format(info.vk).offset(offset).range(range), None) } {
+        Ok(v) => v,
+        Err(e) => {
+            // The index back, dead and shown nowhere.
+            if let Some(c) = texel_cell(i, false) {
+                c.state.fetch_or(DEAD, std::sync::atomic::Ordering::AcqRel);
+            }
+            texel_free(i);
+            return Err(format!("vk: a buffer's view as {:?}: {e:?}", info.vk));
+        }
+    };
     vk::census::made(vk::census::Kind::BufferView, 1);
-    views.insert(key, v);
-    Ok(v)
+    all.by_buffer.entry(buffer.as_raw()).or_default().insert(key, (v, id));
+    if all.of.len() <= i as usize {
+        all.of.resize(i as usize + 1, None);
+    }
+    all.of[i as usize] = Some((buffer.as_raw(), key, v));
+    Ok((v, id))
 }
 
 // ---- Samplers. ----
@@ -1448,7 +1836,7 @@ mod tests {
         unsafe { card.device.bind_buffer_memory(buffer, memory, 0) }.unwrap();
         let buf = Descriptor::Buffer(raw::DescriptorType::STORAGE_BUFFER, buffer, 0, 256);
         let null = Descriptor::Null(raw::DescriptorType::STORAGE_BUFFER);
-        let kind = |i: usize| set.writing.lock().unwrap()[i];
+        let kind = |i: usize| set.writing.lock().unwrap().kinds[i];
         // A range made now, which no settle has been waited for yet.
         card.address_made();
         let needs = card.addresses_made();
@@ -1497,7 +1885,7 @@ mod tests {
         unsafe { card.device.bind_buffer_memory(buffer, memory, 0) }.unwrap();
         let buf = Descriptor::Buffer(raw::DescriptorType::STORAGE_BUFFER, buffer, 0, 256);
         let null = Descriptor::Null(raw::DescriptorType::STORAGE_BUFFER);
-        let kind = |i: usize| set.writing.lock().unwrap()[i];
+        let kind = |i: usize| set.writing.lock().unwrap().kinds[i];
         // This thread's batch is listed before the other thread's: made first by a flush.
         assert!(set.write_made(1, buf, WRITTEN_MADE));
         let addr = &*set as *const HeapSet as usize;
