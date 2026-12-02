@@ -6,8 +6,8 @@
 // slot: binding 66 the unsigned 2D storage views, binding 50 the float 2D storage views.
 //
 // User data: x the held view's slot (an R32_UINT storage view whose texels hold RGB9E5, packed
-// by the title's own program), y the light's slot (a float colour storage view: the scene lit
-// so far this frame), z the multiple (f32 bits), w the radius in the held view's texels at which
+// by the title's own program), y the light's slot (a float colour storage view: the light the
+// visible surfaces sent out the frame before), z the multiple (f32 bits), w the radius in the held view's texels at which
 // the light around is gathered.
 //
 // Each held texel whose luminance is above the multiple of the light around it (the mean

@@ -16,9 +16,9 @@
 //! down to it. The resolved texture is the last texture view the resolve writes in its table
 //! (an R32_UINT view of an RGB9E5 picture: the program packs the colour itself before that store,
 //! the shared-exponent packing `reflect.comp` undoes and does again). The light around is the
-//! scene lit so far this frame: the float colour texture the game's deferred lighting program
-//! (`deferred_lighting:LightMixOutputCS_Scene_Lights_*`) last wrote, which runs before the
-//! reflections are resolved; with none seen yet, nothing is held. The resolved texture feeds the
+//! light the visible surfaces sent out the frame before: the float colour texture the game's own
+//! screen traces read it from, written by `tiled_lighting:CS_CacheScreenSpaceRadiance_*` (a 2 x 2
+//! mean of the lit picture), the last one seen; with none seen yet, nothing is held. The resolved texture feeds the
 //! game's blur, its history and the passes that read reflections (the eyes' among them), so all
 //! of them see the held picture.
 //!
@@ -37,7 +37,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// The resolves whose result is held.
 const HELD: [&str; 2] = ["sr_denoising:CS_TemporalResolve2_Opaque_", "sr_denoising:CS_TemporalResolve1_Alpha_"];
 /// The program whose result is the light around.
-const LIGHT: &str = "deferred_lighting:LightMixOutputCS_Scene_Lights_";
+const LIGHT: &str = "tiled_lighting:CS_CacheScreenSpaceRadiance_";
 /// The light is gathered 3 x 3 this many texels of the held texture apart.
 const RADIUS: u32 = 24;
 
