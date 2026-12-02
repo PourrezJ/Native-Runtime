@@ -247,6 +247,7 @@ mod tests {
 
     /// Off (the switch unset): the device step and every present load nothing and call nothing.
     #[test]
+    #[cfg(windows)]
     fn the_hold_waits_for_the_writer_to_close_the_file() {
         use std::os::windows::fs::OpenOptionsExt;
         let ms = std::time::Duration::from_millis;
