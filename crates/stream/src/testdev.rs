@@ -11,7 +11,8 @@ use windows::Win32::Graphics::Dxgi::*;
 pub(crate) fn warp() -> ID3D12Device {
     static LAYER: std::sync::Once = std::sync::Once::new();
     LAYER.call_once(|| unsafe {
-        if std::env::var("ONYX_DEBUG_LAYER").as_deref() != Ok("0") {
+        // (Linux: no debug layer in the facade; the device is the facade's over the process's card.)
+        if cfg!(windows) && std::env::var("ONYX_DEBUG_LAYER").as_deref() != Ok("0") {
             let mut d: Option<ID3D12Debug> = None;
             D3D12GetDebugInterface(&mut d).expect("the debug layer (the Graphics Tools feature)");
             d.unwrap().EnableDebugLayer();
@@ -19,7 +20,10 @@ pub(crate) fn warp() -> ID3D12Device {
     });
     unsafe {
         let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        #[cfg(windows)]
         let a: IDXGIAdapter = f.EnumWarpAdapter().unwrap();
+        #[cfg(not(windows))]
+        let a: IDXGIAdapter = f.EnumAdapters(0).unwrap();
         let mut d: Option<ID3D12Device> = None;
         D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
         d.unwrap()

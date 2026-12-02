@@ -195,6 +195,7 @@ static REWRITES: host::Counter = host::Counter::new("stream: levels of processor
 static MAPPED: host::Counter = host::Counter::new("stream: textures the processor maps, converted at each unmap (X-484) and, for Bink's planes, at each decode (X-480, X-582)");
 static OWN_PLANES: host::Counter = host::Counter::new("stream: Bink planes that are textures of stream's own (converted from the plane's bytes, outside the lock)");
 static MAPPED_FRAMES: host::Counter = host::Counter::new("stream: Bink planes converted at a decode (the set just decoded, X-581)");
+static RETRIED: host::Counter = host::Counter::new("stream: processor-written textures converted again at a frame (their bytes were not all readable at the conversion before)");
 static NOT_BINK: host::Counter = host::Counter::new("stream: mapped textures that are no Bink plane (converted at their unmap only: a write after the unmap does not reach the card)");
 static MAPPED_GONE: host::Counter = host::Counter::new("stream: mapped textures no longer converted (their address's home is no longer theirs: released)");
 static GFX_ROWS: host::Counter = host::Counter::new("stream: XG row copies into a texture gfx made itself, put straight onto its resource");
@@ -323,6 +324,9 @@ pub struct D3dCard {
     forgotten: Vec<u64>,
     /// Textures the processor maps and writes (X-478, X-480), by game address.
     mapped: HashMap<u64, Mapped>,
+    /// Mapped textures whose bytes were not all readable at their last conversion: converted
+    /// again at the next frame (`mapped_frame`), never dropped.
+    unread: std::collections::HashSet<u64>,
     /// Card memory for reserved textures: tile runs from a few large heaps.
     tiles: Runs,
     /// None: given up once wholly free (`Runs::release_empty`).
@@ -515,6 +519,16 @@ pub struct Job {
     len: u64,
     up: Upload,
     what: What,
+}
+
+impl Job {
+    /// The texture a whole-texture job converts, in words (its game address, size and format).
+    pub(crate) fn described(&self) -> String {
+        match &self.what {
+            What::Whole { va, desc: d, .. } => format!("the texture at {va:#x} ({}x{}x{}, {} levels, format {}, dimension {})", d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Dimension.0),
+            _ => "a job that is no whole texture".into(),
+        }
+    }
 }
 
 enum What {
@@ -938,8 +952,12 @@ fn only_ours(r: &ID3D12Resource) -> bool {
 
 /// Every byte of `[va, va+len)` is committed and readable by the processor. A moment's answer:
 /// the game's memory is not under the wire lock, so asking under it is no safer than outside it.
+/// Whether the game's `len` bytes at `va` can be read. Pages of the write-only pool whose tile is
+/// on the card are closed to the processor only because their bytes are there: they come back
+/// first (`mem::processor_reads`, as a read's fault would bring them), never answered unreadable.
 pub(crate) fn readable(va: u64, len: u64) -> bool {
     let t = std::time::Instant::now();
+    mem::processor_reads(va as usize, len as usize);
     let r = readable_now(va, len);
     host::meter::count("stream: microseconds checking the game's bytes are readable", t.elapsed().as_micros() as u64, false);
     r
@@ -1004,7 +1022,7 @@ impl D3dCard {
             let _ = fence.SetName(windows::core::w!("stream copy fence"));
         }
         let _ = COPY_FENCE.set(fence.clone());
-        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new() })
+        Ok(D3dCard { sub: crate::submit::Submitter::new(queue), open: None, batched: 0, open_since: None, device, fence, wait, value: 0, slots: VecDeque::new(), copies: HashMap::new(), dropped: Vec::new(), on_card: 0, textures: HashMap::new(), tex_ranges: HashMap::new(), forgotten: Vec::new(), queued: Vec::new(), tickets: HashMap::new(), ticket: 0, pending: Vec::new(), mapped: HashMap::new(), unread: Default::default(), tiles: Runs::new(TILE_CHUNK), tile_heaps: Vec::new(), staging: std::sync::Arc::new(std::sync::Mutex::new(Staging { uploads: Runs::new(UPLOAD_CHUNK), chunks: Vec::new() })), retire: VecDeque::new(), retire_uploads: VecDeque::new(), orphans: Default::default(), window: None, page_tiles: Runs::new(TILE_CHUNK), page_heaps: Vec::new(), page_queue: Vec::new(), retire_pages: VecDeque::new(), small_tiles: Runs::new(SMALL_CHUNK), small_heaps: Vec::new(), small_ok: small_on(), mapped_seen: [0; 3], stale_jobs: 0, retire_small: VecDeque::new() })
     }
 
     /// A slot whose last submission the queue has passed, or a new one.
@@ -1503,8 +1521,9 @@ impl D3dCard {
     pub fn not_readable(&mut self, at: u64) {
         let vas: Vec<u64> = self.mapped.iter().filter(|(_, m)| m.cpu == at).map(|(&va, _)| va).collect();
         for va in vas {
-            self.mapped.remove(&va);
-            crate::ledger::note(va, "the processor wrote it; its bytes are not all readable (not converted)");
+            // Kept, and converted once its bytes are there (`mapped_frame`): never dropped.
+            self.unread.insert(va);
+            crate::ledger::note(va, "the processor wrote it; its bytes are not all readable yet (converted once they are)");
         }
     }
 
@@ -2302,7 +2321,11 @@ impl D3dCard {
                     NOT_BINK.hit();
                     self.mapped_seen[1] += 1;
                 }
-                continue;
+                // One whose bytes were not all there at its last conversion: tried again.
+                if !self.unread.remove(&va) {
+                    continue;
+                }
+                RETRIED.hit();
             }
             // Its bytes' readability is checked where they are read, outside the wire lock
             // (`wire::fill_and_finish`; lanes2: up to 721 ms a second of these checks under it).
@@ -3058,11 +3081,13 @@ mod tests {
     }
 
     /// lanes2's `:665` site: nothing asks whether the game's bytes are readable where the wire
-    /// lock is held. An unmap of a mapped texture whose bytes are gone (made unreadable here)
-    /// still begins its conversion; the check where the bytes are read (wire's fill, outside the
-    /// lock) finds it, and the mapped texture is converted no more.
+    /// lock is held. An unmap of a mapped texture whose bytes are not readable (made unreadable
+    /// here) still begins its conversion; the check where the bytes are read (wire's fill,
+    /// outside the lock) finds it; the texture is kept, and converted at the next frame once its
+    /// bytes are there, never dropped (a skipped one was never converted again, and showed its
+    /// card copy's old bytes).
     #[test]
-    fn an_unreadable_mapped_texture_is_found_where_its_bytes_are_read() {
+    fn an_unreadable_mapped_texture_is_converted_once_its_bytes_are_there() {
         use windows::Win32::System::Memory::*;
         let mut card = D3dCard::new(warp(), |_, _| {}).unwrap();
         let at = unsafe { VirtualAlloc(None, 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
@@ -3071,6 +3096,14 @@ mod tests {
         let pdesc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, Flags: D3D12_RESOURCE_FLAG_NONE, ..d };
         let res = card.committed(&pdesc).unwrap();
         drop(card.texture_mapped(at, at, &res, &d));
+        // The game's bytes, then the pages closed.
+        let shape = layout::Shape::of(3, 300, 5, 1, 3, 65, 0x100, 1).unwrap();
+        let mapped = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, 1 << 16) };
+        let lin: Vec<Vec<u8>> = shape.levels.iter().map(|l| {
+            let lin: Vec<u8> = (0..l.w * l.h).map(|i| (i as u8).wrapping_mul(7).wrapping_add(3)).collect();
+            layout::tile_level(shape.pattern, l, &lin, l.w, 0, &mut mapped[l.start..]);
+            lin
+        }).collect();
         let mut was = PAGE_PROTECTION_FLAGS(0);
         unsafe { VirtualProtect(at as *const _, 1 << 16, PAGE_NOACCESS, &mut was) }.unwrap();
         let jobs = card.mapped_frame(Some(at), &|_, _| false);
@@ -3079,8 +3112,19 @@ mod tests {
         assert!(!readable(cpu, len as u64), "found where the bytes are read");
         drop(jobs);
         card.not_readable(cpu);
-        assert!(card.mapped.is_empty() && card.mapped_frame(Some(at), &|_, _| false).is_empty(), "converted no more");
+        assert_eq!(card.mapped.len(), 1, "kept");
+        // The bytes are there again: the next frame converts it, once.
         unsafe { VirtualProtect(at as *const _, 1 << 16, PAGE_READWRITE, &mut was) }.unwrap();
+        let jobs = card.mapped_frame(None, &|_, _| false);
+        assert_eq!(jobs.len(), 1, "converted again at the next frame");
+        for (mut j, cpu, len) in jobs {
+            assert!(readable(cpu, len as u64));
+            j.fill(unsafe { std::slice::from_raw_parts(cpu as *const u8, len) });
+            assert!(card.finish_whole(j));
+        }
+        assert!(card.mapped_frame(None, &|_, _| false).is_empty(), "once");
+        wait_idle(&mut card);
+        assert!(read_back(&mut card, &res, &pdesc, 3) == lin, "the game's bytes, every level");
     }
 
     /// gate5h: a streamed (reserved) texture the game described in the pool but no file fills,

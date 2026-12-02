@@ -399,22 +399,56 @@ unsafe extern "system" fn touched(p: *mut windows::Win32::System::Diagnostics::D
         // Already back (another thread's fault brought it): the access may go on.
         return if bit(&TOUCHED, t) { -1 } else { 0 };
     }
+    back_now(t, (r.ExceptionInformation[0] == 1, r.ExceptionAddress as usize));
+    -1
+}
+
+/// Tile `t` back to the processor if it is on the card (`back`, on the returns thread; this
+/// thread waits for it). `by`: the access that asks (a write, its instruction), for the log.
+fn back_now(t: usize, by: (bool, usize)) {
     let mut g = RETURNS.lock().unwrap_or_else(|e| e.into_inner());
     while g.tile.is_some() {
         g = RETURNED.wait(g).unwrap_or_else(|e| e.into_inner());
     }
     if !bit(&ON_CARD, t) {
-        return -1;
+        return;
     }
     g.asked += 1;
     let mine = g.asked;
     g.tile = Some(t);
-    g.by = (r.ExceptionInformation[0] == 1, r.ExceptionAddress as usize);
+    g.by = by;
     RETURNED.notify_all();
     while g.done < mine {
         g = RETURNED.wait(g).unwrap_or_else(|e| e.into_inner());
     }
-    -1
+}
+
+static READ_BACKS: host::Counter = host::Counter::new("mem: write-only pool tiles brought back for a processor read that checks the pages' protection first (stream's conversions of processor-written textures)");
+
+/// The processor is about to read `[va, va + len)` by a path that checks the pages' protection
+/// before it reads (a readability test, a read of the kernel's), so it would not fault: every
+/// pool tile of it on the card comes back first, as such an access's fault would bring it
+/// (`touched`), and the pages are the processor's again with the bytes last written there. A
+/// tile on the card is closed to the processor only because its bytes live on the card: it is
+/// never "not there" (stream's readability test took such a tile's texture for one whose bytes
+/// are missing and skipped its conversion). Returns the tiles brought back.
+pub fn processor_reads(va: usize, len: usize) -> usize {
+    let (base, size) = (RANGE.0.load(Ordering::Acquire), RANGE.1.load(Ordering::Acquire));
+    if len == 0 || size == 0 || va + len <= base || va >= base + size {
+        return 0;
+    }
+    let (first, last) = ((va.max(base) - base) / TILE, ((va + len).min(base + size) - 1 - base) / TILE);
+    let mut n = 0;
+    for t in first..=last {
+        if bit(&ON_CARD, t) {
+            back_now(t, (false, 0));
+            n += 1;
+        }
+    }
+    if n > 0 {
+        READ_BACKS.add(n as u64);
+    }
+    n
 }
 
 #[cfg(test)]
@@ -505,6 +539,24 @@ mod tests {
         want(at + TILE, 8, Why::Written);
         run(&|_| {});
         assert!(!bit(&ON_CARD, 1));
+        // A read that checks the pages' protection first (stream's readability test) brings a
+        // tile on the card back first: the pages are readable again, with the bytes last written.
+        want(at + 2 * TILE + 100, 8, Why::Written);
+        run(&|_| {});
+        assert!(bit(&ON_CARD, 2), "tile 2 on the card");
+        let readable = || {
+            let mut m = MEMORY_BASIC_INFORMATION::default();
+            unsafe { VirtualQuery(Some((at + 2 * TILE) as _), &mut m, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            m.Protect.0 & (PAGE_READONLY.0 | PAGE_READWRITE.0) != 0
+        };
+        assert!(!readable(), "closed to the processor while on the card");
+        let before = BACK.get();
+        assert_eq!(processor_reads(at + 2 * TILE + 8, 16), 1, "one tile brought back");
+        assert!(!bit(&ON_CARD, 2) && bit(&TOUCHED, 2) && BACK.get() == before + 1);
+        assert!(readable(), "readable again");
+        assert_eq!(unsafe { std::ptr::read_volatile((at + 2 * TILE + 8) as *const u64) }, pc(2 * TILE + 8), "its bytes");
+        assert_eq!(processor_reads(at + 2 * TILE, 8), 0, "nothing on the card any more");
+        assert_eq!(processor_reads(at + len, 8), 0, "outside the pool: nothing");
         *SHADOW.lock().unwrap() = None;
         RANGE.1.store(0, Ordering::Release);
         TEST_LEVEL.store(0, Ordering::Relaxed);

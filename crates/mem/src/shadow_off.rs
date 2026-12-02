@@ -25,3 +25,8 @@ pub fn want(_va: usize, _len: usize, _why: Why) {}
 pub(crate) fn card_bytes() -> usize {
     0
 }
+
+/// No tile is ever on the card here: nothing comes back.
+pub fn processor_reads(_va: usize, _len: usize) -> usize {
+    0
+}

@@ -751,7 +751,7 @@ fn texture_mapped_now(va: u64, res: &windows::Win32::Graphics::Direct3D12::ID3D1
         }
     };
     drop(g);
-    fill_and_finish(job.into_iter().collect(), false);
+    fill_and_finish(job.into_iter().collect());
 }
 
 /// Once a frame (gfx, after a present; None: released ones dropped, nothing converted) and at a
@@ -780,15 +780,16 @@ fn mapped_frame_now(only: Option<u64>) {
         }
         jobs
     };
-    fill_and_finish(jobs, only.is_some());
+    fill_and_finish(jobs);
 }
 
-static NOT_READABLE: host::Counter = host::Counter::new("stream: processor-written textures whose bytes were not all readable when converted (not converted; checked outside the wire lock)");
+static ON_CARD_BACK: host::Counter = host::Counter::new("stream: processor-written textures whose bytes were in write-only pool tiles on the card at their conversion (brought back first)");
+static NOT_READABLE: host::Counter = host::Counter::new("stream: processor-written textures whose bytes were not all readable when converted (converted again at the next frame; checked outside the wire lock)");
 
 /// Whole-texture conversions begun under the lock: filled from the game's bytes without it (on
 /// the calling thread: the console's card sees a processor write at once, so the game's next
 /// submit must find it converted), then copied in under it.
-fn fill_and_finish(jobs: Vec<(Job, u64, usize)>, at_unmap: bool) {
+fn fill_and_finish(jobs: Vec<(Job, u64, usize)>) {
     if jobs.is_empty() {
         return;
     }
@@ -798,15 +799,20 @@ fn fill_and_finish(jobs: Vec<(Job, u64, usize)>, at_unmap: bool) {
     let filled: Vec<Job> = jobs
         .into_iter()
         .filter_map(|(mut j, at, len)| {
+            // Its bytes in write-only pool tiles on the card come back first (`card::readable`
+            // would too): which textures had them there, said.
+            let back = mem::processor_reads(at as usize, len);
+            if back > 0 && ON_CARD_BACK.hit() <= 32 {
+                host::log!("stream: {}, written by the processor: its {len} bytes at {at:#x} were in {back} pool tiles on the card (brought back, then converted)", j.described());
+            }
             if !crate::card::readable(at, len as u64) {
-                NOT_READABLE.hit();
-                host::log!("stream: a texture the processor wrote: its {len} bytes are not all readable at {at:#x} (not converted)");
-                host::stub!("stream: a processor-written texture whose bytes are not all readable (not converted)");
-                // At an unmap the mapped texture is converted no more (as when this was asked
-                // under the lock); at a first map or a Bink decode it is kept, as before.
-                if at_unmap {
-                    gone.push(at);
+                if NOT_READABLE.hit() <= 16 {
+                    host::log!("stream: a texture the processor wrote: its {len} bytes are not all readable at {at:#x} (converted again at the next frame)");
                 }
+                // Never dropped: converted again at the next frame (`Card::not_readable`). (A
+                // write-only pool tile on the card is no unreadable page: `readable` brings it
+                // back; one dropped here was never converted again, at an unmap.)
+                gone.push(at);
                 return None;
             }
             // SAFETY: readable just now; the game's own bytes.
@@ -841,7 +847,7 @@ fn bink_decoded_now(planes: &[u64]) {
             None => return,
         }
     };
-    fill_and_finish(jobs, false);
+    fill_and_finish(jobs);
 }
 
 /// A DirectStorage completion wrote `len` bytes at `va`.
