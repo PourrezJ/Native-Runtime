@@ -929,9 +929,63 @@ extern "win64" fn hooks_after(ret: usize, a: usize, b: usize, c: usize, d: usize
     }
 }
 
+/// Diag `ONYX_INLINE_CALLERS=1`: which of the game's routines the inline calls come from. One
+/// inline call in 127 notes its site (the address the stub returns to) and the first two
+/// addresses of registered functions on the game's stack above it (the routine the site is in
+/// returns to the first; stale return addresses can stand in, no unwind data is applied). Every
+/// 60 s the 40 most frequent (site, caller, caller) are said, as addresses, with their share.
+/// Off unless set; then one relaxed count per inline call.
+#[cfg(not(windows))]
+fn inline_callers(saved: *const usize) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("ONYX_INLINE_CALLERS").as_deref() == Ok("1")) {
+        return;
+    }
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if CALLS.fetch_add(1, Ordering::Relaxed) % 127 != 0 {
+        return;
+    }
+    type Rows = (std::collections::HashMap<[usize; 3], u64>, u64, Option<std::time::Instant>);
+    static ROWS: Mutex<Option<Rows>> = Mutex::new(None);
+    // SAFETY: the stub's frame: 15 pushes, r11 and the site's return address, then the game's
+    // stack, which holds at least the frames of the routines that led here.
+    let (site, stack) = unsafe { (*saved.add(16), std::slice::from_raw_parts(saved.add(17), 96)) };
+    let c = win::fault::callers(stack, 2);
+    let key = [site, c.first().copied().unwrap_or(0), c.get(1).copied().unwrap_or(0)];
+    let Ok(mut g) = ROWS.try_lock() else { return };
+    let (rows, n, said) = g.get_or_insert_with(|| (Default::default(), 0, None));
+    *rows.entry(key).or_insert(0) += 1;
+    *n += 1;
+    if said.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+        let first = said.is_none();
+        *said = Some(std::time::Instant::now());
+        if !first {
+            let mut top: Vec<(&[usize; 3], &u64)> = rows.iter().collect();
+            top.sort_by(|a, b| b.1.cmp(a.1));
+            let mut by_site: std::collections::HashMap<usize, u64> = Default::default();
+            for (k, v) in rows.iter() {
+                *by_site.entry(k[0]).or_insert(0) += v;
+            }
+            let mut sites: Vec<(usize, u64)> = by_site.into_iter().collect();
+            sites.sort_by(|a, b| b.1.cmp(&a.1));
+            let mut text = format!("host: inline callers: {} sampled inline calls (one in 127), {} distinct (site, caller, caller); by site:", *n, rows.len());
+            for (s, v) in sites.iter().take(12) {
+                text += &format!(" {s:#x} {:.1}%", *v as f64 * 100.0 / *n as f64);
+            }
+            crate::log!("{text}");
+            for (k, v) in top.iter().take(40) {
+                crate::log!("host: inline callers: {:5.2}% site {:#x} <- {:#x} <- {:#x}", **v as f64 * 100.0 / *n as f64, k[0], k[1], k[2]);
+            }
+        }
+    }
+}
+
 /// An inline call: the site's registers by index from where onyx_inline_common saved them.
 extern "win64" fn inline_dispatch(info: *const usize, saved: *const usize) {
     type Call = unsafe extern "win64" fn(usize, usize, usize, usize);
+    #[cfg(not(windows))]
+    inline_callers(saved);
     unsafe {
         let n = *info.add(1);
         let mut args = [0usize; 4];
