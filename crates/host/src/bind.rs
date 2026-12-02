@@ -838,10 +838,29 @@ std::arch::global_asm!(
 // registers whole and MXCSR, put back after. xsave64 and xrstor64 of the whole state took
 // 118 ns a call on the Ryzen 7 5800X (scratch timing, 2026-12-02), and the game's descriptor
 // copies pass here some sixty thousand times a frame on the recording threads' path (each 500 ns
-// added to them cost 11.8 ms a frame: run p-xd-1). What this form leaves to the export's own
-// calling convention is the x87 stack and its control word (Windows x64 code keeps no live
-// value there; the exports are Rust, which uses none) and the AVX-512 state past ymm0-15
-// (a console program, made for a processor without AVX-512, holds nothing there).
+// added to them cost 11.8 ms a frame: run p-xd-1).
+//
+// Why this is all the state a site can have live (the argument, part by part):
+// - What a site's code can hold: the game is Windows x64 code built for the console's
+//   processor (Zen 2: AVX2, no AVX-512). It can hold live the general registers, the flags,
+//   ymm0-15 whole (the ABI makes ymm upper halves and xmm0-5 volatile across calls, xmm6-15
+//   not, but inside a function, between calls, any of them can be live) and MXCSR. It cannot
+//   hold anything in zmm16-31, in the upper halves of zmm0-15 or in k0-7: an EVEX instruction
+//   faults on its processor. x87: Windows x64 compilers keep no float value on the x87 stack;
+//   the read at the twelve inline-call sites of gfx.patches.txt and mem.patches.txt (the six
+//   descriptor copies, X-241, and the others), 1 KiB either side of each, has no x87
+//   instruction, no zmm and no k register; around the six copies the vector registers in use
+//   are xmm0-8 and ymm0-3, all kept here. (The copies' own `vmovups ymm0` pair is what the site
+//   replaced: ymm0 comes back as it was before the site, as with the xsave form.)
+// - What the export can change: it is Rust (System V or Windows x64, as the target is), and
+//   what it calls (glibc, the Vulkan driver, libdrm) is System V. Those may change the volatile
+//   general registers, the flags, every xmm/ymm register (System V keeps none) and MXCSR's
+//   status bits, all kept here; and on a processor that has them the AVX-512 registers (glibc's
+//   EVEX string functions use ymm16-31), which the site cannot have live. The x87 control word
+//   is kept by every one of those conventions, and the x87 stack is empty at their calls and
+//   returns. The direction flag is clear at the site and at the export's call (both
+//   conventions ask it), and the flags are put back whole.
+// - MXCSR is put back whole (control and status), as xrstor64 did.
 std::arch::global_asm!(
     ".globl onyx_inline_ymm",
     ".p2align 4",
