@@ -52,10 +52,17 @@ pub(crate) fn multiple() -> Option<f32> {
         if cfg!(windows) {
             return None;
         }
-        let m = std::env::var("ONYX_REFLECT_HOLD").ok()?.trim().parse::<f32>().ok().filter(|m| m.is_finite() && *m >= 0.0)?;
-        host::log!("gfx: ONYX_REFLECT_HOLD={m}: the resolved reflections are held to {m} times the light around them (only while ray-tracing structures are answered empty on Linux)");
+        let v = std::env::var("ONYX_REFLECT_HOLD").ok()?;
+        let m = v.split(',').next()?.trim().parse::<f32>().ok().filter(|m| m.is_finite() && *m >= 0.0)?;
+        host::log!("gfx: ONYX_REFLECT_HOLD={v}: the resolved reflections are held to {m} times the light around them{} (only while ray-tracing structures are answered empty on Linux)", if opaque_only() { ", the opaque ones only" } else { "" });
         Some(m)
     })
+}
+
+/// `ONYX_REFLECT_HOLD=<multiple>,opaque`: the opaque surfaces' reflections only (the alpha
+/// resolve's result left as the game made it).
+fn opaque_only() -> bool {
+    std::env::var("ONYX_REFLECT_HOLD").is_ok_and(|v| v.split(',').skip(1).any(|w| w.trim() == "opaque"))
 }
 
 /// What a pipeline is to the hold: 0 nothing, 1 a resolve whose result is held, 2 the light.
@@ -66,7 +73,7 @@ pub(crate) fn role(programs: &str) -> u8 {
     static K: OnceLock<(HashSet<String>, HashSet<String>)> = OnceLock::new();
     let (held, light) = K.get_or_init(|| {
         let text = std::fs::read_to_string(crate::engine::dir().join("index.tsv")).unwrap_or_default();
-        (keys_in(&text, &HELD), keys_in(&text, &[LIGHT]))
+        (keys_in(&text, if opaque_only() { &HELD[..1] } else { &HELD[..] }), keys_in(&text, &[LIGHT]))
     });
     let is = |k: &HashSet<String>| programs.split([' ', ',']).any(|w| k.contains(w));
     if is(held) {
