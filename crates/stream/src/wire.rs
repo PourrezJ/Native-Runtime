@@ -361,6 +361,11 @@ fn watch_holds() {
     };
     static GAUGED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     if let Ok(mut g) = LIVE.try_lock() {
+        if crate::check::on() {
+            if let Some(l) = g.as_mut() {
+                check_look(l);
+            }
+        }
         if let Some(c) = g.as_mut().and_then(|l| l.card.as_mut()) {
             let mut at = GAUGED.lock().unwrap_or_else(|e| e.into_inner());
             if at.is_none_or(|t| t.elapsed().as_secs() >= 1) {
@@ -624,6 +629,7 @@ fn convert(range: u64, gpu: u64, len: u64, ticket: u64) {
         return;
     };
     job.fill(&src);
+    job.checked(gpu, &src);
     let mut g = wire_lock!(task);
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         c.finish(job);
@@ -648,6 +654,46 @@ fn convert_page(tile: u32, gen: u64, page: u32, lo: u64, hi: u64) {
     if let Some(c) = live(&mut g).and_then(|l| l.card.as_mut()) {
         c.finish_page(job);
     }
+}
+
+/// Diag `ONYX_TEXTURE_CHECK` (`check`), at most once a second, the wire lock held: the
+/// conversions due are looked at again, their console bytes read where the conversion read them.
+fn check_look(l: &mut Live) {
+    static AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    {
+        let mut at = AT.lock().unwrap_or_else(|e| e.into_inner());
+        if at.is_some_and(|t| t.elapsed().as_millis() < 1000) {
+            return;
+        }
+        *at = Some(std::time::Instant::now());
+    }
+    let Some(c) = l.card.as_ref() else { return };
+    let mut again = Vec::new();
+    for (key, ticket, at, len) in crate::check::due(if crate::check::resend() { 128 << 20 } else { 32 << 20 }) {
+        match key {
+            crate::check::Key::Range(range) => {
+                let src = c.check_range_stands(range, ticket).then(|| l.pool.pages_of(at, len)).flatten().and_then(|pages| source(&pages, at, len));
+                if crate::check::looked(key, ticket, src.as_deref(), c.check_state(None, Some(range), at, len), &|| l.pool.check_tiles(at, len)) && crate::check::resend() {
+                    again.push(range);
+                }
+            }
+            crate::check::Key::Written(va) => {
+                let stands = c.check_written_stands(va, len) && crate::card::readable(at, len);
+                // SAFETY: readable just now; the game's own bytes at its own address.
+                crate::check::looked(key, ticket, stands.then(|| unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) }), c.check_state(Some(va), None, at, len), &|| String::from("outside the streaming window"));
+            }
+        }
+    }
+    if again.is_empty() {
+        return;
+    }
+    if let Some(c) = l.card.as_mut() {
+        for range in again {
+            crate::check::resent();
+            l.pool.send_again(range, &at, c);
+        }
+    }
+    report(l);
 }
 
 /// The `len` bytes of a range at GPU address `gpu` over pool pages `pages`, through mem's own
@@ -817,6 +863,8 @@ fn fill_and_finish(jobs: Vec<(Job, u64, usize)>) {
             }
             // SAFETY: readable just now; the game's own bytes.
             j.fill(unsafe { std::slice::from_raw_parts(at as *const u8, len) });
+            // SAFETY: the same bytes, readable just now.
+            j.checked(at, unsafe { std::slice::from_raw_parts(at as *const u8, len) });
             Some(j)
         })
         .collect();

@@ -48,6 +48,16 @@ struct Tile {
     /// The blocks some of whose bytes were left out of the card's window as textures' bytes and
     /// not copied there since, one bit each.
     left_out: u16,
+    /// Diag `ONYX_TEXTURE_CHECK`: when bytes last arrived in it and when it last got a page,
+    /// in milliseconds of the run (`now_ms`); 0 never.
+    arrived_ms: u32,
+    mapped_ms: u32,
+}
+
+/// Milliseconds since the first call (the texture check's clock).
+fn now_ms() -> u32 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u32 + 1
 }
 
 /// The blocks a byte span of a tile touches, one bit each.
@@ -97,7 +107,7 @@ pub struct Pool {
 impl Pool {
     /// The GPU window's base and size, and the pool's page count, as the game made them.
     pub fn new(gpu_base: u64, window: u64, pages: u32) -> Pool {
-        let blank = Tile { page: NONE, cpu: false, gpu: false, arrived: 0, left_out: 0 };
+        let blank = Tile { page: NONE, cpu: false, gpu: false, arrived: 0, left_out: 0, arrived_ms: 0, mapped_ms: 0 };
         Pool {
             gpu_base,
             tiles: vec![blank; (window / TILE) as usize],
@@ -143,7 +153,7 @@ impl Pool {
                 if t.page != NONE {
                     self.page_tile[t.page as usize] = NONE;
                 }
-                t = Tile { page, cpu: false, gpu: false, arrived: 0, left_out: 0 };
+                t = Tile { page, cpu: false, gpu: false, arrived: 0, left_out: 0, arrived_ms: 0, mapped_ms: now_ms() };
                 self.page_tile[page as usize] = i as u32;
                 self.drop_ranges(i as u32, card);
                 for id in self.by_tile.get(&(i as u32)).into_iter().flatten() {
@@ -255,7 +265,7 @@ impl Pool {
                 if t.page != NONE {
                     self.page_tile[t.page as usize] = NONE;
                 }
-                t = Tile { page: NONE, cpu: false, gpu: false, arrived: 0, left_out: 0 };
+                t = Tile { page: NONE, cpu: false, gpu: false, arrived: 0, left_out: 0, arrived_ms: 0, mapped_ms: 0 };
             }
             self.tiles[i] = t;
             self.count(t, 1);
@@ -346,6 +356,7 @@ impl Pool {
                 continue;
             };
             tile.arrived |= blocks;
+            tile.arrived_ms = now_ms();
             let at = self.gpu_base + t as u64 * TILE;
             for &id in self.by_tile.get(&t).into_iter().flatten() {
                 // Only a new arrival clears the sent mark, and only on the ranges it lands in.
@@ -380,6 +391,29 @@ impl Pool {
         // until the window is one card buffer (audit A4), and at a resource's release once gfx
         // reports releases.
         self.ranges.insert(id, Range { gpu, len, sent: false, remapped: false });
+        self.try_send(id, cpu_view, card);
+    }
+
+    /// Diag `ONYX_TEXTURE_CHECK`: the tiles under a span in words: each one's page, views,
+    /// arrived blocks, whether its page is noted at another tile, and how long ago bytes last
+    /// arrived in it and it last got its page.
+    pub fn check_tiles(&self, gpu: u64, len: u64) -> String {
+        let now = now_ms();
+        let ago = |ms: u32| if ms == 0 { "never".to_string() } else { format!("{:.1} s ago", (now - ms) as f32 / 1000.0) };
+        let mut parts = Vec::new();
+        for t in self.tiles_of(gpu, len).take(4) {
+            let tile = self.tiles[t as usize];
+            let elsewhere = tile.page != NONE && self.page_tile.get(tile.page as usize).is_some_and(|&x| x != t);
+            parts.push(format!("tile {t}: page {}{}, views{}{}, arrived blocks {:#06x}, bytes last arrived {}, page mapped {}", tile.page as i32, if elsewhere { " (noted at another tile)" } else { "" }, if tile.cpu { " cpu" } else { "" }, if tile.gpu { " gpu" } else { "" }, tile.arrived, ago(tile.arrived_ms), ago(tile.mapped_ms)));
+        }
+        parts.join("; ")
+    }
+
+    /// Diag `ONYX_TEXTURE_CHECK=resend`: range `id` sent again from the bytes there now.
+    pub fn send_again(&mut self, id: u64, cpu_view: &dyn Fn(u64) -> *const u8, card: &mut impl Card) {
+        if let Some(r) = self.ranges.get_mut(&id) {
+            r.sent = false;
+        }
         self.try_send(id, cpu_view, card);
     }
 

@@ -31,6 +31,7 @@ pub(crate) fn decoded_len(kind: &str, produced: usize, dest: usize) -> Option<St
 mod bink;
 pub mod bcpack;
 pub mod card;
+mod check;
 pub mod dstorage;
 pub mod layout;
 pub mod ledger;

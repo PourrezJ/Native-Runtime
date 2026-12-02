@@ -519,6 +519,9 @@ pub struct Job {
     len: u64,
     up: Upload,
     what: What,
+    /// Diag `ONYX_TEXTURE_CHECK`: where its console bytes were read and their sums (`check`).
+    at: u64,
+    sums: Vec<u64>,
 }
 
 impl Job {
@@ -795,7 +798,7 @@ impl Plan {
         };
         host::meter::count("stream: microseconds making sends' staging (workers, outside the wire lock)", t.elapsed().as_micros() as u64, false);
         match made {
-            Ok((up, what)) => Some(Job { range, ticket, len, up, what }),
+            Ok((up, what)) => Some(Job { range, ticket, len, up, what, at: 0, sums: Vec::new() }),
             Err(e) => {
                 FAILED.hit();
                 host::log!("stream: staging or a card copy of {len} bytes refused: {e}");
@@ -840,6 +843,15 @@ impl Drop for Upload {
 unsafe impl Send for Job {}
 
 impl Job {
+    /// Diag `ONYX_TEXTURE_CHECK`: the console bytes this job converts, read at `at`, summed
+    /// for the look afterwards (texture levels and whole textures only).
+    pub fn checked(&mut self, at: u64, src: &[u8]) {
+        if crate::check::on() && matches!(self.what, What::Levels { .. } | What::Whole { .. }) {
+            self.at = at;
+            self.sums = crate::check::sums(src);
+        }
+    }
+
     /// The range's console bytes (`src`, its whole length) into the upload buffer.
     pub fn fill(&mut self, src: &[u8]) {
         match &self.what {
@@ -1467,7 +1479,12 @@ impl D3dCard {
                 if let Some((h, n)) = heap {
                     self.add_heap(h, n, false);
                 }
-                self.finish_levels(j.range, va, &subs, &res, j.up)
+                let r = self.finish_levels(j.range, va, &subs, &res, j.up);
+                if r.is_ok() && !j.sums.is_empty() {
+                    let what = self.check_name(va, &format!("range {} (levels {subs:?}), streamed", j.range));
+                    crate::check::note(crate::check::Key::Range(j.range), j.ticket, j.at, j.len, j.sums, what);
+                }
+                r
             }
             What::Buffer { gpu, dst } => self.finish_buffer(j.range, gpu, j.len, dst, j.up),
             What::Whole { .. } | What::Rows { .. } | What::Page { .. } => unreachable!("finished by finish_whole, finish_rows and finish_page"),
@@ -1504,7 +1521,7 @@ impl D3dCard {
             let subs: Vec<u32> = (0..shape.mips * shape.arrays).collect();
             let (fps, rows, total) = self.footprints(&pdesc, &subs);
             match self.upload_buffer(total, fps, rows) {
-                Ok(up) => jobs.push((Job { range: 0, ticket: 0, len: total, up, what: What::Whole { va, res, desc: pdesc, pattern: shape.pattern, levels: shape.levels, subs, slice: shape.slice } }, cpu, len)),
+                Ok(up) => jobs.push((Job { range: 0, ticket: 0, len: total, up, what: What::Whole { va, res, desc: pdesc, pattern: shape.pattern, levels: shape.levels, subs, slice: shape.slice }, at: 0, sums: Vec::new() }, cpu, len)),
                 Err(e) => {
                     FAILED.hit();
                     host::log!("stream: an upload for Bink plane {va:#x} refused: {e}");
@@ -1534,6 +1551,18 @@ impl D3dCard {
             return false;
         }
         let len = j.len;
+        if crate::check::on() {
+            // Converted whole from the processor's bytes: its ranges' earlier sums no longer
+            // say what the card holds. One the processor writes outside any map is looked at.
+            let ranges = self.textures.get(&va).map(|t| t.ranges.clone()).unwrap_or_default();
+            for id in ranges {
+                crate::check::forget(crate::check::Key::Range(id));
+            }
+            if !j.sums.is_empty() && !self.mapped.contains_key(&va) && self.textures.get(&va).is_some_and(|t| t.source.is_some()) {
+                let what = self.check_name(va, "whole, processor-written (converted at a write)");
+                crate::check::note(crate::check::Key::Written(va), 0, j.at, j.sums.len() as u64 * 4096, std::mem::take(&mut { j.sums }), what);
+            }
+        }
         match self.copy_levels(&res, &subs, j.up) {
             Ok(()) => {
                 MAPPED_FRAMES.hit();
@@ -1564,7 +1593,7 @@ impl D3dCard {
         let fw = if bc { (fps[0].Footprint.Width as usize).div_ceil(4) } else { fps[0].Footprint.Width as usize };
         let bytes = l.w.min(fw) * bpe;
         match self.upload_buffer(total, fps, rows) {
-            Ok(up) => Some(Job { range: 0, ticket: 0, len: total, up, what: What::Rows { va, sub, res, bytes } }),
+            Ok(up) => Some(Job { range: 0, ticket: 0, len: total, up, what: What::Rows { va, sub, res, bytes }, at: 0, sums: Vec::new() }),
             Err(e) => {
                 FAILED.hit();
                 host::log!("stream: an upload for written texture {va:#x} refused: {e}");
@@ -1597,7 +1626,7 @@ impl D3dCard {
                 return false;
             }
         };
-        let mut job = Job { range: 0, ticket: 0, len: total, up, what: What::Rows { va, sub, res: res.clone(), bytes: fw * bpe } };
+        let mut job = Job { range: 0, ticket: 0, len: total, up, what: What::Rows { va, sub, res: res.clone(), bytes: fw * bpe }, at: 0, sums: Vec::new() };
         // SAFETY: the caller vouches for `src`.
         unsafe { job.fill_rows(src, pitch, plane) };
         match self.copy_levels(res, &[sub], job.up) {
@@ -1860,7 +1889,9 @@ impl D3dCard {
     fn drop_texture(&mut self, va: u64) {
         let Some(t) = self.textures.remove(&va) else { return };
         crate::ledger::released(va);
+        crate::check::forget(crate::check::Key::Written(va));
         for &id in &t.ranges {
+            crate::check::forget(crate::check::Key::Range(id));
             if let Some(r) = self.tex_ranges.remove(&id).filter(|r| r.held) {
                 self.on_card -= r.len;
             }
@@ -2258,7 +2289,7 @@ impl D3dCard {
                     }
                 }
                 let slice = len / arrays as usize;
-                Some((Job { range: 0, ticket: 0, len: len as u64, up, what: What::Whole { va, res, desc, pattern, levels, subs, slice } }, at, len))
+                Some((Job { range: 0, ticket: 0, len: len as u64, up, what: What::Whole { va, res, desc, pattern, levels, subs, slice }, at: 0, sums: Vec::new() }, at, len))
             }
             Err(e) => {
                 FAILED.hit();
@@ -2356,7 +2387,41 @@ impl D3dCard {
             host::log!("stream: written texture {va:#x} refused: {e}");
             return false;
         }
+        if crate::check::on() {
+            let what = self.check_name(va, &format!("levels {subs:?}, processor-written (converted at its view or a rewrite)"));
+            crate::check::note(crate::check::Key::Written(va), 0, at, whole.len() as u64, crate::check::sums(whole), what);
+        }
         true
+    }
+
+    /// Diag `ONYX_TEXTURE_CHECK`: the texture at `va` in words, for a look's line.
+    fn check_name(&self, va: u64, part: &str) -> String {
+        match self.textures.get(&va) {
+            Some(t) => format!("texture {va:#x} ({}x{}x{} format {} levels {} dimension {}, {} console bytes), {part}", t.desc.Width, t.desc.Height, t.desc.DepthOrArraySize, t.desc.Format.0, t.desc.MipLevels, t.desc.Dimension.0, t.len),
+            None => format!("texture {va:#x} (no longer there), {part}"),
+        }
+    }
+
+    /// Diag `ONYX_TEXTURE_CHECK`: whether the conversion of `range` with `ticket` still stands
+    /// (its levels held, not sent again).
+    pub fn check_range_stands(&self, range: u64, ticket: u64) -> bool {
+        self.tickets.get(&range) == Some(&ticket) && self.tex_ranges.get(&range).is_some_and(|r| r.held)
+    }
+
+    /// Diag `ONYX_TEXTURE_CHECK`: for a look at `len` bytes read at `at` for the texture at `va`
+    /// (a range's: its texture): whether the game still holds the texture's object, and another
+    /// texture of ours whose console bytes lie over the bytes read.
+    pub fn check_state(&self, key_va: Option<u64>, range: Option<u64>, at: u64, len: u64) -> (bool, Option<u64>) {
+        let va = key_va.or_else(|| range.and_then(|r| self.tex_ranges.get(&r)).map(|r| r.tex)).unwrap_or(0);
+        let held = self.textures.get(&va).is_some_and(|t| !only_ours(&t.res));
+        let over = self.textures.iter().find(|(&k, t)| k != va && k < at + len && at < k + t.len).map(|(&k, _)| k);
+        (held, over)
+    }
+
+    /// Diag `ONYX_TEXTURE_CHECK`: whether the processor-written texture at `va` is still there,
+    /// with `len` console bytes at its address.
+    pub fn check_written_stands(&self, va: u64, len: u64) -> bool {
+        self.textures.get(&va).is_some_and(|t| t.source == Some(va) && t.len == len)
     }
 
     /// A texture range's pages left the GPU view: its subresources give their card memory back.
@@ -2367,6 +2432,7 @@ impl D3dCard {
         }
         r.held = false;
         r.evicted = true;
+        crate::check::forget(crate::check::Key::Range(range));
         let (va, subs, len) = (r.tex, r.subs.clone(), r.len);
         self.on_card -= len;
         crate::ledger::held(va, -(len as i64));
