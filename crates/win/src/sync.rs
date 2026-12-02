@@ -12,14 +12,14 @@ const WAIT: i32 = 128; // FUTEX_WAIT | FUTEX_PRIVATE
 const WAKE: i32 = 129; // FUTEX_WAKE | FUTEX_PRIVATE
 
 /// Sleep while `*word == seen`, at most `ms` (None: until woken). False: the time ran out.
-fn futex_wait(word: &AtomicU32, seen: u32, ms: Option<u32>) -> bool {
+pub(crate) fn futex_wait(word: &AtomicU32, seen: u32, ms: Option<u32>) -> bool {
     let ts = ms.map(|m| [(m / 1000) as i64, (m % 1000) as i64 * 1_000_000]);
     let p = ts.as_ref().map_or(std::ptr::null(), |t| t.as_ptr());
     let r = unsafe { syscall(SYS_FUTEX, word.as_ptr(), WAIT, seen, p) };
     // ETIMEDOUT is 110; a wake, a changed word and an interrupted sleep all mean "look again".
     !(r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(110))
 }
-fn futex_wake(word: &AtomicU32, n: i32) {
+pub(crate) fn futex_wake(word: &AtomicU32, n: i32) {
     unsafe { syscall(SYS_FUTEX, word.as_ptr(), WAKE, n) };
 }
 

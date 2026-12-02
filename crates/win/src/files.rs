@@ -1,13 +1,18 @@
 //! Handles, and the objects a thread can wait on: events, semaphores, mutexes, threads.
 //! (Files come next.)
 //!
-//! One table under one lock, and one condition every signal wakes: a wait on several objects
-//! is then a plain loop, and no object needs a list of its waiters. Simple before fast: the
-//! game's hot locks are its own (critical sections, wait-on-address), not these.
+//! One table under one lock. A thread that waits notes itself beside each handle it waits on
+//! (`Handles::waiting`) and sleeps on a word of its own (`Waiter`); whatever makes a handle
+//! signalled wakes the threads noted beside that handle, and only them. (One condition that
+//! every signal woke was the first form: the game sets events and releases semaphores ten
+//! thousand times a second among some seventy threads, and each SetEvent woke every thread
+//! waiting on anything, all of them then queueing for this table's lock to look and sleep
+//! again: a fifth of the recording threads' time in a run was that queue, run p-smp30.)
 
 use std::collections::BTreeMap as HashMap;
 use std::ffi::c_void;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub(crate) enum Object {
@@ -76,13 +81,97 @@ fn thread_by_id(id: u32) -> Option<std::sync::Arc<Thread>> {
 pub(crate) struct Handles {
     next: isize,
     open: HashMap<isize, Object>,
+    /// The threads waiting on each handle now: each notes itself here, under the table's lock,
+    /// before it sleeps, and takes itself out once awake.
+    waiting: HashMap<isize, Vec<Arc<Waiter>>>,
 }
 
-static HANDLES: Mutex<Handles> = Mutex::new(Handles { next: 0x100, open: HashMap::new() });
-static SIGNAL: Condvar = Condvar::new();
+static HANDLES: Mutex<Handles> = Mutex::new(Handles { next: 0x100, open: HashMap::new(), waiting: HashMap::new() });
 
 fn table() -> MutexGuard<'static, Handles> {
     HANDLES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A waiting thread's word: 0 while it sleeps, 1 once woken. Set and woken only under the
+/// table's lock, and cleared by its thread under the lock before it notes itself, so a wake
+/// between the note and the sleep is never lost (the futex sleeps only while the word is 0).
+pub(crate) struct Waiter {
+    word: AtomicU32,
+}
+
+thread_local! {
+    static WAITER: Arc<Waiter> = Arc::new(Waiter { word: AtomicU32::new(0) });
+}
+
+impl Handles {
+    /// The threads waiting on `h` woken (after it became signalled, or went).
+    fn wake(&self, h: isize) {
+        for w in self.waiting.get(&h).into_iter().flatten() {
+            Self::wake_one(w);
+        }
+    }
+    /// The threads waiting on any handle onto `thread` woken (its end is seen through each of
+    /// them), and the thread itself if it waits to be resumed (`thread_key`).
+    fn wake_thread(&self, thread: &Arc<Thread>) {
+        for (&h, o) in &self.open {
+            if matches!(o, Object::Thread(x) if Arc::ptr_eq(x, thread)) {
+                self.wake(h);
+            }
+        }
+        self.wake(thread_key(thread));
+    }
+    fn wake_one(w: &Waiter) {
+        if w.word.swap(1, Ordering::Release) == 0 {
+            crate::sync::futex_wake(&w.word, 1);
+        }
+    }
+    /// The calling thread noted as waiting on each of `handles` (its word cleared first).
+    fn note(&mut self, w: &Arc<Waiter>, handles: &[isize]) {
+        w.word.store(0, Ordering::Relaxed);
+        for &h in handles {
+            self.waiting.entry(h).or_default().push(w.clone());
+        }
+    }
+    /// The calling thread's notes taken out.
+    fn unnote(&mut self, w: &Arc<Waiter>, handles: &[isize]) {
+        for &h in handles {
+            if let Some(v) = self.waiting.get_mut(&h) {
+                if let Some(i) = v.iter().position(|x| Arc::ptr_eq(x, w)) {
+                    v.swap_remove(i);
+                }
+                if v.is_empty() {
+                    self.waiting.remove(&h);
+                }
+            }
+        }
+    }
+}
+
+/// What a thread made suspended is noted beside while it waits for its resume: no handle (any
+/// handle onto it may resume it, and its first may be closed before), a key no handle takes
+/// (handles are positive; the pseudo-handles are -1 and -2).
+fn thread_key(t: &Arc<Thread>) -> isize {
+    -(Arc::as_ptr(t) as isize)
+}
+
+/// The table's lock let go while the calling thread sleeps until woken (`Handles::wake`) or
+/// `until` passes; it is noted beside `handles` meanwhile. The lock again, taken after.
+fn sleep_on(mut t: MutexGuard<'static, Handles>, handles: &[isize], until: Option<Instant>) -> MutexGuard<'static, Handles> {
+    WAITER.with(|w| {
+        t.note(w, handles);
+        drop(t);
+        let ms = until.map(|u| {
+            let left = u.saturating_duration_since(Instant::now());
+            // Whole milliseconds, rounded up: never woken before the time asked.
+            (left.as_nanos().div_ceil(1_000_000)).min(u32::MAX as u128 - 1) as u32
+        });
+        if ms != Some(0) {
+            crate::sync::futex_wait(&w.word, 0, ms);
+        }
+        let mut t = table();
+        t.unnote(w, handles);
+        t
+    })
 }
 
 pub(crate) fn open(o: Object) -> isize {
@@ -136,10 +225,11 @@ pub unsafe extern "win64" fn CreateEventA(_attr: usize, manual: i32, set: i32, _
 }
 #[no_mangle]
 pub unsafe extern "win64" fn SetEvent(h: isize) -> i32 {
-    match table().open.get_mut(&h) {
+    let mut t = table();
+    match t.open.get_mut(&h) {
         Some(Object::Event { set, .. }) => {
             *set = true;
-            SIGNAL.notify_all();
+            t.wake(h);
             1
         }
         _ => {
@@ -166,12 +256,13 @@ pub unsafe extern "win64" fn ResetEvent(h: isize) -> i32 {
 pub unsafe extern "win64" fn ReleaseMutex(h: isize) -> i32 {
     const ERROR_NOT_OWNER: u32 = 288;
     let me = unsafe { crate::process::GetCurrentThreadId() };
-    match table().open.get_mut(&h) {
+    let mut t = table();
+    match t.open.get_mut(&h) {
         Some(Object::Mutex { owner, depth, .. }) if *owner == me && *depth > 0 => {
             *depth -= 1;
             if *depth == 0 {
                 *owner = 0;
-                SIGNAL.notify_all();
+                t.wake(h);
             }
             1
         }
@@ -205,13 +296,14 @@ fn semaphore(initial: i32, max: i32) -> isize {
 #[no_mangle]
 pub unsafe extern "win64" fn ReleaseSemaphore(h: isize, n: i32, previous: *mut i32) -> i32 {
     const ERROR_TOO_MANY_POSTS: u32 = 298;
-    match table().open.get_mut(&h) {
+    let mut t = table();
+    match t.open.get_mut(&h) {
         Some(Object::Semaphore { count, max }) if n > 0 && *count <= *max - n => {
             if !previous.is_null() {
                 unsafe { *previous = *count };
             }
             *count += n;
-            SIGNAL.notify_all();
+            t.wake(h);
             1
         }
         Some(Object::Semaphore { .. }) => {
@@ -227,8 +319,13 @@ pub unsafe extern "win64" fn ReleaseSemaphore(h: isize, n: i32, previous: *mut i
 
 #[no_mangle]
 pub unsafe extern "win64" fn CloseHandle(h: isize) -> i32 {
-    match table().open.remove(&h) {
-        Some(_) => 1,
+    let mut t = table();
+    match t.open.remove(&h) {
+        // A thread still waiting on it looks again (and finds no such handle).
+        Some(_) => {
+            t.wake(h);
+            1
+        }
         None => {
             crate::fail(crate::ERROR_INVALID_HANDLE);
             0
@@ -369,16 +466,10 @@ fn wait(handles: &[isize], all: bool, ms: u32) -> u32 {
                 }
             }
         }
-        t = match until {
-            None => SIGNAL.wait(t).unwrap_or_else(|e| e.into_inner()),
-            Some(u) => {
-                let now = Instant::now();
-                if now >= u {
-                    return WAIT_TIMEOUT;
-                }
-                SIGNAL.wait_timeout(t, u - now).unwrap_or_else(|e| e.into_inner()).0
-            }
-        };
+        if until.is_some_and(|u| Instant::now() >= u) {
+            return WAIT_TIMEOUT;
+        }
+        t = sleep_on(t, handles, until);
     }
     crate::fail(crate::ERROR_INVALID_HANDLE);
     WAIT_FAILED
@@ -439,16 +530,16 @@ pub unsafe extern "win64" fn CreateThread(_attr: usize, stack: usize, start: Sta
         {
             let mut t = table();
             while thread.suspended.load(Acquire) {
-                t = SIGNAL.wait(t).unwrap_or_else(|e| e.into_inner());
+                t = sleep_on(t, &[thread_key(&thread)], None);
             }
         }
         let code = unsafe { start(arg as *mut c_void) };
         THREADS.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| !std::sync::Arc::ptr_eq(t, &thread));
         // Under the table's lock, so a waiter cannot look, miss this and sleep past the wake.
-        let _t = table();
+        let t = table();
         thread.code.store(code, Release);
         thread.done.store(true, Release);
-        SIGNAL.notify_all();
+        t.wake_thread(&thread);
     });
     if made.is_err() {
         table().open.remove(&h);
@@ -510,9 +601,9 @@ pub unsafe extern "win64" fn ResumeThread(h: isize) -> u32 {
     if let Some(was) = crate::suspend::resume(h, Some(t.id.load(std::sync::atomic::Ordering::Acquire))) {
         return was;
     }
-    let _lock = table();
+    let lock = table();
     let was = t.suspended.swap(false, std::sync::atomic::Ordering::AcqRel) as u32;
-    SIGNAL.notify_all();
+    lock.wake_thread(&t);
     was
 }
 /// CreateToolhelp32Snapshot of the threads (TH32CS_SNAPTHREAD): the threads of this process as
@@ -722,6 +813,49 @@ mod tests {
             assert_eq!((ResetEvent(manual), WaitForSingleObject(manual, 0)), (1, WAIT_TIMEOUT));
             CloseHandle(m);
             for h in [auto, manual, s, go, th] {
+                assert_eq!(CloseHandle(h), 1);
+            }
+        }
+    }
+
+    /// A signal wakes the threads waiting on its handle and no others: six threads each wait on
+    /// an event of its own; the first event set, its thread returns, and the five others are
+    /// still asleep, never woken (the form with one condition for every signal woke all of them,
+    /// each then queueing for the table's lock: run p-smp30). A wait over leaves no note.
+    #[test]
+    fn a_signal_wakes_only_the_threads_waiting_on_its_handle() {
+        unsafe {
+            let events: Vec<isize> = (0..6).map(|_| CreateEventW(0, 0, 0, std::ptr::null())).collect();
+            let mut threads: Vec<_> = events.iter().map(|&e| std::thread::spawn(move || unsafe { WaitForSingleObject(e, 20_000) })).collect();
+            let t0 = Instant::now();
+            while events.iter().any(|e| !table().waiting.contains_key(e)) {
+                assert!(t0.elapsed() < Duration::from_secs(10), "every thread noted beside its event");
+                std::thread::yield_now();
+            }
+            let words = |e: isize| table().waiting.get(&e).map(|v| v.iter().map(|w| w.word.load(Ordering::Acquire)).collect::<Vec<u32>>());
+            assert_eq!(SetEvent(events[0]), 1);
+            assert_eq!(threads.remove(0).join().unwrap(), WAIT_OBJECT_0);
+            for &e in &events[1..] {
+                assert_eq!(words(e), Some(vec![0]), "a thread waiting on another event is not woken");
+            }
+            // A semaphore's release wakes its own waiter likewise.
+            let s = CreateSemaphoreW(0, 0, 1, std::ptr::null());
+            let on_s = std::thread::spawn(move || unsafe { WaitForSingleObject(s, 20_000) });
+            while !table().waiting.contains_key(&s) {
+                assert!(t0.elapsed() < Duration::from_secs(10));
+                std::thread::yield_now();
+            }
+            assert_eq!(ReleaseSemaphore(s, 1, std::ptr::null_mut()), 1);
+            assert_eq!(on_s.join().unwrap(), WAIT_OBJECT_0);
+            for &e in &events[1..] {
+                assert_eq!(words(e), Some(vec![0]));
+                SetEvent(e);
+            }
+            for t in threads {
+                assert_eq!(t.join().unwrap(), WAIT_OBJECT_0);
+            }
+            assert!(events.iter().chain([&s]).all(|e| !table().waiting.contains_key(e)), "no note left once the waits are over");
+            for h in events.into_iter().chain([s]) {
                 assert_eq!(CloseHandle(h), 1);
             }
         }
