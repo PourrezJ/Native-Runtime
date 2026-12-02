@@ -576,6 +576,7 @@ pub(crate) fn make_compute(dev: &ID3D12Device, cs: &[u8], real_root: Option<ID3D
         return match made {
             Ok((p, root, layout)) => {
                 name(&p, &format!("game pipeline {n}: CS {}", hex(&entry[0].1)));
+                crate::memdir::program_made(n as u32, &hex(&entry[0].1));
                 if let Some(h) = shader::container::hash(cs) {
                     crate::cbwatch::made(p.as_raw() as usize, &hex(&h), &layout);
                 }

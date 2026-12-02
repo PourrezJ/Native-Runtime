@@ -864,6 +864,17 @@ pub(crate) fn stream(dev: &ID3D12Device, s: &mut [u8], stages: &[(usize, &'stati
 static ENGINE_COMPUTE: host::Counter = host::Counter::new("gfx: compute pipelines made from engine programs (ONYX_SHADERS=engine)");
 
 /// A compute pipeline's engine program: its root signature, layout and DXIL.
+/// A program's name in the engine cache's index (its `name` column, by key), for diagnostics.
+pub(crate) fn program_name(key: &str) -> Option<String> {
+    static NAMES: OnceLock<HashMap<String, String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        std::fs::read_to_string(dir().join("index.tsv")).unwrap_or_default().lines().skip(1).filter_map(|l| {
+            let w: Vec<&str> = l.split('\t').collect();
+            (w.len() > 4 && !w[4].is_empty()).then(|| (w[0].to_string(), w[4].to_string()))
+        }).collect()
+    }).get(key).cloned()
+}
+
 pub(crate) fn compute(dev: &ID3D12Device, cs: &[u8]) -> Result<(ID3D12RootSignature, Arc<Layout>, Arc<[u8]>), String> {
     let p = program(cs).map_err(|e| format!("CS: {e}"))?;
     if p.bind.stage != "Cs" {

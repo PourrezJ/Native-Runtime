@@ -292,6 +292,7 @@ fn read_faults(d: &Dir) {
     }
     let mut any = false;
     let mut faulted = 0;
+    let mut tags = Vec::new();
     for p in 1..4096 {
         let (page, note, site) = (f[p], f[p + 4096], f[p + 8192]);
         if page == 0 {
@@ -299,6 +300,7 @@ fn read_faults(d: &Dir) {
         }
         any = true;
         faulted += 1;
+        tags.push(note >> 2);
         if let Err(why) = page_in(d, page as u64) {
             if UNSERVED_LINES.fetch_add(1, Relaxed) < 16 {
                 host::log!("gfx: title-memory page {page:#x} ({why}) asked by pipeline {} ({}) at byte {site:#x} of its program", note >> 2, ["?", "a ray structure node", "data at a computed address", "a spilled program's root view"][(note & 3) as usize]);
@@ -310,6 +312,48 @@ fn read_faults(d: &Dir) {
     if any {
         FAULT_FRAMES.hit();
     }
+    late_marker(tags);
+}
+
+// The per-launch marker (runs of 2026-12-02: pane absent or walls missing in every launch whose
+// faults go on past the world's first seconds, none in the good ones).
+/// The second of the launch after which faults count for the marker.
+const LATE_AFTER_S: f64 = 130.0;
+/// Faults after second 130 by program (pipeline number), and when the marker line was last said.
+static LATE: Mutex<(std::collections::BTreeMap<u32, u64>, f64)> = Mutex::new((std::collections::BTreeMap::new(), 0.0));
+/// Pipeline numbers to their program's key (`program_made`).
+static PROGRAMS: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
+
+/// A pipeline of number `n` made from the program of engine key `key` (programs.rs): for the
+/// marker's names.
+pub(crate) fn program_made(n: u32, key: &str) {
+    PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(n, key.to_string());
+}
+
+/// The marker: every 10 s after second 130 of the launch, one line "title-memory pages faulted
+/// after second 130: N, by program: ...", the programs by their engine cache name (the last such
+/// line of a run is its total: runs end by a kill, no exit line is written).
+fn late_marker(tags: Vec<u32>) {
+    let now = host::meter::since_launch();
+    if now < LATE_AFTER_S {
+        return;
+    }
+    let mut l = LATE.lock().unwrap_or_else(|e| e.into_inner());
+    for t in tags {
+        *l.0.entry(t).or_default() += 1;
+    }
+    if now - l.1 < 10.0 {
+        return;
+    }
+    l.1 = now;
+    let total: u64 = l.0.values().sum();
+    let progs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+    let by: Vec<String> = l.0.iter().map(|(&t, &n)| {
+        let key = progs.as_ref().and_then(|m| m.get(&t));
+        let name = key.and_then(|k| crate::engine::program_name(k)).unwrap_or_else(|| format!("pipeline {t}"));
+        format!("{name}={n}")
+    }).collect();
+    host::log!("marker: title-memory pages faulted after second 130: {total}, by program: {}", if by.is_empty() { "none".to_string() } else { by.join(", ") });
 }
 
 /// A page named in the directory, or why not.
