@@ -52,8 +52,10 @@ pub(crate) fn multiple() -> Option<f32> {
         if cfg!(windows) {
             return None;
         }
-        let v = std::env::var("ONYX_REFLECT_HOLD").ok()?;
-        let m = v.split(',').next()?.trim().parse::<f32>().ok().filter(|m| m.is_finite() && *m >= 0.0)?;
+        // On by default on Linux at a multiple of 1 (the owner's decision, 2026-12-02);
+        // `ONYX_REFLECT_HOLD=off` (or 0) leaves the game's reflections as it made them.
+        let v = std::env::var("ONYX_REFLECT_HOLD").unwrap_or_else(|_| "1".into());
+        let m = v.split(',').next()?.trim().parse::<f32>().ok().filter(|m| m.is_finite() && *m > 0.0)?;
         host::log!("gfx: ONYX_REFLECT_HOLD={v}: the resolved reflections are held to {m} times the light around them{} (only while ray-tracing structures are answered empty on Linux)", if opaque_only() { ", the opaque ones only" } else { "" });
         Some(m)
     })
