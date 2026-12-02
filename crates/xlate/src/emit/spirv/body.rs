@@ -191,6 +191,9 @@ fn writable_view(h: Handle) -> bool {
 pub(crate) fn convert(s: &Shader) -> R<Vec<u32>> {
     let mut c = Conv::new(s)?;
     c.run()?;
+    if let Some(lanes) = s.wave_size {
+        c.b.wave(lanes);
+    }
     Ok(c.b.words())
 }
 

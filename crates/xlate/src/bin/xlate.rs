@@ -53,8 +53,10 @@ fn main() {
     }
     // `xlate one <container.dxbc> <out stem> --spirv`: the same, and <stem>.spv (SPIR-V for
     // Vulkan, `spirv-val` run on it when installed); <stem>.dxil only where dxil.dll validates it.
-    if args.get(1).map(String::as_str) == Some("one") && args.len() == 5 && args[4] == "--spirv" {
-        xlate::emit::set_host_max_wave(32);
+    // `--max-wave N` after it: as for a host whose waves have N lanes (32 unless said; 64 is a
+    // card that runs the console's own wave, where a wave64 program keeps its wave operations).
+    if args.get(1).map(String::as_str) == Some("one") && (args.len() == 5 || args.len() == 7 && args[5] == "--max-wave") && args[4] == "--spirv" {
+        xlate::emit::set_host_max_wave(args.get(6).and_then(|t| t.parse().ok()).unwrap_or(32));
         // SAFETY: set before any thread starts; the translator reads it once.
         unsafe { std::env::set_var("ONYX_SLOT_REMAP", "1") };
         if xlate::emit::constants_raw() {

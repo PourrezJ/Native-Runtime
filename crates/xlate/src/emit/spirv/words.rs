@@ -27,6 +27,7 @@ pub const MAGIC: u32 = 0x0723_0203;
 pub mod op {
     pub const UNDEF: u16 = 1;
     pub const NAME: u16 = 5;
+    pub const MODULE_PROCESSED: u16 = 330;
     pub const MEMBER_NAME: u16 = 6;
     pub const EXTENSION: u16 = 10;
     pub const EXT_INST_IMPORT: u16 = 11;
@@ -574,6 +575,13 @@ impl Builder {
         let mut ops = vec![id];
         ops.extend(string(name));
         inst(&mut self.names, op::NAME, &ops);
+    }
+
+    /// The wave size the program requires, as an OpModuleProcessed line `onyx wave N` after the
+    /// debug names (said last, when the module is finished): SPIR-V has no word for a required subgroup size (the pipeline asks for it,
+    /// VK_EXT_subgroup_size_control), so whoever makes the pipeline reads it here.
+    pub fn wave(&mut self, lanes: u32) {
+        inst(&mut self.names, op::MODULE_PROCESSED, &string(&format!("onyx wave {lanes}")));
     }
 
     pub fn decorate(&mut self, id: u32, decoration: u32, literals: &[u32]) {

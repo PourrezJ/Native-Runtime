@@ -739,12 +739,12 @@ pub(crate) fn graphics(device: &ID3D12Device, g: &Graphics) -> Result<ID3D12Pipe
     for (p, stage) in [(&vs, raw::ShaderStageFlags::VERTEX), (&ts, raw::ShaderStageFlags::TASK_EXT), (&ms, raw::ShaderStageFlags::MESH_EXT), (&gs, raw::ShaderStageFlags::GEOMETRY), (&ps, raw::ShaderStageFlags::FRAGMENT)] {
         if let Some(p) = p {
             let words = p.module.words();
-            modules.push((shader_module(&card, &words)?, stage, lane_dependent(&words)));
+            modules.push((shader_module(&card, &words)?, stage, lane_dependent(&words), wave_said(&words)));
         }
     }
     let mut waves = [raw::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default(); 5];
-    for ((m, stage, lanes), w) in modules.iter().zip(waves.iter_mut()) {
-        stages.push(in_waves_of_32(&card, raw::PipelineShaderStageCreateInfo::default().stage(*stage).module(m.1).name(c"main"), w, *lanes).map_err(refused)?);
+    for ((m, stage, lanes, said), w) in modules.iter().zip(waves.iter_mut()) {
+        stages.push(in_waves_of_32(&card, raw::PipelineShaderStageCreateInfo::default().stage(*stage).module(m.1).name(c"main"), w, *lanes, *said).map_err(refused)?);
     }
     // Fixed state.
     // A mesh pipeline has no input assembly: its primitives are its program's.
@@ -882,7 +882,7 @@ pub(crate) fn compute(device: &ID3D12Device, root: Option<ID3D12RootSignature>, 
     let words = p.module.words();
     let m = shader_module(&card, &words)?;
     let mut wave = raw::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
-    let stage = in_waves_of_32(&card, raw::PipelineShaderStageCreateInfo::default().stage(raw::ShaderStageFlags::COMPUTE).module(m.1).name(c"main"), &mut wave, lane_dependent(&words)).map_err(refused)?;
+    let stage = in_waves_of_32(&card, raw::PipelineShaderStageCreateInfo::default().stage(raw::ShaderStageFlags::COMPUTE).module(m.1).name(c"main"), &mut wave, lane_dependent(&words), wave_said(&words)).map_err(refused)?;
     let info = raw::ComputePipelineCreateInfo::default().stage(stage).layout(layout.layout);
     let made = unsafe { card.device.create_compute_pipelines(cache(&card), &[info], None) };
     drop(m);
@@ -907,7 +907,7 @@ pub(crate) fn compute(device: &ID3D12Device, root: Option<ID3D12RootSignature>, 
 /// also wave minimum, maximum and or; all 567 containers behind them are `wave64` in their console
 /// code; no geometry program uses one), whose wave operations then span the console's own wave:
 /// right at 64 lanes, refused by name at any other width rather than run wrong.
-fn in_waves_of_32<'a>(card: &vk::Card, stage: raw::PipelineShaderStageCreateInfo<'a>, wave: &'a mut raw::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'a>, lane_dependent: bool) -> std::result::Result<raw::PipelineShaderStageCreateInfo<'a>, String> {
+fn in_waves_of_32<'a>(card: &vk::Card, stage: raw::PipelineShaderStageCreateInfo<'a>, wave: &'a mut raw::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'a>, lane_dependent: bool, said: Option<u32>) -> std::result::Result<raw::PipelineShaderStageCreateInfo<'a>, String> {
     let f = card.facts();
     let lanes = f.subgroup_size;
     if lanes == 32 && (f.min_subgroup_size == 0 || f.max_subgroup_size == 32) {
@@ -934,8 +934,35 @@ fn in_waves_of_32<'a>(card: &vk::Card, stage: raw::PipelineShaderStageCreateInfo
     if !(f.min_subgroup_size..=f.max_subgroup_size).contains(&32) || !f.required_subgroup_size_stages.contains(stage.stage) {
         return unpinned(lanes, lane_dependent).map(|()| stage).map_err(|e| format!("a {:?} program with wave operations: {} {e}", stage.stage, card.name()));
     }
-    *wave = raw::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
+    // A program translated for a host of 64-lane waves that keeps the console's wave operations
+    // says so (`onyx wave 64`, the translator's line): its waves are the console's.
+    let wanted = if said == Some(64) && f.max_subgroup_size >= 64 { 64 } else { 32 };
+    if said == Some(64) && wanted != 64 {
+        return Err(format!("a {:?} program translated for 64-lane waves: {} runs waves of {} lanes at most", stage.stage, card.name(), f.max_subgroup_size));
+    }
+    *wave = raw::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(wanted);
     Ok(stage.push_next(wave))
+}
+
+/// The wave size a translated program says it requires: its OpModuleProcessed line
+/// `onyx wave N` (opcode 330; `xlate`'s `spirv::words::Builder::wave`), which sits before the
+/// first decoration. None: it says none.
+fn wave_said(words: &[u32]) -> Option<u32> {
+    let mut i = 5;
+    while i < words.len() {
+        let (n, op) = ((words[i] >> 16) as usize, words[i] & 0xffff);
+        if n == 0 || op == 54 {
+            return None;
+        }
+        if op == 330 {
+            let text: Vec<u8> = words.get(i + 1..i + n)?.iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0).collect();
+            if let Some(lanes) = std::str::from_utf8(&text).ok().and_then(|t| t.strip_prefix("onyx wave ")).and_then(|t| t.parse().ok()) {
+                return Some(lanes);
+            }
+        }
+        i += n;
+    }
+    None
 }
 
 /// A program in a stage whose width the card fixes at `lanes`: one with wave operations only at
@@ -978,6 +1005,27 @@ mod wave_tests {
         assert!(super::unpinned(64, true).is_ok());
         assert!(super::unpinned(32, false).is_ok());
         assert!(super::unpinned(32, true).is_err());
+    }
+
+    /// The translator's wave line is read as it writes it (OpModuleProcessed, text nul-ended
+    /// and padded, low byte first); a module without it, or with another's line, says none.
+    #[test]
+    fn the_wave_line_is_read() {
+        let line = |text: &str| {
+            let mut b = text.as_bytes().to_vec();
+            b.push(0);
+            b.resize(b.len().div_ceil(4) * 4, 0);
+            let w: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let mut m = vec![0x0723_0203, 0x0001_0600, 0, 10, 0, 2 << 16 | 17, 1, ((w.len() as u32 + 1) << 16) | 330];
+            m.extend(w);
+            // (a decoration, then the first function)
+            m.extend([3 << 16 | 71, 1, 0, 5 << 16 | 54, 1, 2, 0, 3]);
+            m
+        };
+        assert_eq!(super::wave_said(&line("onyx wave 64")), Some(64));
+        assert_eq!(super::wave_said(&line("onyx wave 32")), Some(32));
+        assert_eq!(super::wave_said(&line("some other tool")), None);
+        assert_eq!(super::wave_said(&[0x0723_0203, 0x0001_0600, 0, 10, 0, 2 << 16 | 17, 1]), None);
     }
 }
 
