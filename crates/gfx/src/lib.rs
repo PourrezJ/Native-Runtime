@@ -61,6 +61,7 @@ mod uses;
 pub use textures::{castable_formats, on_processor_textures, on_texture_read_back, on_texture_write_back};
 pub use layouts::{layout_order, on as layouts_on, own_move, OwnMove};
 mod views;
+mod tablefill;
 mod writers;
 mod subchain;
 pub use writers::last_write;
@@ -92,6 +93,9 @@ static EXPORTS: &[host::Export] = &[
     host::Export { dll: "d3d12_xs.dll", name: "D3D12CreateRootSignatureDeserializer", addr: create_root_signature_deserializer as *const c_void },
     // exe: X-241. The six inlined descriptor copies (sites in gfx.patches.txt).
     host::Export { dll: "site", name: "gfx_copy_record", addr: views::copy_record as *const c_void },
+    // exe: X-241, X-737 (proposed). The routine around three of those copies, answered whole or checked (tablefill.rs).
+    host::Export { dll: "site", name: "gfx_table_fill", addr: tablefill::fill as *const c_void },
+    host::Export { dll: "site", name: "gfx_table_check", addr: tablefill::check as *const c_void },
     // exe: X-442. The frame gate's writer hook (sched.rs; its site is the orchestrator's to add).
     host::Export { dll: "site", name: "gfx_gate_written", addr: sched::gate_written as *const c_void },
     host::Export { dll: "site", name: "gfx_chunk_retired", addr: views::chunk_retired as *const c_void },
