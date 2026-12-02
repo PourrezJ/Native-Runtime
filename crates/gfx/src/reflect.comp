@@ -1,0 +1,66 @@
+// The reflection hold (reflect.rs; its SPIR-V is spv/reflect.spv, made with
+// `glslangValidator -V --target-env vulkan1.2 reflect.comp -o spv/reflect.spv`).
+//
+// Bound as the engine's programs are (xlate's emit::spirv contract, which the facade reads): the
+// user data at set 0 binding 0, the view heap at set 2 by kind, each array indexed by the host
+// slot: binding 66 the unsigned 2D storage views, binding 50 the float 2D storage views.
+//
+// User data: x the held view's slot (an R32_UINT storage view whose texels hold RGB9E5, packed
+// by the title's own program), y the light's slot (a float colour storage view: the scene lit
+// so far this frame), z the multiple (f32 bits), w the radius in the held view's texels at which
+// the light around is gathered.
+//
+// Each held texel whose luminance is above the multiple of the light around it (the mean
+// luminance of 3 x 3 texels of the light view, the radius apart) is scaled down to it, its hue
+// kept, and packed again as the title packs it. Texels at or below it are not written.
+#version 450
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_image_load_formatted : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform User { uvec4 rows[1]; } u;
+layout(set = 2, binding = 66) uniform uimage2D held[];
+layout(set = 2, binding = 50) uniform image2D light[];
+
+vec3 unpack9e5(uint v) {
+    float scale = exp2(float(int(v >> 27) - 15 - 9));
+    return vec3(float(v & 0x1ffu), float((v >> 9) & 0x1ffu), float((v >> 18) & 0x1ffu)) * scale;
+}
+
+// The title's packing (its resolve's code before the store): each channel clamped to
+// [0, 65408], the shared exponent from the largest (at least 2^-16), each mantissa the channel
+// added to the exponent's power of two, its low 9 bits.
+uint pack9e5(vec3 c) {
+    c = clamp(c, vec3(0.0), vec3(65408.0));
+    float m = max(max(c.r, c.g), max(c.b, 1.52587890625e-05));
+    uint e = (floatBitsToUint(m) + 0x07804000u) & 0x7f800000u;
+    float p = uintBitsToFloat(e);
+    uvec3 q = floatBitsToUint(c + vec3(p));
+    return ((e << 4) + 0x10000000u) | ((q.b & 0x1ffu) << 18) | ((q.g & 0x1ffu) << 9) | (q.r & 0x1ffu);
+}
+
+void main() {
+    uint at = u.rows[0].x, around = u.rows[0].y;
+    float k = uintBitsToFloat(u.rows[0].z);
+    ivec2 size = imageSize(held[nonuniformEXT(at)]);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) return;
+    vec3 r = unpack9e5(imageLoad(held[nonuniformEXT(at)], p).x);
+    ivec2 ls = imageSize(light[nonuniformEXT(around)]);
+    ivec2 c = (p * ls) / max(size, ivec2(1));
+    int d = max(1, int(u.rows[0].w) * ls.x / max(size.x, 1));
+    const vec3 w = vec3(0.2126, 0.7152, 0.0722);
+    float l = 0.0;
+    for (int j = -1; j <= 1; j++)
+        for (int i = -1; i <= 1; i++) {
+            ivec2 q = clamp(c + ivec2(i, j) * d, ivec2(0), ls - 1);
+            vec3 s = imageLoad(light[nonuniformEXT(around)], q).rgb;
+            l += dot(clamp(s, vec3(0.0), vec3(65504.0)), w);
+        }
+    l /= 9.0;
+    float lr = dot(r, w);
+    float most = k * l;
+    if (lr > most) {
+        r *= most / lr;
+        imageStore(held[nonuniformEXT(at)], p, uvec4(pack9e5(r)));
+    }
+}

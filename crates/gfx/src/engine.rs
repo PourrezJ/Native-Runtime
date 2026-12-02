@@ -1295,6 +1295,11 @@ impl ListState {
         }
     }
     /// The game handle of the table the title bound at root parameter `param`.
+    /// A pass of ours bound its own root signature on the PC list: the next call binds the
+    /// game's again (reflect.rs).
+    pub(crate) fn forget_root(&mut self) {
+        self.root = 0;
+    }
     pub(crate) fn table_of(&self, param: u32) -> Option<u64> {
         get(&self.tables, param)
     }

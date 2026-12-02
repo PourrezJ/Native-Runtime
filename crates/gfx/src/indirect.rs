@@ -150,6 +150,9 @@ pub(crate) unsafe extern "win64" fn execute(this: *mut c_void, sig: *mut c_void,
         let _part = crate::part(215, "part the driver's ExecuteIndirect");
         (v.ExecuteIndirect)(r, crate::real_of(sig), max, a, a_off, c, c_off);
     }
+    if !shape.draws() && shape != Shape::Mesh {
+        crate::reflected(this);
+    }
 }
 
 #[cfg(test)]

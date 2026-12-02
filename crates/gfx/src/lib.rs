@@ -47,6 +47,7 @@ pub use memdir::{set_rt_table, structure_view};
 mod pcrange;
 mod programs;
 mod probes; // ONYX_PROBE_CACHE=0: only while ray-tracing structures are empty on Linux
+mod reflect; // ONYX_REFLECT_HOLD: only while ray-tracing structures are empty on Linux
 mod roots;
 mod sched;
 mod stamps;
@@ -821,6 +822,8 @@ struct Pre {
     bounded: OnceLock<Arc<engine::Bounded>>,
     /// Compute pipelines never dispatched (probes.rs: `ONYX_PROBE_CACHE=0`).
     withheld: AtomicBool,
+    /// Compute pipelines whose result the reflection hold reads or holds (reflect.rs role).
+    reflect: std::sync::atomic::AtomicU8,
     /// Lists: the buffers used so far and the state the debug layer holds for each (states.rs).
     bufs: Mutex<states::Bufs>,
     /// Pipelines: the game's description's key (pipelib::game_*_key; 0: none).
@@ -3877,6 +3880,7 @@ fn pipeline_made(o: *mut c_void, r: Result<ID3D12PipelineState, programs::Lacks>
     pre(o).threads.store(tx as u64 | (ty as u64) << 21 | (tz as u64) << 42, Relaxed);
     if let Some(t) = programs::take_programs() {
         pre(o).withheld.store(probes::withheld(&t), Relaxed);
+        pre(o).reflect.store(reflect::role(&t), Relaxed);
         let _ = pre(o).programs.set(t);
     }
     pre(o).fp16.store(programs::take_fp16(), Relaxed);
@@ -4468,6 +4472,19 @@ fn waited(p: *mut c_void, t: std::time::Duration, queued: bool) {
 }
 
 /// The programs a list's current pipeline lacks (skip mode), if it lacks any.
+/// A compute call was just recorded on `list`: the reflection hold's step for its pipeline
+/// (reflect.rs), if it has one.
+pub(crate) fn reflected(list: *mut c_void) {
+    let p = pre(list).pipeline.load(Relaxed);
+    if p.is_null() {
+        return;
+    }
+    let role = pre(p).reflect.load(Relaxed);
+    if role != 0 {
+        reflect::after(list, p, role);
+    }
+}
+
 /// The list's pipeline is one never dispatched (probes.rs); counted as left out.
 pub(crate) fn withheld(list: *mut c_void) -> bool {
     let p = pre(list).pipeline.load(Relaxed);
@@ -6420,6 +6437,7 @@ unsafe extern "win64" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u32
             }
             base += n;
             if base >= x {
+                reflected(this);
                 return;
             }
             DISPATCH_PARTS.hit();
