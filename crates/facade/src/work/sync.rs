@@ -217,6 +217,43 @@ pub(crate) fn full() -> bool {
     *ON.get_or_init(|| std::env::var("ONYX_BARRIERS_FULL").as_deref() == Ok("1"))
 }
 
+/// `ONYX_BARRIERS_SKIP=memory` (a measurement's switch, read once; the picture may be wrong with
+/// it): a barrier call that moves no picture's layout records nothing. What is left out is the
+/// memory dependency alone (the game's buffer barriers and unordered-access barriers), which on
+/// the card is a wait for the stages before it and a flush of its caches: the run tells what
+/// those cost a frame, not what may be dropped.
+pub(crate) fn skip_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ONYX_BARRIERS_SKIP").as_deref() == Ok("memory"))
+}
+
+/// `ONYX_BARRIERS_SKIP=access` (a measurement's switch too): such a call keeps its stages (the
+/// wait for the work before it) and names no access (no cache is flushed for it): what the
+/// flushes cost apart from the waits. Run k-s1 with `memory` stopped presenting at the world's
+/// load: something the game waits for needs the dependency.
+pub(crate) fn skip_access() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ONYX_BARRIERS_SKIP").as_deref() == Ok("access"))
+}
+
+/// Barrier calls with no layout move (the memory dependency alone), and those left out.
+pub(crate) static MEMORY_ONLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static WITH_MOVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts the call; true when it is to be left out (`skip_memory`). One line every 2^k calls.
+fn memory_only(images: usize, src: S, dst: S) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if images > 0 {
+        WITH_MOVES.fetch_add(1, Relaxed);
+        return false;
+    }
+    let n = MEMORY_ONLY.fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() && n >= 1 << 16 {
+        eprintln!("facade: barrier calls so far: {n} with no layout move (the memory dependency alone{}), {} with moves; this one from {src:?} to {dst:?}", if skip_memory() { ", left out: ONYX_BARRIERS_SKIP=memory" } else { "" }, WITH_MOVES.load(Relaxed));
+    }
+    skip_memory()
+}
+
 /// One ResourceBarrier call's scopes (legacy barriers): the union of its barriers' stages and
 /// accesses on each side (`add_*`), recorded as one Vulkan barrier with the layout moves.
 #[derive(Default)]
@@ -271,11 +308,15 @@ impl Legacy {
     /// The Vulkan barrier: the memory dependency of every barrier added, with the layout moves.
     pub(crate) unsafe fn record(&self, card: &vk::Card, cb: raw::CommandBuffer, images: &[raw::ImageMemoryBarrier]) {
         let (src, dst, sa, da) = self.masks();
+        if memory_only(images.len(), src, dst) {
+            return;
+        }
         crate::census::hit(if src == S::ALL_COMMANDS && dst == S::ALL_COMMANDS { &crate::census::FULL_BARRIERS } else { &crate::census::NARROW_BARRIERS });
         crate::census::add(&crate::census::MOVES, images.len() as u64);
         crate::census::barrier(src, dst);
         let memory = [raw::MemoryBarrier::default().src_access_mask(sa).dst_access_mask(da)];
-        unsafe { card.device.cmd_pipeline_barrier(cb, src, dst, raw::DependencyFlags::empty(), &memory, &[], images) };
+        let memory: &[raw::MemoryBarrier] = if images.is_empty() && skip_access() { &[] } else { &memory };
+        unsafe { card.device.cmd_pipeline_barrier(cb, src, dst, raw::DependencyFlags::empty(), memory, &[], images) };
     }
 }
 
@@ -314,11 +355,15 @@ impl Scope {
     /// The Vulkan barrier: the memory dependency of every barrier added, with the layout moves.
     pub(crate) unsafe fn record(&self, card: &vk::Card, cb: raw::CommandBuffer, images: &[raw::ImageMemoryBarrier], mesh: bool) {
         let (src, dst, sa, da) = self.masks(images, mesh);
+        if memory_only(images.len(), src, dst) {
+            return;
+        }
         crate::census::hit(if src == S::ALL_COMMANDS && dst == S::ALL_COMMANDS { &crate::census::FULL_BARRIERS } else { &crate::census::NARROW_BARRIERS });
         crate::census::add(&crate::census::MOVES, images.len() as u64);
         crate::census::barrier(src, dst);
         let memory = [raw::MemoryBarrier::default().src_access_mask(sa).dst_access_mask(da)];
-        unsafe { card.device.cmd_pipeline_barrier(cb, src, dst, raw::DependencyFlags::empty(), &memory, &[], images) };
+        let memory: &[raw::MemoryBarrier] = if images.is_empty() && skip_access() { &[] } else { &memory };
+        unsafe { card.device.cmd_pipeline_barrier(cb, src, dst, raw::DependencyFlags::empty(), memory, &[], images) };
     }
 }
 
