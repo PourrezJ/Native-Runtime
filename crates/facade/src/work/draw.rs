@@ -456,6 +456,55 @@ fn left_out(what: &str, why: String) {
 }
 
 /// `ONYX_FACADE_TRACE=draws`: the first 400 draws said with their state, on the error stream.
+/// Diag `ONYX_DRAWS_SAID=<first>-<last>,<text>`: the draws of pipelines whose name holds the text,
+/// recorded in presents first..=last, said one line each (at most 400): the call (mesh group
+/// counts), the render area, viewports and scissors, a scissor of no area or outside the area
+/// flagged, and for a scissor smaller than the area the root arguments. After the window, one
+/// line counts what was seen. Off unless set; then one relaxed load per draw.
+fn said(pipeline: &ID3D12PipelineState, call: &Draw, b: &State, area: raw::Extent2D) {
+    static C: std::sync::OnceLock<Option<(u64, u64, String)>> = std::sync::OnceLock::new();
+    let Some((first, last, text)) = C.get_or_init(|| {
+        let v = std::env::var("ONYX_DRAWS_SAID").ok()?;
+        let (range, text) = v.split_once(',')?;
+        let (a, z) = range.split_once('-')?;
+        Some((a.trim().parse().ok()?, z.trim().parse().ok()?, text.trim().to_string()))
+    }) else {
+        return;
+    };
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static FLAGGED: AtomicU64 = AtomicU64::new(0);
+    static PART: AtomicU64 = AtomicU64::new(0);
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = host::meter::presents();
+    if now > *last {
+        if !DONE.swap(true, Ordering::Relaxed) {
+            eprintln!("facade: draws said ({text}, presents {first}-{last}): {} draws, {} with a scissor smaller than the area, {} flagged (no area, or outside the area)", SEEN.load(Ordering::Relaxed), PART.load(Ordering::Relaxed), FLAGGED.load(Ordering::Relaxed));
+        }
+        return;
+    }
+    if now < *first || !pipeline.0.name().contains(text.as_str()) {
+        return;
+    }
+    SEEN.fetch_add(1, Ordering::Relaxed);
+    let (w, h) = (area.width as i32, area.height as i32);
+    let sc: Vec<(i32, i32, i32, i32)> = b.scissors.iter().map(|r| (r.left, r.top, r.right, r.bottom)).collect();
+    let flagged = sc.is_empty() || sc.iter().any(|&(l, t, r, bo)| r <= l || bo <= t || r <= 0 || bo <= 0 || l >= w || t >= h);
+    let part = !flagged && sc.iter().any(|&(l, t, r, bo)| l > 0 || t > 0 || r < w || bo < h);
+    if flagged {
+        FLAGGED.fetch_add(1, Ordering::Relaxed);
+    }
+    if part {
+        PART.fetch_add(1, Ordering::Relaxed);
+    }
+    if LINES.fetch_add(1, Ordering::Relaxed) >= 400 {
+        return;
+    }
+    let vp: Vec<(f32, f32, f32, f32)> = b.viewports.iter().map(|v| (v.TopLeftX, v.TopLeftY, v.Width, v.Height)).collect();
+    let args = if part || flagged { format!("; args {:?}", b.graphics.args) } else { String::new() };
+    eprintln!("facade: draw said at present {now}: {} with {:?}: area {w}x{h}; viewports {vp:?}; scissors {sc:?}{}{args}", call_name(call), pipeline.0.name(), if flagged { " FLAGGED" } else { "" });
+}
+
 fn traced() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static N: AtomicU64 = AtomicU64::new(0);
@@ -530,6 +579,7 @@ impl List {
                 bind(card, &mut r, false, p)?;
                 dynamic(card, &mut r, p, matches!(call, Draw::Indexed { .. } | Draw::Indirect { kind: 1, .. }))?;
             }
+            said(&pipeline, &call, &r.bound, r.applied.scope.as_ref().expect("begun").area.0);
             if traced() || watched(&pipeline) {
                 let b = &r.bound;
                 let s = r.applied.scope.as_ref().expect("begun");
