@@ -726,7 +726,7 @@ fn apply_sites(h: &Host, img: &Image, sites: &[Site]) -> usize {
             let mut code = vec![0x41, 0x53, 0x49, 0xbb]; // push r11; mov r11, info
             code.extend(info.to_le_bytes());
             code.extend([0xff, 0x25, 0, 0, 0, 0]);
-            code.extend((onyx_inline_common as *const () as u64).to_le_bytes());
+            code.extend((inline_stub() as u64).to_le_bytes());
             call_to(near_stub(img, &code))?
         } else if with == "jmp" {
             let to = site_export(&s.name)?;
@@ -833,9 +833,70 @@ std::arch::global_asm!(
     "ret",
     d = sym inline_dispatch,
 );
+// An inline call where the processor has AVX: as onyx_inline_common, but of the extended state
+// only what code compiled for x86-64 Windows can hold live keeps its place: the sixteen ymm
+// registers whole and MXCSR, put back after. xsave64 and xrstor64 of the whole state took
+// 118 ns a call on the Ryzen 7 5800X (scratch timing, 2026-12-02), and the game's descriptor
+// copies pass here some sixty thousand times a frame on the recording threads' path (each 500 ns
+// added to them cost 11.8 ms a frame: run p-xd-1). What this form leaves to the export's own
+// calling convention is the x87 stack and its control word (Windows x64 code keeps no live
+// value there; the exports are Rust, which uses none) and the AVX-512 state past ymm0-15
+// (a console program, made for a processor without AVX-512, holds nothing there).
+std::arch::global_asm!(
+    ".globl onyx_inline_ymm",
+    ".p2align 4",
+    "onyx_inline_ymm:",
+    "pushfq",
+    "push rax", "push rcx", "push rdx", "push rbx", "push rbp", "push rsi", "push rdi",
+    "push r8", "push r9", "push r10", "push r12", "push r13", "push r14", "push r15",
+    "mov rbp, rsp",
+    "and rsp, -32",
+    "sub rsp, 0x220",
+    "vmovdqu [rsp+0x000], ymm0", "vmovdqu [rsp+0x020], ymm1", "vmovdqu [rsp+0x040], ymm2", "vmovdqu [rsp+0x060], ymm3",
+    "vmovdqu [rsp+0x080], ymm4", "vmovdqu [rsp+0x0a0], ymm5", "vmovdqu [rsp+0x0c0], ymm6", "vmovdqu [rsp+0x0e0], ymm7",
+    "vmovdqu [rsp+0x100], ymm8", "vmovdqu [rsp+0x120], ymm9", "vmovdqu [rsp+0x140], ymm10", "vmovdqu [rsp+0x160], ymm11",
+    "vmovdqu [rsp+0x180], ymm12", "vmovdqu [rsp+0x1a0], ymm13", "vmovdqu [rsp+0x1c0], ymm14", "vmovdqu [rsp+0x1e0], ymm15",
+    "stmxcsr [rsp+0x200]",
+    "mov rcx, r11",
+    "mov rdx, rbp",
+    "sub rsp, 0x20",
+    "call {d}",
+    "add rsp, 0x20",
+    "ldmxcsr [rsp+0x200]",
+    "vmovdqu ymm0, [rsp+0x000]", "vmovdqu ymm1, [rsp+0x020]", "vmovdqu ymm2, [rsp+0x040]", "vmovdqu ymm3, [rsp+0x060]",
+    "vmovdqu ymm4, [rsp+0x080]", "vmovdqu ymm5, [rsp+0x0a0]", "vmovdqu ymm6, [rsp+0x0c0]", "vmovdqu ymm7, [rsp+0x0e0]",
+    "vmovdqu ymm8, [rsp+0x100]", "vmovdqu ymm9, [rsp+0x120]", "vmovdqu ymm10, [rsp+0x140]", "vmovdqu ymm11, [rsp+0x160]",
+    "vmovdqu ymm12, [rsp+0x180]", "vmovdqu ymm13, [rsp+0x1a0]", "vmovdqu ymm14, [rsp+0x1c0]", "vmovdqu ymm15, [rsp+0x1e0]",
+    "mov rsp, rbp",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r10", "pop r9", "pop r8",
+    "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax",
+    "popfq",
+    "pop r11",
+    "ret",
+    d = sym inline_dispatch,
+);
 extern "win64" {
     fn onyx_hook_common();
     fn onyx_inline_common();
+    fn onyx_inline_ymm();
+}
+
+/// The inline-call stub for this processor: `onyx_inline_ymm` where it has AVX and the system
+/// keeps the ymm state (XCR0's SSE and AVX bits), else `onyx_inline_common` (the whole extended
+/// state by xsave). `ONYX_INLINE_XSAVE=1` takes the xsave form everywhere (diag).
+fn inline_stub() -> usize {
+    static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        use std::arch::x86_64::{__cpuid, _xgetbv};
+        let c = __cpuid(1).ecx;
+        let (osxsave, avx) = (c >> 27 & 1 == 1, c >> 28 & 1 == 1);
+        let ymm_kept = osxsave && unsafe { _xgetbv(0) } & 6 == 6;
+        if avx && ymm_kept && std::env::var("ONYX_INLINE_XSAVE").as_deref() != Ok("1") {
+            onyx_inline_ymm as *const () as usize
+        } else {
+            onyx_inline_common as *const () as usize
+        }
+    })
 }
 
 /// After a hooked call: each hook in order, as fn(returned, rcx, rdx, r8, r9).
@@ -1698,6 +1759,139 @@ unsafe extern "win64" fn reg_query_value_ex_w(key: usize, name: *const u16, r: *
 }
 unsafe extern "win64" fn reg_close_key(key: usize) -> i32 {
     if key == profile_key() { 0 } else { RegCloseKey(key) }
+}
+
+#[cfg(test)]
+mod inline_stub_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    static SEEN: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+    /// An export that clobbers everything its calling convention lets it: the volatile
+    /// registers, every ymm register whole (vzeroupper, then ones), MXCSR (the default), the flags.
+    unsafe extern "win64" fn clobbers(a: usize, b: usize, c: usize, _d: usize) {
+        for (s, v) in SEEN.iter().zip([a, b, c]) {
+            s.store(v, Relaxed);
+        }
+        let mx = 0x1f80u32;
+        unsafe {
+            std::arch::asm!(
+                "vzeroupper",
+                "vpcmpeqd ymm0, ymm0, ymm0", "vpcmpeqd ymm1, ymm1, ymm1", "vpcmpeqd ymm2, ymm2, ymm2", "vpcmpeqd ymm3, ymm3, ymm3",
+                "vpcmpeqd ymm4, ymm4, ymm4", "vpcmpeqd ymm5, ymm5, ymm5", "vpcmpeqd ymm6, ymm6, ymm6", "vpcmpeqd ymm7, ymm7, ymm7",
+                "vpcmpeqd ymm8, ymm8, ymm8", "vpcmpeqd ymm9, ymm9, ymm9", "vpcmpeqd ymm10, ymm10, ymm10", "vpcmpeqd ymm11, ymm11, ymm11",
+                "vpcmpeqd ymm12, ymm12, ymm12", "vpcmpeqd ymm13, ymm13, ymm13", "vpcmpeqd ymm14, ymm14, ymm14", "vpcmpeqd ymm15, ymm15, ymm15",
+                "ldmxcsr [{m}]",
+                "xor eax, eax",
+                "mov rcx, -1", "mov rdx, -1", "mov r8, -1", "mov r9, -1", "mov r10, -1", "mov r11, -1",
+                m = in(reg) &mx,
+                out("rax") _, out("rcx") _, out("rdx") _, out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+                out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _,
+                out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _, out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
+            )
+        };
+    }
+
+    /// What the test site starts with and ends with.
+    #[repr(C, align(64))]
+    struct Site {
+        /// rax rcx rdx rbx rbp rsi rdi r8 r9 r10 r12 r13 r14 r15
+        g_in: [u64; 14],
+        g_out: [u64; 14],
+        flags_in: u64,
+        flags_out: u64,
+        mx_in: u32,
+        mx_out: u32,
+        info: *const usize,
+        y_in: [u8; 512],
+        y_out: [u8; 512],
+    }
+
+    /// The light inline stub keeps, around an export that clobbers all it may, every general
+    /// register, the flags, the sixteen ymm registers whole and MXCSR, as the site had them;
+    /// and the export gets the site's registers named (rcx, rdx, r8 here).
+    #[test]
+    fn the_ymm_inline_stub_gives_the_site_back_every_register() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        use std::mem::offset_of;
+        let idx = |r: &str| super::SAVED.iter().position(|x| *x == r).unwrap();
+        // [export, register count, the registers' indices in SAVED]
+        let info: [usize; 5] = [clobbers as *const () as usize, 3, idx("rcx"), idx("rdx"), idx("r8")];
+        let mut s = Site {
+            g_in: std::array::from_fn(|i| 0x1111_0000_0000_0000u64.wrapping_mul(i as u64 + 1) + i as u64),
+            g_out: [0; 14],
+            flags_in: 0,
+            flags_out: 0,
+            // Every exception masked, rounding toward zero (the export sets the default).
+            mx_in: 0x7fa0,
+            mx_out: 0,
+            info: info.as_ptr(),
+            y_in: std::array::from_fn(|i| (i * 7 + 3) as u8),
+            y_out: [0; 512],
+        };
+        unsafe {
+            std::arch::asm!(
+                "push rbx", "push rbp",
+                "sub rsp, 16", "stmxcsr [rsp]",
+                "push {t}",
+                "mov r11, {t}",
+                "vmovdqu ymm0, [r11+{yi}+0x000]", "vmovdqu ymm1, [r11+{yi}+0x020]", "vmovdqu ymm2, [r11+{yi}+0x040]", "vmovdqu ymm3, [r11+{yi}+0x060]",
+                "vmovdqu ymm4, [r11+{yi}+0x080]", "vmovdqu ymm5, [r11+{yi}+0x0a0]", "vmovdqu ymm6, [r11+{yi}+0x0c0]", "vmovdqu ymm7, [r11+{yi}+0x0e0]",
+                "vmovdqu ymm8, [r11+{yi}+0x100]", "vmovdqu ymm9, [r11+{yi}+0x120]", "vmovdqu ymm10, [r11+{yi}+0x140]", "vmovdqu ymm11, [r11+{yi}+0x160]",
+                "vmovdqu ymm12, [r11+{yi}+0x180]", "vmovdqu ymm13, [r11+{yi}+0x1a0]", "vmovdqu ymm14, [r11+{yi}+0x1c0]", "vmovdqu ymm15, [r11+{yi}+0x1e0]",
+                "ldmxcsr [r11+{mi}]",
+                // Carry, parity, adjust, zero, sign and overflow set (the direction flag stays
+                // clear: every caller of code keeps it so).
+                "pushfq", "or qword ptr [rsp], 0x8d5", "popfq",
+                "pushfq", "pop rax", "mov [r11+{fi}], rax",
+                "mov rax, [r11+{gi}+0x00]", "mov rcx, [r11+{gi}+0x08]", "mov rdx, [r11+{gi}+0x10]", "mov rbx, [r11+{gi}+0x18]",
+                "mov rbp, [r11+{gi}+0x20]", "mov rsi, [r11+{gi}+0x28]", "mov rdi, [r11+{gi}+0x30]", "mov r8, [r11+{gi}+0x38]",
+                "mov r9, [r11+{gi}+0x40]", "mov r10, [r11+{gi}+0x48]", "mov r12, [r11+{gi}+0x50]", "mov r13, [r11+{gi}+0x58]",
+                "mov r14, [r11+{gi}+0x60]", "mov r15, [r11+{gi}+0x68]",
+                // As a site does: its call into the near stub, which pushes r11, sets it to the
+                // site's information and goes on to the stub.
+                "lea r11, [rip+2f]", "push r11", "push r11",
+                "mov r11, [rsp+0x10]", "mov r11, [r11+{info}]",
+                "jmp {stub}",
+                "2:",
+                "pushfq",
+                "mov r11, [rsp+8]",
+                "mov [r11+{go}+0x00], rax", "mov [r11+{go}+0x08], rcx", "mov [r11+{go}+0x10], rdx", "mov [r11+{go}+0x18], rbx",
+                "mov [r11+{go}+0x20], rbp", "mov [r11+{go}+0x28], rsi", "mov [r11+{go}+0x30], rdi", "mov [r11+{go}+0x38], r8",
+                "mov [r11+{go}+0x40], r9", "mov [r11+{go}+0x48], r10", "mov [r11+{go}+0x50], r12", "mov [r11+{go}+0x58], r13",
+                "mov [r11+{go}+0x60], r14", "mov [r11+{go}+0x68], r15",
+                "pop rax", "mov [r11+{fo}], rax",
+                "vmovdqu [r11+{yo}+0x000], ymm0", "vmovdqu [r11+{yo}+0x020], ymm1", "vmovdqu [r11+{yo}+0x040], ymm2", "vmovdqu [r11+{yo}+0x060], ymm3",
+                "vmovdqu [r11+{yo}+0x080], ymm4", "vmovdqu [r11+{yo}+0x0a0], ymm5", "vmovdqu [r11+{yo}+0x0c0], ymm6", "vmovdqu [r11+{yo}+0x0e0], ymm7",
+                "vmovdqu [r11+{yo}+0x100], ymm8", "vmovdqu [r11+{yo}+0x120], ymm9", "vmovdqu [r11+{yo}+0x140], ymm10", "vmovdqu [r11+{yo}+0x160], ymm11",
+                "vmovdqu [r11+{yo}+0x180], ymm12", "vmovdqu [r11+{yo}+0x1a0], ymm13", "vmovdqu [r11+{yo}+0x1c0], ymm14", "vmovdqu [r11+{yo}+0x1e0], ymm15",
+                "stmxcsr [r11+{mo}]",
+                "add rsp, 8",
+                "ldmxcsr [rsp]", "add rsp, 16",
+                "pop rbp", "pop rbx",
+                t = in(reg) &mut s as *mut Site,
+                gi = const offset_of!(Site, g_in), go = const offset_of!(Site, g_out),
+                fi = const offset_of!(Site, flags_in), fo = const offset_of!(Site, flags_out),
+                mi = const offset_of!(Site, mx_in), mo = const offset_of!(Site, mx_out),
+                yi = const offset_of!(Site, y_in), yo = const offset_of!(Site, y_out),
+                info = const offset_of!(Site, info),
+                stub = sym super::onyx_inline_ymm,
+                lateout("rax") _, lateout("rcx") _, lateout("rdx") _, lateout("rsi") _, lateout("rdi") _,
+                lateout("r8") _, lateout("r9") _, lateout("r10") _, lateout("r11") _,
+                lateout("r12") _, lateout("r13") _, lateout("r14") _, lateout("r15") _,
+                lateout("ymm0") _, lateout("ymm1") _, lateout("ymm2") _, lateout("ymm3") _, lateout("ymm4") _, lateout("ymm5") _, lateout("ymm6") _, lateout("ymm7") _,
+                lateout("ymm8") _, lateout("ymm9") _, lateout("ymm10") _, lateout("ymm11") _, lateout("ymm12") _, lateout("ymm13") _, lateout("ymm14") _, lateout("ymm15") _,
+            )
+        };
+        assert_eq!(SEEN.each_ref().map(|x| x.load(Relaxed)), [s.g_in[1], s.g_in[2], s.g_in[7]].map(|x| x as usize), "the export got rcx, rdx and r8");
+        assert_eq!(s.g_out, s.g_in, "every general register as the site had it");
+        assert_eq!(s.flags_out & 0x8d5, 0x8d5, "the flags as the site had them");
+        assert_eq!(s.flags_out, s.flags_in);
+        assert!(s.y_out == s.y_in, "every ymm register whole");
+        assert_eq!(s.mx_out, s.mx_in, "MXCSR");
+    }
 }
 
 #[cfg(test)]

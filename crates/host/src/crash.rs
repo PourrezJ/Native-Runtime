@@ -408,7 +408,8 @@ pub fn callers(n: usize) -> String {
     walk(&mut ctx, n + 16).into_iter().skip_while(|a| a.wrapping_sub(me) < size).take(n).map(place).collect::<Vec<_>>().join(" <- ")
 }
 
-#[cfg(test)]
+// Windows' own: a module's name, its threads' contexts (Linux has neither by these calls).
+#[cfg(all(test, windows))]
 mod tests {
     #[test]
     fn places_name_our_own_code_by_module() {
