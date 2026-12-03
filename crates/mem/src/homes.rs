@@ -17,7 +17,7 @@
 //! when it is set (no driver call per bind).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, RwLock};
+use std::sync::RwLock;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -136,7 +136,10 @@ struct Opened {
     sections: HashMap<usize, Res>,
 }
 
-static OPENED_HEAPS: Mutex<Option<Opened>> = Mutex::new(None);
+/// Read at every slow-form bind by every recording thread, written when a heap is opened or
+/// forgotten (a few times in a run): read-mostly (a mutex here was where the threads queued, run
+/// w-base1).
+static OPENED_HEAPS: host::ReadMostly<Option<Opened>> = host::ReadMostly::new(None);
 static UNFILLED: host::Counter = host::Counter::new("mem: binds into the streaming window over tiles with no bytes yet (they read zeros)");
 static UNFILLED_CHECKED: host::Counter = host::Counter::new("mem: of those, checked: the processor's bytes there read (1 in 64)");
 static UNFILLED_HELD: host::Counter = host::Counter::new("mem: of those checked, the processor holds bytes that are not zero (the card reads zeros where the game wrote)");
@@ -201,9 +204,8 @@ pub enum Access {
 /// Binds the card made into PC memory, by region class and access (read, write, unknown).
 static SLOW: [[std::sync::atomic::AtomicU64; 3]; 32] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 32];
 
-fn slow_bind(what: &'static str, a: Access) {
-    SLOW_BINDS.hit();
-    let k = crate::class_index(what);
+fn slow_bind(k: usize, a: Access) {
+    SLOW_BINDS.hit_soon();
     SLOW[k.min(31)][a as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -428,7 +430,7 @@ pub(crate) fn forget_range(va: usize, len: usize) -> usize {
         gone
     };
     let opened: Vec<Res> = {
-        let mut g = OPENED_HEAPS.lock().unwrap();
+        let mut g = OPENED_HEAPS.write();
         match g.as_mut() {
             Some(h) => {
                 let keys: Vec<usize> = h.regions.keys().copied().filter(|&b| b >= va && b < end).collect();
@@ -582,11 +584,15 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
     if crate::resources::card_only(region.what) {
         return None;
     }
-    let Some(dev) = crate::card::device() else {
+    if !crate::card::has_device() {
         NO_DEVICE.hit();
         return None;
-    };
-    slow_bind(region.what, access);
+    }
+    // The region's class, as `GpuHome::pc` holds it (1 + the class): `pc_class` of `va`, whose
+    // region this is.
+    let k = crate::class_index(region.what);
+    let pc = k.min(31) as u8 + 1;
+    slow_bind(k, access);
     match region.home {
         Home::Plain | Home::WriteOnlyPool => {
             if region.home == Home::WriteOnlyPool {
@@ -594,16 +600,16 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
                 // `ONYX_MEM_SHADOW`: the pool's home is a reserved buffer whose tiles the card
                 // works on move onto card memory; a write is a reason to move.
                 if crate::shadow::on() {
-                    if let Some(r) = crate::shadow::home(region.base, region.size, &dev) {
+                    if let Some(r) = crate::card::device().and_then(|dev| crate::shadow::home(region.base, region.size, &dev)) {
                         if access == Access::Write {
                             crate::shadow::want(va, 1, crate::shadow::Why::Written);
                         }
-                        return Some(at(&r, (va - region.base) as u64, (region.base + region.size - va) as u64, pc_class(va)));
+                        return Some(at(&r, (va - region.base) as u64, (region.base + region.size - va) as u64, pc));
                     }
                 }
             }
-            let r = opened(|h| &mut h.regions, region.base, || unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64, &dev)?;
-            Some(at(&r, (va - region.base) as u64, (region.base + region.size - va) as u64, pc_class(va)))
+            let r = opened(|h| &h.regions, |h| &mut h.regions, region.base, |dev| unsafe { dev.OpenExistingHeapFromAddress::<ID3D12Heap>(region.base as _) }, region.size as u64)?;
+            Some(at(&r, (va - region.base) as u64, (region.base + region.size - va) as u64, pc))
         }
         Home::Placeholder | Home::Part => {
             // `ONYX_MEM_STREAMING_SECTION_OPENED=0` (a measuring switch): the streaming pool's
@@ -615,13 +621,14 @@ fn region_home(va: usize, access: Access) -> Option<GpuHome> {
                 }
                 return None;
             }
-            let (sec, off, left) = crate::state().pages.view_at(va)?;
-            let (handle, pages) = {
+            // One look at the pages under the state's lock (two before).
+            let (sec, off, left, handle, pages) = {
                 let s = crate::state();
-                (s.pages.section_handle(sec)?, s.pages.section_pages(sec)?)
+                let (sec, off, left) = s.pages.view_at(va)?;
+                (sec, off, left, s.pages.section_handle(sec)?, s.pages.section_pages(sec)?)
             };
-            let r = opened(|h| &mut h.sections, sec, || section_heap(&dev, handle), pages * crate::PAGE as u64, &dev)?;
-            Some(at(&r, off, left as u64, pc_class(va)))
+            let r = opened(|h| &h.sections, |h| &mut h.sections, sec, |dev| section_heap(dev, handle), pages * crate::PAGE as u64)?;
+            Some(at(&r, off, left as u64, pc))
         }
     }
 }
@@ -701,7 +708,7 @@ fn covering(game: u64, len: u64, access: Option<Access>) -> Option<GpuHome> {
 /// card that show there. A move onto the card checks this is 0 (they would go stale).
 pub(crate) fn homes_over(va: usize, len: usize) -> usize {
     let set = INNER.read().iter().filter(|(&b, e)| b < va + len && b + e.len > va).count() + OUTER.read().iter().filter(|(b, e)| *b < va + len && b + e.len > va).count();
-    let opened: Vec<usize> = OPENED_HEAPS.lock().unwrap().as_ref().map(|h| h.sections.keys().copied().collect()).unwrap_or_default();
+    let opened: Vec<usize> = OPENED_HEAPS.read().as_ref().map(|h| h.sections.keys().copied().collect()).unwrap_or_default();
     let s = crate::state();
     let secs = s.pages.views_in(va, va + len).iter().filter(|(v, _)| s.pages.view_at(*v).is_some_and(|(sec, ..)| opened.contains(&sec))).count();
     set + secs
@@ -710,28 +717,31 @@ pub(crate) fn homes_over(va: usize, len: usize) -> usize {
 /// (lane I2) Bytes of PC memory opened as heaps for the card now (each heap's buffer is its
 /// size): mem's part of the card's shared segment.
 pub(crate) fn opened_bytes() -> u64 {
-    let g = OPENED_HEAPS.lock().unwrap();
+    let g = OPENED_HEAPS.read();
     g.as_ref().map_or(0, |h| h.regions.values().chain(h.sections.values()).map(|r| unsafe { r.0.GetDesc() }.Width).sum())
 }
 
 /// The buffer over an opened heap, opening it at the first ask.
-fn opened(
-    map: fn(&mut Opened) -> &mut HashMap<usize, Res>,
-    key: usize,
-    open: impl FnOnce() -> windows::core::Result<ID3D12Heap>,
-    size: u64,
-    dev: &ID3D12Device3,
-) -> Option<ID3D12Resource> {
-    let mut g = OPENED_HEAPS.lock().unwrap();
-    let h = g.get_or_insert_with(Default::default);
-    if let Some(r) = map(h).get(&key) {
+fn opened(map: fn(&Opened) -> &HashMap<usize, Res>, map_mut: fn(&mut Opened) -> &mut HashMap<usize, Res>, key: usize, open: impl FnOnce(&ID3D12Device3) -> windows::core::Result<ID3D12Heap>, size: u64) -> Option<ID3D12Resource> {
+    if let Some(r) = OPENED_HEAPS.read().as_ref().and_then(|h| map(h).get(&key)) {
         return Some(r.0.clone());
     }
-    let made = open().and_then(|heap| buffer_over(dev, &heap, size));
+    // Not opened yet: under the write lock, looked at again (another thread may have opened it
+    // meanwhile), opened once.
+    let mut g = OPENED_HEAPS.write();
+    let h = g.get_or_insert_with(Default::default);
+    if let Some(r) = map_mut(h).get(&key) {
+        return Some(r.0.clone());
+    }
+    let Some(dev) = crate::card::device() else {
+        NO_DEVICE.hit();
+        return None;
+    };
+    let made = open(&dev).and_then(|heap| buffer_over(&dev, &heap, size));
     match made {
         Ok(r) => {
             OPENED.hit();
-            map(h).insert(key, Res(r.clone()));
+            map_mut(h).insert(key, Res(r.clone()));
             Some(r)
         }
         Err(e) => {

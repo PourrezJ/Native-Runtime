@@ -168,6 +168,7 @@ pub(crate) fn write_only_pool(size: usize) -> usize {
 /// worker threads.
 pub fn attach_device(dev: &ID3D12Device) {
     *DEVICE.lock().unwrap() = Some(Dev(dev.clone()));
+    HAS_DEVICE.store(true, std::sync::atomic::Ordering::Release);
     crate::budget::start(dev);
     if let Some(p) = POOL.lock().unwrap().as_mut() {
         if p.heaps.0.is_empty() && !in_pc() {
@@ -175,6 +176,14 @@ pub fn attach_device(dev: &ID3D12Device) {
         }
     }
     crate::resources::graphics_heap_mapped(None);
+}
+
+/// Whether `gfx` has handed the device down (it is never taken back): asked at every slow-form
+/// bind, where taking the device's lock and a reference to it was a wait of the recording
+/// threads (run w-base1).
+static HAS_DEVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn has_device() -> bool {
+    HAS_DEVICE.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The device `gfx` handed down, for opening PC memory as heaps.

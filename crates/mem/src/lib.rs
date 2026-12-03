@@ -214,6 +214,9 @@ pub fn freed(addr: usize, size: usize, kind: u32) {
         let before = s.regions.len();
         if kind & RELEASE != 0 && len != 0 {
             s.regions.retain(|o| o.base + o.size <= addr || o.base >= addr + len);
+            if s.regions.len() != before {
+                publish_regions(&s.regions);
+            }
         }
         (len, before - s.regions.len())
     };
@@ -331,7 +334,21 @@ impl State {
         }
         REGIONS.hit();
         self.regions.push(r);
+        publish_regions(&self.regions);
     }
+}
+
+/// The regions as `State` holds them, for the lookups every game thread makes at each bind
+/// (`region_at`) without the state's lock, which every other use of mem's state takes (the
+/// recording threads queued on it: run w-base1). Set while the state's lock is held, after each
+/// change of the list (`publish_regions`): a reader sees the list before a change or after it,
+/// as it did under the state's lock. Lock order: the state's, then this one's; a reader of this
+/// one takes no other lock while it holds it.
+static REGIONS_SEEN: host::ReadMostly<Vec<Region>> = host::ReadMostly::new(Vec::new());
+
+/// The state's regions are now `regions` (called with the state's lock held).
+fn publish_regions(regions: &[Region]) {
+    *REGIONS_SEEN.write() = regions.to_vec();
 }
 
 /// Reserve (a placeholder) or commit `size` bytes, below 4 GiB when asked.
@@ -893,7 +910,7 @@ pub fn section(id: usize) -> Option<(HANDLE, u64)> {
 
 /// The smallest region holding `va`.
 pub fn region_at(va: usize) -> Option<Region> {
-    state().region(va, 1).cloned()
+    REGIONS_SEEN.read().iter().filter(|r| va >= r.base && va < r.base + r.size).min_by_key(|r| r.size).cloned()
 }
 
 pub fn regions() -> Vec<Region> {
