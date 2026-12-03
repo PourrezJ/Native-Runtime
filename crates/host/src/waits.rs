@@ -163,6 +163,11 @@ fn hold<R>(call: usize, objects: &[usize], timeout: u32, f: impl FnOnce() -> R, 
         s.start.store(now_ms(), Relaxed);
         let first = objects.first().copied().unwrap_or(0) as u64;
         crate::timeline::mark("wait<", first, timeout as u64);
+        if crate::timeline::on() {
+            // Diag (timeline): the game's return address of this wait, as an offset in its image.
+            let lo = crate::bind::exe_range().0;
+            crate::timeline::mark("waitat", caller().wrapping_sub(lo) as u64, objects.len() as u64);
+        }
         let t = Instant::now();
         let r = f();
         crate::timeline::mark("wait>", first, objects.len() as u64);

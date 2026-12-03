@@ -193,9 +193,12 @@ pub(crate) unsafe extern "win64" fn present(queue: *mut c_void, n: u32, planes: 
                 host::log!("gfx: a present on the queue worker failed {hr:?}");
             }
         });
+        host::timeline::mark("present>", queue as u64, 0);
         return S_OK;
     }
-    present_now(queue, surface, rect, k)
+    let hr = present_now(queue, surface, rect, k);
+    host::timeline::mark("present>", queue as u64, 1);
+    hr
 }
 
 static DEFERRED_PRESENTS: host::Counter = host::Counter::new("gfx: presents kept in order behind a held submit (on the queue worker)");
@@ -231,7 +234,9 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         if pr.fence.GetCompletedValue() < *done_at {
             pr.fence.SetEventOnCompletion(*done_at, pr.event)?;
             let _wait = host::meter::waiting();
+            host::timeline::mark("ring<", *done_at, 0);
             WaitForSingleObject(pr.event, INFINITE);
+            host::timeline::mark("ring>", *done_at, 0);
         }
         let back: ID3D12Resource = pr.swap.GetBuffer(pr.swap.GetCurrentBackBufferIndex())?;
         alloc.Reset()?;
@@ -304,7 +309,10 @@ unsafe fn show(pr: &mut Presenter, src: &ID3D12Resource, rect: RECT, layout: u32
         }
         let hr = {
             let _wait = host::meter::waiting();
-            pr.swap.Present(1, DXGI_PRESENT(0))
+            host::timeline::mark("swap<", k, 0);
+            let hr = pr.swap.Present(1, DXGI_PRESENT(0));
+            host::timeline::mark("swap>", k, 0);
+            hr
         };
         crate::frames::shown(k, &pr.swap);
         crate::tallies_to_meter();
@@ -624,8 +632,14 @@ pub(crate) unsafe extern "win64" fn schedule_frame_event(_dev: *mut c_void, ty: 
 /// that wait is the swap chain's frame-latency wait.
 pub(crate) unsafe extern "win64" fn wait_frame_event(_dev: *mut c_void, _ty: u32, timeout_ms: u32, _output: *mut c_void, _flags: u32, token: *mut u64) -> HRESULT {
     let _ours = crate::ours_at(112, "wait_frame_event");
+    // Diag (timeline): the frame-event wait, its interval hold and the latency wait apart.
+    host::timeline::mark("fev<", _ty as u64, timeout_ms as u64);
+    let _end = Marked("fev>", _ty as u64);
     if timeout_ms != 0 && !paced_wait(timeout_ms) {
         return HRESULT::from_win32(WAIT_TIMEOUT.0);
+    }
+    if timeout_ms != 0 {
+        host::timeline::mark("fpaced", _ty as u64, 0);
     }
     if timeout_ms != 0 {
         let h = WAITABLE.load(Acquire);
@@ -645,6 +659,14 @@ pub(crate) unsafe extern "win64" fn wait_frame_event(_dev: *mut c_void, _ty: u32
         unsafe { *token = TOKEN.fetch_add(1, Relaxed) + 1 };
     }
     S_OK
+}
+
+/// Diag (timeline): a mark when it goes out of scope.
+struct Marked(&'static str, u64);
+impl Drop for Marked {
+    fn drop(&mut self) {
+        host::timeline::mark(self.0, self.1, 0);
+    }
 }
 
 // exe: C-01#13

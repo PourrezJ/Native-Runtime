@@ -5416,6 +5416,12 @@ unsafe extern "win64" fn queue_execute(this: *mut c_void, n: u32, lists: *const 
     host::timeline::mark("exec<", this as u64, n as u64);
     host::frames::submitted();
     let game: Vec<usize> = unsafe { std::slice::from_raw_parts(lists, n as usize) }.iter().map(|&l| l as usize).collect();
+    if host::timeline::on() {
+        // Diag (timeline): each game list of the call, to tie its close to its submit.
+        for (i, &l) in game.iter().enumerate() {
+            host::timeline::mark("xlist", l as u64, i as u64);
+        }
+    }
     // Measured (gate6q): the game runs one closed list again once a frame without a reset.
     static RUN_TWICE: host::Counter = host::Counter::new("gfx: lists executed again without a reset since their last execute (the same recording run twice)");
     for &l in &game {
@@ -5775,6 +5781,14 @@ unsafe extern "win64" fn fence_completed(this: *mut c_void) -> u64 {
         (v.GetCompletedValue)(r)
     };
     deliver_all();
+    if host::timeline::on() {
+        // Diag (timeline): a game read of a fence, marked when it reads another value than its
+        // last read of that fence on this thread (a poll is one mark a value).
+        thread_local! { static LAST: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) }; }
+        if LAST.with(|l| l.replace((this as u64, v))) != (this as u64, v) {
+            host::timeline::mark("fget", this as u64, v);
+        }
+    }
     v
 }
 /// Fence slot 9, SetEventOnCompletion: the event is set once the value is reached and the game's
@@ -5800,7 +5814,14 @@ unsafe extern "win64" fn fence_value_cell(this: *mut c_void) -> *mut u64 {
         let line = Box::leak(Box::new(Line([0; 8])));
         let cell = &mut line.0[0] as *mut u64 as usize;
         let fence = unsafe { typed::<ID3D12Fence>(this).clone() };
-        let at = move |v: u64| unsafe { std::ptr::write_volatile(cell as *mut u64, v) };
+        let game = this as u64;
+        let at = move |v: u64| unsafe {
+            // Diag (timeline): the value the game's memory cell gets, as it lands.
+            if std::ptr::read_volatile(cell as *const u64) != v {
+                host::timeline::mark("fcell", game, v);
+            }
+            std::ptr::write_volatile(cell as *mut u64, v)
+        };
         at(unsafe { fence.GetCompletedValue() });
         std::thread::Builder::new().name("gfx fence cell".into()).spawn(move || {
             let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap();
