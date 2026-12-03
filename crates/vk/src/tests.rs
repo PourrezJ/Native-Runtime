@@ -639,3 +639,7 @@ fn a_new_range_waits_for_the_work_given_before_a_free_and_only_then() {
     assert!(took[0].0 * 10 < took[0].1, "with nothing freed, a new range settles long before the work ends: {:?}", took[0]);
     assert!(took[1].0 * 10 > took[1].1 * 8, "with memory freed first, it settles only about when the work ends: {:?}", took[1]);
 }
+
+/// How fast the card reads and writes a buffer by where its memory lives (a measurement, `-- --ignored`).
+#[cfg(target_os = "linux")]
+mod memory_speed;
