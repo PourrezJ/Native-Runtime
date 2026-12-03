@@ -198,6 +198,10 @@ fn tables_said(st: &ListState, layout: &Layout) {
     }
 }
 
+/// The entries of each table a watched program's bind-less use is looked at for (a program
+/// reads its tables' descriptors at any byte: the ray binning program reads entries 14, 19, 28).
+const WATCH_ENTRIES: usize = 32;
+
 /// (lane I2) `ONYX_WATCH_PROGRAM` (watch.rs): a watched program's table entries (title address
 /// and bytes of each view its bind file says it reads) and root constants, kept at every use.
 fn watch(st: &ListState, layout: &Layout) {
@@ -216,16 +220,21 @@ fn watch(st: &ListState, layout: &Layout) {
                 Some(crate::watch::Seen { at: format!("table {} entry {i} ({:?} {:?} of {}; view kind {:#x} stride {} format {})", e.param, e.access, e.form, e.elem, f[0], f[1], f[4]), va: crate::views::address(game), bytes: f[3] as u64 })
             })
             .collect();
-        // A bind file with no `view` lines (the engine's own `.bind`s): the buffer views among the
-        // first 12 entries of each table it reads, as `tables_said` names them.
+        // A bind file with no `view` lines (the engine's own `.bind`s): the buffer views and
+        // constant buffers (facts kinds 1 and 3; a constant buffer's byte size is word 3 too)
+        // among the first `WATCH_ENTRIES` entries of each table it reads.
         if b.expects.is_empty() {
             for u in b.user.iter().filter(|u| u.kind == UserKind::Table) {
                 let Some(h) = get(&st.tables, u.param as u32) else { continue };
-                for i in 0..12usize {
+                for i in 0..WATCH_ENTRIES {
                     let game = h as usize + i * crate::views::RECORD;
                     let f = crate::views::facts(game);
-                    if f[0] & 0xff == 1 {
+                    if matches!(f[0] & 0xff, 1 | 3) {
                         entries.push(crate::watch::Seen { at: format!("table {} entry {i} (view kind {:#x} stride {} format {})", u.param, f[0], f[1], f[4]), va: crate::views::address(game), bytes: f[3] as u64 });
+                    } else if f[0] == 0 && crate::views::address(game) != 0 {
+                        // A view with an address and no facts (a ray-tracing structure's): its
+                        // first 4 KiB (an empty structure is 256 bytes, `xlate::nativert`).
+                        entries.push(crate::watch::Seen { at: format!("table {} entry {i} (no view facts)", u.param), va: crate::views::address(game), bytes: 4096 });
                     }
                 }
             }

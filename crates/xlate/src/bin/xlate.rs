@@ -55,8 +55,13 @@ fn main() {
     // Vulkan, `spirv-val` run on it when installed); <stem>.dxil only where dxil.dll validates it.
     // `--max-wave N` after it: as for a host whose waves have N lanes (32 unless said; 64 is a
     // card that runs the console's own wave, where a wave64 program keeps its wave operations).
-    if args.get(1).map(String::as_str) == Some("one") && (args.len() == 5 || args.len() == 7 && args[5] == "--max-wave") && args[4] == "--spirv" {
-        xlate::emit::set_host_max_wave(args.get(6).and_then(|t| t.parse().ok()).unwrap_or(32));
+    // `--fp16-rte` last: as for a host that rounds conversions to 16-bit floats to nearest even
+    // where the module declares it (`xlate::emit::fp16_rte`).
+    let rte = args.len() > 5 && args.last().map(String::as_str) == Some("--fp16-rte");
+    let n = args.len() - usize::from(rte);
+    if args.get(1).map(String::as_str) == Some("one") && (n == 5 || n == 7 && args[5] == "--max-wave") && args[4] == "--spirv" {
+        xlate::emit::set_host_max_wave(args.get(6).filter(|_| n == 7).and_then(|t| t.parse().ok()).unwrap_or(32));
+        xlate::emit::set_fp16_rte(rte);
         // SAFETY: set before any thread starts; the translator reads it once.
         unsafe { std::env::set_var("ONYX_SLOT_REMAP", "1") };
         if xlate::emit::constants_raw() {
@@ -258,7 +263,19 @@ fn main() {
                 std::process::exit(1);
             }
             xlate::emit::set_raw_views(raw);
-            build(&args[2], &args[4], num("--threads", 16) as usize, args.iter().any(|a| a == "--spirv"))
+            // `--fp16-rte` (SPIR-V only): the host rounds conversions to 16-bit floats to nearest
+            // even where the module declares it (the card's shaderFloat16 and
+            // shaderRoundingModeRTEFloat16/32/64; `xlate::emit::fp16_rte`). A DXIL host has no
+            // such guarantee: refused without `--spirv`.
+            let spirv = args.iter().any(|a| a == "--spirv");
+            if args.iter().any(|a| a == "--fp16-rte") {
+                if !spirv {
+                    eprintln!("xlate: --fp16-rte is a fact of a Vulkan host: it needs --spirv");
+                    std::process::exit(1);
+                }
+                xlate::emit::set_fp16_rte(true);
+            }
+            build(&args[2], &args[4], num("--threads", 16) as usize, spirv)
         }
         // (lane H) `xlate contract <shaders.rpf> --out <tsv> [--threads N]`: the compute
         // programs' contract table (CONTRACTS.md), translated as `build` translates them.
@@ -279,7 +296,7 @@ fn main() {
             unsafe { std::env::set_var("ONYX_SLOT_REMAP", "1") };
             meshfit_cmd(&args[2], &args[4]).map(|_| 0)
         }
-        _ => Err("usage: xlate build <shaders.rpf> --out <cache folder> [--threads N] [--max-wave N] [--view-limit N] [--raw-views N] [--no-slot-remap] [--spirv]\n       xlate one <container.dxbc> <out stem> [--spirv]".into()),
+        _ => Err("usage: xlate build <shaders.rpf> --out <cache folder> [--threads N] [--max-wave N] [--view-limit N] [--raw-views N] [--no-slot-remap] [--spirv [--fp16-rte]]\n       xlate one <container.dxbc> <out stem> [--spirv [--max-wave N] [--fp16-rte]]".into()),
     };
     match r {
         Err(e) => {
@@ -406,6 +423,9 @@ fn spirv_files(c: &[u8], v: &mut Result<xlate::emit::validator::Validator, Strin
     };
     let mut files = vec![("bind", bind(&h, &h.dxil).into_bytes()), ("spv", xlate::emit::spirv::words::bytes(&words))];
     let note = match v {
+        // (its 16-bit float conversions are the host's, which only the SPIR-V's declared mode
+        // makes the console's rounding: the DXIL has no such word)
+        Ok(_) if xlate::emit::fp16_rte() => format!("{checked} (no .dxil: translated for a host of fp16_rte, a SPIR-V form)"),
         Ok(v) => {
             v.validate(&mut h.dxil).map_err(|e| format!("validator: {}", e.lines().next().unwrap_or("")))?;
             files.push(("dxil", h.dxil.clone()));

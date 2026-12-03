@@ -35,11 +35,17 @@
 //! Switches:
 //! - `ONYX_REPLAY_POKE=e<i>+<byte>=<u32>[,...]`: sets a dword of entry `e<i>` (the dump's label
 //!   column) before the runs (`e9+48=0`: a structure's root word to 0);
+//! - `ONYX_REPLAY_EMPTY_STRUCTURES=t<T>e<K>[,...]`: those table entries as empty ray-tracing
+//!   structures (`nativert::write_empty_image`) at addresses of their own;
 //! - `ONYX_REPLAY_RUNS=<n>` (default 15, after 2 not counted);
+//! - `ONYX_REPLAY_GROUPS=x,y,z`: the group counts (default: the dump's, an indirect dispatch's
+//!   from its `indirect arguments` entry);
 //! - `ONYX_REPLAY_WATCH=e<i>+<byte>[,...]`: those dwords after each run, with its time and the
 //!   pages it reached with no copy;
 //! - `ONYX_REPLAY_PLACE=system|card` (default `system`): where title memory lives (the game's
 //!   is the processor's memory imported, `vk::Card::import_memfd`);
+//! - `ONYX_REPLAY_TABLES=system|card` (default `system`): where the host's tables live (slot
+//!   table, remainders, the directory of title memory, user data);
 //! - `ONYX_REPLAY_OUT=<folder>`: the written entries' bytes after the last run, `<e<i>>.bin`;
 //! - `ONYX_VK_CARD=<part of a name>` (default `6950`): the card, opened as the game opens it
 //!   (`vk::Card`, its features and extensions).
@@ -113,6 +119,10 @@ struct Entry {
     va: u64,
     bytes: u64,
     data: Vec<u8>,
+    /// Where its home was in the game (gfx's watch, `home card` / `home pc`): Some(true) card
+    /// memory, Some(false) PC memory, None not said; and the region of title memory it lies in.
+    home_card: Option<bool>,
+    region: String,
 }
 
 /// The use replayed.
@@ -166,6 +176,16 @@ fn read_use(dir: &std::path::Path, key: &str, want: Option<&str>) -> Result<Use,
         let va = u64::from_str_radix(f[9].trim_start_matches("0x"), 16).map_err(|e| format!("{line}: {e}"))?;
         let bytes: u64 = f[10].parse().map_err(|e| format!("{line}: {e}"))?;
         let data = std::fs::read(dir.join(f[11])).unwrap_or_default();
+        // An indirect dispatch's records (gfx's watch): the group counts the card read, the
+        // first record's three dwords.
+        if label.starts_with("indirect arguments") {
+            let d: Vec<u32> = data.chunks_exact(4).take(3).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            match d[..] {
+                [x, y, z] => u.groups = [x, y, z],
+                _ => println!("replay: {label}: not copied, the groups stay {:?}", u.groups),
+            }
+            continue;
+        }
         u.entries.push(Entry {
             name: f[7].to_string(),
             label: label.to_string(),
@@ -177,9 +197,19 @@ fn read_use(dir: &std::path::Path, key: &str, want: Option<&str>) -> Result<Use,
             va,
             bytes: bytes.max(data.len() as u64),
             data,
+            home_card: f.get(12).and_then(|h| if h.starts_with("home card") { Some(true) } else if h.starts_with("home pc") { Some(false) } else { None }),
+            region: f.get(12).and_then(|h| h.split("region ").nth(1)).and_then(|r| r.split(" at ").next()).unwrap_or("").to_string(),
         });
     }
-    out.ok_or(format!("no use of {key} in {}", dir.join("uses.tsv").display()))
+    let mut u = out.ok_or(format!("no use of {key} in {}", dir.join("uses.tsv").display()))?;
+    // `ONYX_REPLAY_GROUPS=x,y,z`: the group counts, whatever the dump says.
+    if let Some(g) = std::env::var("ONYX_REPLAY_GROUPS").ok() {
+        let g: Vec<u32> = g.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if let [x, y, z] = g[..] {
+            u.groups = [x, y, z];
+        }
+    }
+    Ok(u)
 }
 
 /// Gfx's integer kind of a DXGI format (`engine::format_kind`): (integer, signed).
@@ -382,6 +412,32 @@ fn replay_a_program() {
     let bind = parse_bind(&bind_text);
     let mut u = read_use(&dump, &key, env("ONYX_REPLAY_USE").as_deref()).unwrap();
     println!("replay: {key}: use {} of present {} ({} entries), groups {:?}, root constants {:x?}", u.number, u.present, u.entries.len(), u.groups, u.consts);
+    // `ONYX_REPLAY_EMPTY_STRUCTURES=t<T>e<K>[,...]`: those table entries (ray-tracing structure
+    // views, which the dump does not have) as structures no ray hits, each at an address of its
+    // own: `nativert::write_empty_image`, what the game's structures hold with ray tracing off.
+    if let Some(list) = env("ONYX_REPLAY_EMPTY_STRUCTURES") {
+        for (n, t) in list.split(',').enumerate() {
+            let (table, index) = t.trim().trim_start_matches('t').split_once('e').expect("t<T>e<K>");
+            let mut data = vec![0u8; crate::nativert::EMPTY_IMAGE_SIZE];
+            crate::nativert::write_empty_image(&mut data);
+            let va = 0x1f_0000_0000 + n as u64 * PAGE;
+            println!("replay: table {table} entry {index}: an empty structure at {va:#x}");
+            u.entries.push(Entry {
+                name: format!("s{n}"),
+                label: format!("table {table} entry {index} (an empty structure)"),
+                table: table.parse().unwrap(),
+                index: index.parse().unwrap(),
+                kind: 0,
+                stride: 0,
+                format: 0,
+                va,
+                bytes: data.len() as u64,
+                data,
+                home_card: None,
+                region: String::new(),
+            });
+        }
+    }
     if let Some(pokes) = env("ONYX_REPLAY_POKE") {
         for p in pokes.split(',') {
             let (at, value) = p.split_once('=').expect("e<i>+<byte>=<value>");
@@ -437,8 +493,11 @@ fn replay_a_program() {
     // Host slots: 0 the null view, 1 title memory's copy 1, then one per entry.
     let host_of_entry = |i: usize| 2 + i as u32;
     let host_slots = 2 + u.entries.len() as u32;
-    let mut slots = make(&card, SLOT_REMAP_TWIN_BYTES as u64, vk::Place::System);
-    let mut remainders = make(&card, 4 * host_slots as u64, vk::Place::System);
+    // `ONYX_REPLAY_TABLES=card`: the host's tables (slot table, remainders, directory of title
+    // memory, user data) in the card's own memory the processor writes (else system memory).
+    let tables = if env("ONYX_REPLAY_TABLES").as_deref() == Some("card") { vk::Place::CardWritable } else { vk::Place::System };
+    let mut slots = make(&card, SLOT_REMAP_TWIN_BYTES as u64, tables);
+    let mut remainders = make(&card, 4 * host_slots as u64, tables);
     {
         let w = slots.words();
         let (remap, twin) = ((SLOT_REMAP / 4) as usize, (SLOT_REMAP / 4 + SLOT_STRIDES_COUNT) as usize);
@@ -459,7 +518,7 @@ fn replay_a_program() {
             remainders.words()[host as usize] = (e.va & 15) as u32;
         }
     }
-    let mut directory = make(&card, 8 * MEMORY_PAGES as u64, vk::Place::System);
+    let mut directory = make(&card, 8 * MEMORY_PAGES as u64, tables);
     for (i, &p) in pages.iter().enumerate() {
         if p < MEMORY_PAGES as u64 {
             directory.words()[2 * p as usize] = 1;
@@ -468,11 +527,13 @@ fn replay_a_program() {
     }
     let faults = make(&card, 4 * RT_DWORDS as u64, vk::Place::SystemCached);
     let mut budget = make(&card, 256, vk::Place::SystemCached);
+    // `ONYX_BVH_CENSUS=1` translations: the node tests by what they found (`SLOT_BVH_CENSUS`).
+    let census = make(&card, 256, vk::Place::SystemCached);
     let null = make(&card, 1 << 16, vk::Place::System);
 
     // User data.
     let entry_at = |table: u32, dword: u32| u.entries.iter().find(|e| e.table == table && e.index == dword / 8);
-    let mut user = make(&card, 4 * (bind.user_dwords.max(0x120) as u64).next_multiple_of(4), vk::Place::System);
+    let mut user = make(&card, 4 * (bind.user_dwords.max(0x120) as u64).next_multiple_of(4), tables);
     for (index, slot, kind, dword) in &bind.user {
         let value = match kind.as_str() {
             "Table" => table_slot(*slot) * 32,
@@ -562,6 +623,7 @@ fn replay_a_program() {
                     SLOT_MEMORY => &directory,
                     SLOT_FAULTS => &faults,
                     x if x == super::super::shader::SLOT_STEP_BUDGET => &budget,
+                    x if x == super::super::shader::SLOT_BVH_CENSUS => &census,
                     _ => {
                         unbuilt.push(format!("root view {b} (zeros)"));
                         &null
@@ -640,6 +702,7 @@ fn replay_a_program() {
             d.cmd_copy_buffer(cb, initial.buffer, memory.buffer, &[v::BufferCopy { src_offset: 0, dst_offset: 0, size: pool_bytes }]);
             d.cmd_fill_buffer(cb, faults.buffer, 0, v::WHOLE_SIZE, 0);
             d.cmd_fill_buffer(cb, budget.buffer, 0, v::WHOLE_SIZE, 0);
+            d.cmd_fill_buffer(cb, census.buffer, 0, v::WHOLE_SIZE, 0);
             let to = v::MemoryBarrier::default().src_access_mask(v::AccessFlags::TRANSFER_WRITE).dst_access_mask(v::AccessFlags::SHADER_READ | v::AccessFlags::SHADER_WRITE);
             d.cmd_pipeline_barrier(cb, v::PipelineStageFlags::TRANSFER, v::PipelineStageFlags::COMPUTE_SHADER, v::DependencyFlags::empty(), &[to], &[], &[]);
             d.cmd_bind_pipeline(cb, v::PipelineBindPoint::COMPUTE, pipeline);
@@ -716,6 +779,11 @@ fn replay_a_program() {
     if kinds.contains_key(&(set::ROOT, super::super::shader::SLOT_STEP_BUDGET as u32)) {
         println!("replay: threads stopped by the step budget: {}", budget.words()[0]);
     }
+    if kinds.contains_key(&(set::ROOT, super::super::shader::SLOT_BVH_CENSUS as u32)) {
+        let w = unsafe { std::slice::from_raw_parts(census.ptr as *const u32, crate::emit::CENSUS_DWORDS as usize) };
+        let said: Vec<String> = crate::emit::CENSUS_WHAT.iter().zip(w).map(|(what, n)| format!("{what} {n}")).collect();
+        println!("replay: node tests in the last run (ONYX_BVH_CENSUS): {}", said.join(", "));
+    }
     println!("replay: {key}: median {:.4} ms", times[times.len() / 2]);
 
     unsafe {
@@ -731,7 +799,7 @@ fn replay_a_program() {
         for l in layouts {
             d.destroy_descriptor_set_layout(l, None);
         }
-        for b in [initial, memory, readback, slots, remainders, directory, faults, budget, null, user] {
+        for b in [initial, memory, readback, slots, remainders, directory, faults, budget, census, null, user] {
             // (vk::Card's count of memory in use is not given back: the card is dropped next)
             d.destroy_buffer(b.buffer, None);
             d.free_memory(b.memory, None);
@@ -814,4 +882,456 @@ fn lane_census() {
     }
     std::fs::write(&out, text).unwrap();
     println!("lane census: {} containers to {}", lines.len(), out.display());
+}
+
+/// The use numbers of program `key` in a dump's `uses.tsv`, in order.
+fn uses_of(dir: &std::path::Path, key: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(dir.join("uses.tsv")).unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() >= 12 && f[1].eq_ignore_ascii_case(key) && !out.iter().any(|u| u == f[3]) {
+            out.push(f[3].to_string());
+        }
+    }
+    out
+}
+
+/// Placements of a use's memory ([`replay_placements`]): which classes are moved to the card's
+/// own memory, on top of where the game had each (`real`).
+const PLACEMENTS: [(&str, &str); 7] = [("real", ""), ("a", "a"), ("b", "b"), ("c", "c"), ("d", "d"), ("ab", "ab"), ("card", "abcdt")];
+
+/// (diag) Where a program's GPU time goes by where its memory lives: each use of program
+/// `ONYX_REPLAY_KEY` in the dump `ONYX_REPLAY_DUMP` (all, or `ONYX_REPLAY_USES=<n>[,...]`),
+/// replayed as [`replay_a_program`] rebuilds it, under [`PLACEMENTS`]. Title memory is two
+/// pools holding every page the dump has, one in system memory (as the game's PC memory, a
+/// home `mem` has over the bus) and one in the card's own; each group of entries that share
+/// pages reads and writes one of them, and the directory of title memory names that one for
+/// the group's pages. The classes of a group: (a) its pages are read by address (through the
+/// directory: found by replaying with pages unnamed until no named page faults), (d) it holds
+/// an unordered view (an output), (c) a constant buffer, (b) any other buffer view; and `t`,
+/// the host's tables (slot table, remainders, directory, user data). `real`: a group on the
+/// card where every entry's home was card memory in the game (the dump's `home` column, gfx's
+/// watch), else in system memory; tables in system memory (the runtime's are upload or
+/// write-back custom heaps). Textures are not rebuilt (null descriptors: reads give 0).
+/// `ONYX_REPLAY_REPEAT=<n>`: the dispatch n times back to back (a barrier between) in one
+/// submission, the time per dispatch. Prints a line per use and placement; with
+/// `ONYX_PLACEMENT_OUT=<file>` appends them (tab-separated: key, use, placement, median ms,
+/// groups, pages by class, pages read by address with no copy).
+#[test]
+#[ignore = "a measurement on the card with a dump from the game: ONYX_REPLAY_KEY, ONYX_REPLAY_DUMP"]
+fn replay_placements() {
+    let key = env("ONYX_REPLAY_KEY").expect("ONYX_REPLAY_KEY").to_ascii_lowercase();
+    let dump = PathBuf::from(env("ONYX_REPLAY_DUMP").expect("ONYX_REPLAY_DUMP"));
+    let home = env("HOME").unwrap_or_default();
+    let cache = PathBuf::from(env("ONYX_REPLAY_CACHE").unwrap_or(format!("{home}/.cache/onyx/spv-cache-lane"))).join("shader");
+    let spv = crate::cachepack::read(&cache, &format!("dxil/{key}.spv")).unwrap_or_else(|| panic!("no dxil/{key}.spv in {}", cache.display()));
+    let bind_text = String::from_utf8_lossy(&crate::cachepack::read(&cache, &format!("dxil/{key}.bind")).unwrap()).into_owned();
+    let words: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let bind = parse_bind(&bind_text);
+    let runs: usize = env("ONYX_REPLAY_RUNS").and_then(|x| x.parse().ok()).unwrap_or(7);
+    let repeat: u32 = env("ONYX_REPLAY_REPEAT").and_then(|x| x.parse().ok()).unwrap_or(1).max(1);
+    let card = vk::Card::open_named(Some(env("ONYX_VK_CARD").as_deref().unwrap_or("6950"))).unwrap();
+    let wanted_uses: Option<Vec<String>> = env("ONYX_REPLAY_USES").map(|l| l.split(',').map(|x| x.trim().to_string()).collect());
+    let mut out = String::new();
+    for number in uses_of(&dump, &key) {
+        if wanted_uses.as_ref().is_some_and(|w| !w.contains(&number)) {
+            continue;
+        }
+        let u = read_use(&dump, &key, Some(&number)).unwrap();
+        for line in placement_use(&card, &words, &bind, &key, &u, runs, repeat) {
+            println!("placement: {line}");
+            out += &line;
+            out.push('\n');
+        }
+    }
+    if let Some(f) = env("ONYX_PLACEMENT_OUT") {
+        use std::io::Write;
+        std::fs::OpenOptions::new().create(true).append(true).open(f).unwrap().write_all(out.as_bytes()).unwrap();
+    }
+}
+
+/// One use under every placement ([`replay_placements`]): its lines.
+fn placement_use(card: &vk::Card, words: &[u32], bind: &Bind, key: &str, u: &Use, runs: usize, repeat: u32) -> Vec<String> {
+    let d = &card.device;
+    let facts = card.facts().clone();
+    // Pages, in order; each page at the same offset in both pools.
+    let mut pages = BTreeSet::new();
+    for e in &u.entries {
+        if e.va != 0 {
+            for p in e.va / PAGE..=(e.va + e.bytes.max(4) - 1) / PAGE {
+                pages.insert(p);
+            }
+        }
+    }
+    let pages: Vec<u64> = pages.into_iter().filter(|&p| p < MEMORY_PAGES as u64).collect();
+    let index_of = |p: u64| pages.binary_search(&p).ok();
+    let place_of = |va: u64| index_of(va / PAGE).map(|i| i as u64 * PAGE + va % PAGE);
+    let pool_bytes = (pages.len() as u64 * PAGE).max(PAGE);
+    // Groups: entries that share a page, one union.
+    let mut parent: Vec<usize> = (0..pages.len()).collect();
+    fn find(p: &mut [usize], x: usize) -> usize {
+        let mut r = x;
+        while p[r] != r {
+            r = p[r];
+        }
+        p[x] = r;
+        r
+    }
+    for e in &u.entries {
+        if e.va == 0 {
+            continue;
+        }
+        let (Some(a), Some(b)) = (index_of(e.va / PAGE), index_of((e.va + e.bytes.max(4) - 1) / PAGE)) else { continue };
+        for i in a + 1..=b {
+            let (x, y) = (find(&mut parent, a), find(&mut parent, i));
+            parent[y] = x;
+        }
+    }
+    let group: Vec<usize> = (0..pages.len()).map(|i| find(&mut parent, i)).collect();
+    let group_of_entry = |e: &Entry| index_of(e.va / PAGE).map(|i| group[i]);
+    // Per group: on the card in the game (every entry's home card memory), an output, a
+    // constant buffer.
+    let mut real_card: BTreeMap<usize, bool> = BTreeMap::new();
+    let mut output: BTreeSet<usize> = BTreeSet::new();
+    let mut constant: BTreeSet<usize> = BTreeSet::new();
+    for e in &u.entries {
+        let Some(g) = group_of_entry(e) else { continue };
+        let c = real_card.entry(g).or_insert(true);
+        *c &= e.home_card == Some(true);
+        if e.kind & 0x100 != 0 {
+            output.insert(g);
+        }
+        if e.kind & 0xff == 3 {
+            constant.insert(g);
+        }
+    }
+
+    let make_both = |size: u64| [make(card, size, vk::Place::System), make(card, size, vk::Place::CardWritable)];
+    let mut initial = make(card, pool_bytes, vk::Place::System);
+    for e in &u.entries {
+        if let Some(at) = place_of(e.va) {
+            let n = e.data.len().min(e.bytes as usize).min((pool_bytes - at) as usize);
+            initial.bytes()[at as usize..at as usize + n].copy_from_slice(&e.data[..n]);
+        }
+    }
+    let memory = [make(card, pool_bytes, vk::Place::System), make(card, pool_bytes, vk::Place::Card)];
+    // Host slots: 0 null, 1 the system pool, 2 the card pool, then one per entry.
+    let host_of_entry = |i: usize| 3 + i as u32;
+    let host_slots = 3 + u.entries.len() as u32;
+    let mut slots = make_both(SLOT_REMAP_TWIN_BYTES as u64);
+    let mut remainders = make_both(4 * host_slots as u64);
+    for t in 0..2 {
+        let w = slots[t].words();
+        let (remap, twin) = ((SLOT_REMAP / 4) as usize, (SLOT_REMAP / 4 + SLOT_STRIDES_COUNT) as usize);
+        w[(SLOT_REMAP / 4) as usize..].fill(0);
+        for c in 1..=2u32 {
+            w[remap + (MEMORY_BASE_SLOT + c) as usize] = c;
+            w[twin + (MEMORY_BASE_SLOT + c) as usize] = c;
+        }
+        for (i, e) in u.entries.iter().enumerate() {
+            let title = (table_slot(e.table) + e.index) as usize;
+            let host = host_of_entry(i);
+            w[remap + title] = host;
+            w[twin + title] = host;
+            if e.kind & 0xff == 1 {
+                let (int, signed) = format_kind(e.format);
+                w[title] = (e.stride & VIEW_STRIDE_BITS) | if int { VIEW_INTEGER } else { 0 } | if signed { VIEW_SIGNED } else { 0 };
+            }
+            let a = (VIEW_ADDRESSES / 4) as usize + 2 * title;
+            (w[a], w[a + 1]) = (e.va as u32, (e.va >> 32) as u32);
+        }
+        for (i, e) in u.entries.iter().enumerate() {
+            remainders[t].words()[host_of_entry(i) as usize] = (e.va & 15) as u32;
+        }
+    }
+    let mut directory = make_both(8 * MEMORY_PAGES as u64);
+    let faults = make(card, 4 * RT_DWORDS as u64, vk::Place::SystemCached);
+    let budget = make(card, 256, vk::Place::SystemCached);
+    let census = make(card, 256, vk::Place::SystemCached);
+    let null = make(card, 1 << 16, vk::Place::System);
+    let entry_at = |table: u32, dword: u32| u.entries.iter().find(|e| e.table == table && e.index == dword / 8);
+    let mut user = make_both(4 * (bind.user_dwords.max(0x120) as u64).next_multiple_of(4));
+    for t in 0..2 {
+        for (index, slot, kind, dword) in &bind.user {
+            let value = match kind.as_str() {
+                "Table" => table_slot(*slot) * 32,
+                "Constants" => u.consts.get(*slot as usize).and_then(|c| c.get(*dword as usize)).copied().unwrap_or(0),
+                k => match k.strip_prefix("Other(").and_then(|x| x.strip_suffix(')')).and_then(|x| x.parse::<u32>().ok()) {
+                    Some(USER_MEMORY_BASE) => [MEMORY_BASE_SLOT, 2, 0][*dword as usize % 3],
+                    Some(c) if c == USER_VIEW_ADDRESS || c == USER_VIEW_ADDRESS + 1 => {
+                        let va = entry_at(*slot, *dword).map_or(0, |e| e.va);
+                        if c == USER_VIEW_ADDRESS { va as u32 } else { (va >> 32) as u32 }
+                    }
+                    _ => 0,
+                },
+            };
+            user[t].words()[*index as usize] = value;
+        }
+    }
+
+    // Descriptor sets from the module.
+    let kinds = reflect(words);
+    let mut layouts = Vec::new();
+    unsafe {
+        for s in 0..4u32 {
+            let list: Vec<v::DescriptorSetLayoutBinding> = kinds
+                .iter()
+                .filter(|((x, _), _)| *x == s)
+                .map(|(&(_, b), &(ty, array))| v::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(if array { host_slots } else { 1 }).stage_flags(v::ShaderStageFlags::COMPUTE))
+                .collect();
+            let flags: Vec<v::DescriptorBindingFlags> = list.iter().map(|_| v::DescriptorBindingFlags::PARTIALLY_BOUND).collect();
+            let mut bf = v::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
+            layouts.push(d.create_descriptor_set_layout(&v::DescriptorSetLayoutCreateInfo::default().bindings(&list).push_next(&mut bf), None).unwrap());
+        }
+    }
+    let sizes: Vec<v::DescriptorPoolSize> = [
+        v::DescriptorType::UNIFORM_BUFFER,
+        v::DescriptorType::STORAGE_BUFFER,
+        v::DescriptorType::SAMPLER,
+        v::DescriptorType::SAMPLED_IMAGE,
+        v::DescriptorType::STORAGE_IMAGE,
+        v::DescriptorType::UNIFORM_TEXEL_BUFFER,
+        v::DescriptorType::STORAGE_TEXEL_BUFFER,
+    ]
+    .into_iter()
+    .map(|ty| v::DescriptorPoolSize { ty, descriptor_count: 64 + 8 * host_slots })
+    .collect();
+    let pool = unsafe { d.create_descriptor_pool(&v::DescriptorPoolCreateInfo::default().max_sets(4).pool_sizes(&sizes), None).unwrap() };
+    let sets = unsafe { d.allocate_descriptor_sets(&v::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts)).unwrap() };
+    let sampler = unsafe { d.create_sampler(&v::SamplerCreateInfo::default(), None).unwrap() };
+    let textures = kinds.values().any(|&(ty, _)| matches!(ty, v::DescriptorType::SAMPLED_IMAGE | v::DescriptorType::STORAGE_IMAGE));
+    let layout = unsafe { d.create_pipeline_layout(&v::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None).unwrap() };
+    let module = unsafe { d.create_shader_module(&v::ShaderModuleCreateInfo::default().code(words), None).unwrap() };
+    let wanted = wave_said(words).unwrap_or(32);
+    let mut wave = v::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(wanted);
+    let mut stage = v::PipelineShaderStageCreateInfo::default().stage(v::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+    if facts.min_subgroup_size <= wanted && wanted <= facts.max_subgroup_size {
+        stage = stage.push_next(&mut wave);
+    }
+    let pipeline = unsafe { d.create_compute_pipelines(v::PipelineCache::null(), &[v::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|e| e.1).unwrap()[0] };
+    let queries = unsafe { d.create_query_pool(&v::QueryPoolCreateInfo::default().query_type(v::QueryType::TIMESTAMP).query_count(2), None).unwrap() };
+
+    // Binds the sets for `card_group` (a group's pool: true the card's) and tables `t` (0 system,
+    // 1 card); the directory names `named` pages only (the rest read as no copy).
+    let mut views: Vec<v::BufferView> = Vec::new();
+    let mut bind_sets = |card_group: &dyn Fn(usize) -> bool, t: usize, named: &dyn Fn(usize) -> bool, directory: &mut [Buf; 2]| {
+        let w = directory[t].words();
+        w.fill(0);
+        for (i, &p) in pages.iter().enumerate() {
+            if named(i) {
+                w[2 * p as usize] = if card_group(group[i]) { 2 } else { 1 };
+                w[2 * p as usize + 1] = i as u32 * PAGE as u32;
+            }
+        }
+        let write_buffer = |s: u32, b: u32, element: u32, buffer: v::Buffer, offset: u64, range: u64| {
+            let (ty, _) = kinds[&(s, b)];
+            let info = [v::DescriptorBufferInfo { buffer, offset, range }];
+            let w = v::WriteDescriptorSet::default().dst_set(sets[s as usize]).dst_binding(b).dst_array_element(element).descriptor_type(ty).buffer_info(&info);
+            unsafe { d.update_descriptor_sets(&[w], &[]) };
+        };
+        for view in views.drain(..) {
+            unsafe { d.destroy_buffer_view(view, None) };
+        }
+        for (&(s, b), &(ty, array)) in &kinds {
+            let n = if array { host_slots } else { 1 };
+            match (s, ty) {
+                (set::FIXED, v::DescriptorType::SAMPLER) | (_, v::DescriptorType::SAMPLER) => {
+                    for k in 0..n {
+                        let info = [v::DescriptorImageInfo { sampler, ..Default::default() }];
+                        let w = v::WriteDescriptorSet::default().dst_set(sets[s as usize]).dst_binding(b).dst_array_element(k).descriptor_type(ty).image_info(&info);
+                        unsafe { d.update_descriptor_sets(&[w], &[]) };
+                    }
+                }
+                (_, v::DescriptorType::SAMPLED_IMAGE | v::DescriptorType::STORAGE_IMAGE) => {
+                    for k in 0..n {
+                        let info = [v::DescriptorImageInfo { image_layout: v::ImageLayout::GENERAL, ..Default::default() }];
+                        let w = v::WriteDescriptorSet::default().dst_set(sets[s as usize]).dst_binding(b).dst_array_element(k).descriptor_type(ty).image_info(&info);
+                        unsafe { d.update_descriptor_sets(&[w], &[]) };
+                    }
+                }
+                (set::FIXED, _) if b == binding::USER_DATA => write_buffer(s, b, 0, user[t].buffer, 0, v::WHOLE_SIZE),
+                (set::ROOT, _) => {
+                    let buf = match b as u8 {
+                        SLOT_STRIDES => &slots[t],
+                        SLOT_REMAINDERS => &remainders[t],
+                        SLOT_MEMORY => &directory[t],
+                        SLOT_FAULTS => &faults,
+                        x if x == super::super::shader::SLOT_STEP_BUDGET => &budget,
+                        x if x == super::super::shader::SLOT_BVH_CENSUS => &census,
+                        _ => &null,
+                    };
+                    let range = if ty == v::DescriptorType::UNIFORM_BUFFER { buf.size.min(1 << 16) } else { v::WHOLE_SIZE };
+                    write_buffer(s, b, 0, buf.buffer, 0, range);
+                }
+                (set::VIEWS, v::DescriptorType::STORAGE_BUFFER | v::DescriptorType::UNIFORM_BUFFER) => {
+                    let cap = if ty == v::DescriptorType::UNIFORM_BUFFER { 1 << 16 } else { u64::MAX };
+                    write_buffer(s, b, 0, null.buffer, 0, null.size.min(cap));
+                    write_buffer(s, b, 1, memory[0].buffer, 0, memory[0].size.min(cap));
+                    write_buffer(s, b, 2, memory[1].buffer, 0, memory[1].size.min(cap));
+                    for (i, e) in u.entries.iter().enumerate() {
+                        let (Some(at), Some(g)) = (place_of(e.va), group_of_entry(e)) else { continue };
+                        let rem = e.va & 15;
+                        let m = &memory[usize::from(card_group(g))];
+                        write_buffer(s, b, host_of_entry(i), m.buffer, at - rem, (e.bytes + rem).min(pool_bytes - (at - rem)).min(cap));
+                    }
+                }
+                (set::VIEWS, v::DescriptorType::UNIFORM_TEXEL_BUFFER | v::DescriptorType::STORAGE_TEXEL_BUFFER) => {
+                    let feature = if ty == v::DescriptorType::UNIFORM_TEXEL_BUFFER { v::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER } else { v::FormatFeatureFlags::STORAGE_TEXEL_BUFFER };
+                    let mut texel = |element: u32, buffer: v::Buffer, offset: u64, range: u64, format: v::Format| {
+                        let view = unsafe { d.create_buffer_view(&v::BufferViewCreateInfo::default().buffer(buffer).format(format).offset(offset).range(range), None).unwrap() };
+                        views.push(view);
+                        let vs = [view];
+                        let w = v::WriteDescriptorSet::default().dst_set(sets[s as usize]).dst_binding(b).dst_array_element(element).descriptor_type(ty).texel_buffer_view(&vs);
+                        unsafe { d.update_descriptor_sets(&[w], &[]) };
+                    };
+                    texel(0, null.buffer, 0, null.size, v::Format::R32_UINT);
+                    for (i, e) in u.entries.iter().enumerate() {
+                        let (Some(at), Some(f), Some(g)) = (place_of(e.va), vk_format(e.format), group_of_entry(e)) else { continue };
+                        if e.kind & 0xff != 1 || !card.format_properties(f).buffer_features.contains(feature) {
+                            continue;
+                        }
+                        let t = texel_bytes(f);
+                        let n = (e.bytes.min(pool_bytes - at) / t).min(1 << 27);
+                        if n == 0 || at % t != 0 {
+                            continue;
+                        }
+                        texel(host_of_entry(i), memory[usize::from(card_group(g))].buffer, at, n * t, f);
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    // One timed run (title memory back as dumped, the notes cleared): its ms per dispatch.
+    let run = || -> f64 {
+        card.run(|cb| unsafe {
+            d.cmd_reset_query_pool(cb, queries, 0, 2);
+            for m in &memory {
+                d.cmd_copy_buffer(cb, initial.buffer, m.buffer, &[v::BufferCopy { src_offset: 0, dst_offset: 0, size: pool_bytes }]);
+            }
+            for b in [&faults, &budget, &census] {
+                d.cmd_fill_buffer(cb, b.buffer, 0, v::WHOLE_SIZE, 0);
+            }
+            let to = v::MemoryBarrier::default().src_access_mask(v::AccessFlags::TRANSFER_WRITE).dst_access_mask(v::AccessFlags::SHADER_READ | v::AccessFlags::SHADER_WRITE);
+            d.cmd_pipeline_barrier(cb, v::PipelineStageFlags::TRANSFER, v::PipelineStageFlags::COMPUTE_SHADER, v::DependencyFlags::empty(), &[to], &[], &[]);
+            d.cmd_bind_pipeline(cb, v::PipelineBindPoint::COMPUTE, pipeline);
+            d.cmd_bind_descriptor_sets(cb, v::PipelineBindPoint::COMPUTE, layout, 0, &sets, &[]);
+            d.cmd_write_timestamp(cb, v::PipelineStageFlags::BOTTOM_OF_PIPE, queries, 0);
+            for k in 0..repeat {
+                if k > 0 {
+                    let between = v::MemoryBarrier::default().src_access_mask(v::AccessFlags::SHADER_WRITE).dst_access_mask(v::AccessFlags::SHADER_READ | v::AccessFlags::SHADER_WRITE);
+                    d.cmd_pipeline_barrier(cb, v::PipelineStageFlags::COMPUTE_SHADER, v::PipelineStageFlags::COMPUTE_SHADER, v::DependencyFlags::empty(), &[between], &[], &[]);
+                }
+                d.cmd_dispatch(cb, u.groups[0], u.groups[1], u.groups[2]);
+            }
+            d.cmd_write_timestamp(cb, v::PipelineStageFlags::BOTTOM_OF_PIPE, queries, 1);
+        })
+        .unwrap();
+        let mut t = [0u64; 2];
+        unsafe { d.get_query_pool_results(queries, 0, &mut t, v::QueryResultFlags::TYPE_64 | v::QueryResultFlags::WAIT).unwrap() };
+        t[1].wrapping_sub(t[0]) as f64 * facts.timestamp_period as f64 / 1e6 / f64::from(repeat)
+    };
+    let noted = || -> Vec<u64> {
+        let f = unsafe { std::slice::from_raw_parts(faults.ptr as *const u32, crate::emit::MEMORY_FAULTS as usize) };
+        f[1..].iter().filter(|&&x| x != 0).map(|&x| u64::from(x)).collect()
+    };
+
+    // The pages read by address: named one round after another as the program faults on them.
+    let real = |g: usize| real_card.get(&g).copied().unwrap_or(false);
+    let mut read = vec![false; pages.len()];
+    let mut missing = BTreeSet::new();
+    for _ in 0..12 {
+        let named = |i: usize| read[i];
+        bind_sets(&real, 0, &named, &mut directory);
+        run();
+        let mut new = false;
+        for p in noted() {
+            match index_of(p) {
+                Some(i) if !read[i] => {
+                    read[i] = true;
+                    new = true;
+                }
+                Some(_) => {}
+                None => {
+                    missing.insert(p);
+                }
+            }
+        }
+        if !new {
+            break;
+        }
+    }
+    let by_address: BTreeSet<usize> = (0..pages.len()).filter(|&i| read[i]).map(|i| group[i]).collect();
+    let class = |g: usize| -> char {
+        if by_address.contains(&g) {
+            'a'
+        } else if output.contains(&g) {
+            'd'
+        } else if constant.contains(&g) {
+            'c'
+        } else {
+            'b'
+        }
+    };
+    let mut counts = BTreeMap::new();
+    for i in 0..pages.len() {
+        *counts.entry((class(group[i]), real(group[i]))).or_insert(0usize) += 1;
+    }
+    let said: Vec<String> = counts.iter().map(|((c, on), n)| format!("{c}{}={n}", if *on { "card" } else { "pc" })).collect();
+    // Regions of the pages read by address.
+    let mut regions = BTreeMap::new();
+    for e in &u.entries {
+        if let Some(i) = index_of(e.va / PAGE) {
+            if by_address.contains(&group[i]) {
+                *regions.entry(if e.region.is_empty() { "?".to_string() } else { e.region.clone() }).or_insert(0usize) += 1;
+            }
+        }
+    }
+    let read_pages: Vec<String> = (0..pages.len()).filter(|&i| read[i]).map(|i| format!("{:x}", pages[i])).collect();
+    let mut lines = Vec::new();
+    for (name, moved) in PLACEMENTS {
+        let on_card = |g: usize| real(g) || moved.contains(class(g));
+        let t = usize::from(moved.contains('t'));
+        let all = |_: usize| true;
+        bind_sets(&on_card, t, &all, &mut directory);
+        let mut times: Vec<f64> = (0..runs + 2).map(|_| run()).skip(2).collect();
+        times.sort_by(|a, b| a.total_cmp(b));
+        lines.push(format!(
+            "{key}\t{}\t{name}\t{:.4}\t{:?}\t{}\t{}\t{}\t{}\t{}",
+            u.number,
+            times[times.len() / 2],
+            u.groups,
+            said.join(","),
+            missing.len(),
+            if textures { "textures zero" } else { "" },
+            regions.iter().map(|(r, n)| format!("{r}:{n}")).collect::<Vec<_>>().join(","),
+            read_pages.join(",")
+        ));
+    }
+    unsafe {
+        d.device_wait_idle().unwrap();
+        for view in views {
+            d.destroy_buffer_view(view, None);
+        }
+        d.destroy_query_pool(queries, None);
+        d.destroy_pipeline(pipeline, None);
+        d.destroy_shader_module(module, None);
+        d.destroy_pipeline_layout(layout, None);
+        d.destroy_sampler(sampler, None);
+        d.destroy_descriptor_pool(pool, None);
+        for l in layouts {
+            d.destroy_descriptor_set_layout(l, None);
+        }
+        let [m0, m1] = memory;
+        let [s0, s1] = slots;
+        let [r0, r1] = remainders;
+        let [d0, d1] = directory;
+        let [u0, u1] = user;
+        for b in [initial, m0, m1, s0, s1, r0, r1, d0, d1, u0, u1, faults, budget, census, null] {
+            d.destroy_buffer(b.buffer, None);
+            d.free_memory(b.memory, None);
+        }
+    }
+    lines
 }

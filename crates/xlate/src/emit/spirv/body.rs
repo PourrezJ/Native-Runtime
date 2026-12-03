@@ -180,6 +180,8 @@ pub(crate) struct Conv<'a> {
     block_pointers: HashMap<u32, u32>,
     /// The Vulkan memory model (`uav_exchange`): the scope its per-access operations name.
     vmm: Option<u32>,
+    /// A conversion to 16-bit floats relies on RoundingModeRTE (written at the entry point).
+    rte16: bool,
 }
 
 /// A view the program may write (a root UAV, or a heap view with the UAV bit).
@@ -275,6 +277,7 @@ impl<'a> Conv<'a> {
             distance_at: HashMap::new(),
             block_pointers: HashMap::new(),
             vmm: None,
+            rte16: false,
         })
     }
 
@@ -746,6 +749,19 @@ impl<'a> Conv<'a> {
                 self.b.execution_mode(main, exec::OUTPUT_VERTICES, &[g.max_vertices]);
             }
             Stage::Vertex => {}
+        }
+        // A conversion to 16-bit floats that relies on the host's rounding to nearest even
+        // (opcode 130 for a host of `fp16_rte`): RoundingModeRTE declared for 16-bit floats, and
+        // for 32 and 64 bits as well (the console's own rounding of those too), so that every
+        // reading of the mode's target width for a conversion between widths and every
+        // `roundingModeIndependence` a card reports (RADV's: one mode for 16 and 64 bits) takes
+        // the module. The card must offer all three (`shaderRoundingModeRTEFloat16/32/64`):
+        // the runtime checks that at pipeline creation (facade's `pipelines::offered`).
+        if self.rte16 {
+            self.b.capability(cap::ROUNDING_MODE_RTE);
+            for width in [16, 32, 64] {
+                self.b.execution_mode(main, exec::ROUNDING_MODE_RTE, &[width]);
+            }
         }
         let f = std::mem::take(&mut self.f);
         self.b.function(&f);
@@ -1427,6 +1443,22 @@ impl<'a> Conv<'a> {
             // Wave operations.
             110..=123 | 135 | 136 => self.wave(v, ret, code, dx, a),
             // legacyF32ToF16: the half's bits in the low 16; legacyF16ToF32.
+            // For a host of `fp16_rte` (`shader::fp16_rte`), OpFConvert under the declared
+            // RoundingModeRTE (the Vulkan specification's "conversions between types: correctly
+            // rounded", which obey the mode; PackHalf2x16 is "correctly rounded with
+            // implementation-defined rounding mode", which no mode changes): the console's round
+            // to nearest even, which the lowering then takes as given (`Lower::f16_console`).
+            130 if super::super::shader::fp16_rte() => {
+                let x = self.val(a[0])?;
+                self.b.capability(cap::FLOAT16);
+                self.rte16 = true;
+                let f16t = self.b.ty(Type::Float(16));
+                let h = self.emit(op::F_CONVERT, f16t, &[x]);
+                let v2h = self.b.vector(f16t, 2);
+                let zero = self.b.constant(f16t, &[0]);
+                let pair = self.emit(op::COMPOSITE_CONSTRUCT, v2h, &[h, zero]);
+                put!(self.emit(op::BITCAST, u32t, &[pair]))
+            }
             130 => {
                 let x = self.val(a[0])?;
                 let v2f = self.b.vector(f32t, 2);

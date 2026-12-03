@@ -135,6 +135,11 @@ pub(crate) unsafe extern "win64" fn execute(this: *mut c_void, sig: *mut c_void,
     if matches!(shape, Shape::Draw | Shape::DrawIndexed) {
         crate::draw_constants(this, 0, 0);
     } else if crate::engine::on() {
+        // (diag) a watched program's use keeps the records (watch.rs)
+        if !args.is_null() {
+            let va = crate::pre(args).at.load(std::sync::atomic::Ordering::Relaxed).wrapping_add(args_off);
+            crate::watch::dispatching_indirect(va, (_stride as u64).max(4) * u64::from(max.clamp(1, 64)), _stride);
+        }
         // Engine runs: the root arguments on the PC list, as at a direct mesh dispatch or dispatch.
         crate::engine_apply(this, shape != Shape::Mesh);
     }

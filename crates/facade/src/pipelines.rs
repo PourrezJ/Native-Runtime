@@ -296,10 +296,73 @@ impl Drop for ShaderModule<'_> {
     }
 }
 fn shader_module<'a>(card: &'a vk::Card, words: &[u32]) -> Result<ShaderModule<'a>, crate::core::Error> {
+    offered(card.facts(), words).map_err(|e| refused(format!("{e}: {} does not offer it", card.name())))?;
     unsafe { card.device.create_shader_module(&raw::ShaderModuleCreateInfo::default().code(words), None) }.map(|m| {
         vk::census::made(vk::census::Kind::ShaderModule, 1);
         ShaderModule(card, m)
     }).map_err(|e| crate::card::failed(format!("vk: a shader module: {e:?}")))
+}
+
+/// Whether the card offers the floating-point environment a translated program declares: 16-bit
+/// floats (`Float16`: shaderFloat16) and its execution modes' default rounding per width
+/// (`RoundingModeRTE` / `RoundingModeRTZ`: shaderRoundingModeRTE/RTZFloat16/32/64, and
+/// roundingModeIndependence: one mode for 16 and 64 bits, or for all widths). The translator
+/// declares round to nearest even where it relies on the host's own conversion to 16-bit floats
+/// (`xlate::emit::fp16_rte`, a cache built for such a card): run on a card without it, the
+/// conversion would round as that card likes. The other float controls (denormals, signed
+/// zeros, infinities and NaNs) are not checked here: a program declaring one is refused by name.
+/// Err: what the card lacks.
+fn offered(f: &vk::Facts, words: &[u32]) -> std::result::Result<(), String> {
+    // (entry point, width) -> the rounding mode it declares
+    let mut modes: std::collections::BTreeMap<(u32, u32), u32> = std::collections::BTreeMap::new();
+    let mut entries = std::collections::BTreeSet::new();
+    let mut i = 5;
+    while i < words.len() {
+        let (n, op) = ((words[i] >> 16) as usize, words[i] & 0xffff);
+        if n == 0 || op == 54 {
+            break;
+        }
+        let ops = words.get(i + 1..i + n).ok_or("a module whose last instruction runs past its end")?;
+        match (op, ops) {
+            // OpCapability Float16
+            (17, [9]) if !f.shader_float16 => return Err("the program uses 16-bit floats (shaderFloat16)".into()),
+            // OpEntryPoint: the function
+            (15, [_, e, ..]) => {
+                entries.insert(*e);
+            }
+            // OpExecutionMode RoundingModeRTE / RoundingModeRTZ <width>
+            (16, [e, mode @ (4462 | 4463), width]) => {
+                let (name, offers) = if *mode == 4462 { ("RTE", f.rounding_rte) } else { ("RTZ", f.rounding_rtz) };
+                let k = match width {
+                    16 => 0,
+                    32 => 1,
+                    64 => 2,
+                    _ => return Err(format!("the program declares RoundingMode{name} for {width}-bit floats")),
+                };
+                if !offers[k] {
+                    return Err(format!("the program declares RoundingMode{name} for {width}-bit floats (shaderRoundingMode{name}Float{width})"));
+                }
+                modes.insert((*e, *width), *mode);
+            }
+            // DenormPreserve, DenormFlushToZero, SignedZeroInfNanPreserve, FPFastMathDefault
+            (16 | 331, [_, mode @ (4459 | 4460 | 4461 | 6028), ..]) => return Err(format!("the program declares float control execution mode {mode}, which the runtime does not check")),
+            _ => {}
+        }
+        i += n;
+    }
+    use raw::ShaderFloatControlsIndependence as I;
+    for e in entries {
+        let [h, s, d] = [16, 32, 64].map(|w| modes.get(&(e, w)).copied());
+        let same = match f.rounding_independence {
+            I::ALL => true,
+            I::TYPE_32_ONLY => h == d,
+            _ => h == s && s == d,
+        };
+        if !same {
+            return Err(format!("the program declares rounding modes per width (16: {h:?}, 32: {s:?}, 64: {d:?}) that roundingModeIndependence {:?} does not let differ", f.rounding_independence));
+        }
+    }
+    Ok(())
 }
 
 /// What a draw needs to know of the pipeline it binds.
@@ -1026,6 +1089,41 @@ mod wave_tests {
         assert_eq!(super::wave_said(&line("onyx wave 32")), Some(32));
         assert_eq!(super::wave_said(&line("some other tool")), None);
         assert_eq!(super::wave_said(&[0x0723_0203, 0x0001_0600, 0, 10, 0, 2 << 16 | 17, 1]), None);
+    }
+
+    /// A module's declared float environment against the card's: 16-bit floats and the rounding
+    /// modes per width are taken where the card offers them (and lets the widths differ as
+    /// declared), refused by what it lacks otherwise; another float control is refused by name.
+    #[test]
+    fn the_declared_rounding_is_checked_against_the_card() {
+        use vk::ash::vk::ShaderFloatControlsIndependence as I;
+        // Header, OpCapability Shader, Float16; OpEntryPoint GLCompute %1 "main"; the modes;
+        // then OpFunction.
+        let module = |modes: &[(u32, u32)]| {
+            let mut m = vec![0x0723_0203, 0x0001_0600, 0, 10, 0, 2 << 16 | 17, 1, 2 << 16 | 17, 9, 5 << 16 | 15, 5, 1, u32::from_le_bytes(*b"main"), 0];
+            for &(mode, width) in modes {
+                m.extend([4 << 16 | 16, 1, mode, width]);
+            }
+            m.extend([5 << 16 | 54, 2, 1, 0, 3]);
+            m
+        };
+        let rte_all = [(4462, 16), (4462, 32), (4462, 64)];
+        let radv = vk::Facts { shader_float16: true, rounding_rte: [true; 3], rounding_rtz: [true; 3], rounding_independence: I::TYPE_32_ONLY, ..Default::default() };
+        assert_eq!(super::offered(&radv, &module(&rte_all)), Ok(()));
+        assert_eq!(super::offered(&radv, &module(&[])), Ok(()));
+        // 16 and 64 bits must share a mode on such a card; 32 may differ
+        assert!(super::offered(&radv, &module(&[(4462, 16)])).unwrap_err().contains("roundingModeIndependence"));
+        assert_eq!(super::offered(&radv, &module(&[(4462, 16), (4462, 64)])), Ok(()));
+        let none = vk::Facts { rounding_independence: I::NONE, ..radv.clone() };
+        assert!(super::offered(&none, &module(&[(4462, 16), (4462, 64)])).is_err());
+        assert_eq!(super::offered(&none, &module(&rte_all)), Ok(()));
+        let all = vk::Facts { rounding_independence: I::ALL, ..radv.clone() };
+        assert_eq!(super::offered(&all, &module(&[(4462, 16)])), Ok(()));
+        let no64 = vk::Facts { rounding_rte: [true, true, false], ..radv.clone() };
+        assert!(super::offered(&no64, &module(&rte_all)).unwrap_err().contains("shaderRoundingModeRTEFloat64"));
+        let no16 = vk::Facts { shader_float16: false, ..radv.clone() };
+        assert!(super::offered(&no16, &module(&[])).unwrap_err().contains("shaderFloat16"));
+        assert!(super::offered(&radv, &module(&[(4461, 16)])).unwrap_err().contains("4461"));
     }
 }
 

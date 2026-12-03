@@ -150,6 +150,43 @@ pub fn set_fp16_rtz(on: bool) {
     FP16_RTZ_SET.store(1 + u8::from(on), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// [`fp16_rte`] as set in code (a cache build's flag or its marker).
+static FP16_RTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`fp16_rte`] for this thread's translations (None: the process's).
+    pub(super) static TEST_FP16_RTE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A host fact (off unless a cache build says it, `xlate build --spirv --fp16-rte`; the cache's
+/// marker carries it as `fp16_rte`): the host's Vulkan rounds conversions to 16-bit floats to
+/// nearest, ties to even, where the module declares it (`RoundingModeRTE` for widths 16, 32 and
+/// 64: the card's `shaderFloat16` and `shaderRoundingModeRTEFloat16/32/64`; the runtime checks
+/// the card at pipeline creation). The console rounds its 16-bit float results so (MODE's
+/// default), so a SPIR-V translation then converts with the host's own conversion
+/// (`OpFConvert`, which the Vulkan specification counts among the correctly rounded conversions
+/// that obey the declared mode; `PackHalf2x16` does not: "implementation-defined rounding
+/// mode") instead of the software rounding of about a dozen instructions per result
+/// (`Lower::f16_console`). For SPIR-V only: a translation that makes no SPIR-V (DXIL for
+/// Direct3D, whose `f32tof16` may round toward zero) keeps the software rounding.
+/// Not for RADV 26.1.6: its conversion rounds as declared, but its compiler drops the
+/// conversion between two 16-bit float operations (a half widened again is the f32 it came
+/// from: `spirv::card_tests::the_cards_half_chains_round_each_step`), so results differ from the
+/// console's. The flag is for a driver that passes that test.
+pub fn fp16_rte() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FP16_RTE.get() {
+        return on;
+    }
+    FP16_RTE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sets [`fp16_rte`] for every translation from now on.
+pub fn set_fp16_rte(on: bool) {
+    FP16_RTE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `ONYX_COUNT_UNMADE=1` with [`slot_remap`] (off by default; a counting run: one atomic add
 /// per view picked from the heap): every pick that reads nothing of the title's adds 1 to
 /// dword 0 of the root UAV `u<SLOT_UNMADE>`, which the host binds at a dword of the program's

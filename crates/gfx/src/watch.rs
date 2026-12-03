@@ -52,6 +52,9 @@ unsafe impl Send for Use {}
 thread_local! {
     /// The direct dispatch this thread is making (list slot 63), taken by the next `keep`.
     static GROUPS: std::cell::Cell<Option<[u32; 3]>> = const { std::cell::Cell::new(None) };
+    /// The indirect call this thread is making (list slot 61): its argument records' title
+    /// address, their bytes and their stride, taken by the next `keep`.
+    static INDIRECT: std::cell::Cell<Option<(u64, u64, u32)>> = const { std::cell::Cell::new(None) };
 }
 
 /// A direct dispatch of `x` x `y` x `z` groups is being made on this thread (diag: only when a
@@ -59,6 +62,20 @@ thread_local! {
 pub(crate) fn dispatching(x: u32, y: u32, z: u32) {
     if !keys().is_empty() {
         GROUPS.with(|g| g.set(Some([x, y, z])));
+        INDIRECT.with(|i| i.set(None));
+    }
+}
+
+/// An indirect call is being made on this thread, its argument records at title address `va`
+/// (`bytes` of them, `stride` apart; diag: only when a program is watched): a watched program's
+/// use then has no group counts of a direct dispatch (not the last direct dispatch's, which an
+/// indirect call left in place before), and its records are kept as one more entry, `indirect
+/// arguments (stride S)`, so a dump has the counts the card read (a dispatch's: its first three
+/// dwords).
+pub(crate) fn dispatching_indirect(va: u64, bytes: u64, stride: u32) {
+    if !keys().is_empty() {
+        GROUPS.with(|g| g.set(None));
+        INDIRECT.with(|i| i.set(Some((va, bytes, stride))));
     }
 }
 
@@ -154,8 +171,9 @@ fn shown(w: &[u32]) -> String {
 
 /// A use of watched program `key` by pipeline `pipeline` on game list `list` (0: none): its entries
 /// and constants, kept; the card copies the entries in card memory right here in the list.
-pub(crate) fn keep(key: &str, pipeline: u32, entries: Vec<Seen>, consts: Vec<Vec<u32>>, list: usize) {
+pub(crate) fn keep(key: &str, pipeline: u32, mut entries: Vec<Seen>, consts: Vec<Vec<u32>>, list: usize) {
     let groups = GROUPS.with(|g| g.take());
+    let indirect = INDIRECT.with(|i| i.take());
     // One kept use per instance: a program the game runs on several sets of buffers in a frame
     // (the shader-binning passes: five a frame) keeps the last use of each set.
     let inst = {
@@ -164,6 +182,9 @@ pub(crate) fn keep(key: &str, pipeline: u32, entries: Vec<Seen>, consts: Vec<Vec
         entries.iter().for_each(|e| e.va.hash(&mut h));
         format!("{key} (instance {:08x})", h.finish() as u32)
     };
+    if let Some((va, bytes, stride)) = indirect {
+        entries.push(Seen { at: format!("indirect arguments (stride {stride})"), va, bytes });
+    }
     dump(key, &inst, pipeline, &entries, &consts, groups, list);
     let card = (list != 0).then(|| card_copies(&inst, &entries, list as *mut c_void, CARD_BYTES, false)).flatten();
     let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -172,11 +193,12 @@ pub(crate) fn keep(key: &str, pipeline: u32, entries: Vec<Seen>, consts: Vec<Vec
 
 /// Diag `ONYX_WATCH_DUMP=<first>-<last>[,<dir>]` (with `ONYX_WATCH_PROGRAM`, diag builds): at
 /// every use of a watched program in presents `first..=last`, the card copies each table entry
-/// its bind file says it reads (at most `DUMP_BYTES`) into a read-back of that use's own, right
+/// its bind file says it reads (at most [`dump_bytes`]) into a read-back of that use's own, right
 /// before the call; four presents later each copy is written to
 /// `<dir>/p<present>-<key 8>-<instance>-<n>-e<i>.bin` and a line of `<dir>/uses.tsv` names it
 /// (present, program, instance, use, pipeline, groups, root constants, entry, its label, title
-/// address, bytes, file). Default dir `$ONYX_LOGS/<ONYX_RUN>-watch`. So a program's inputs are
+/// address, bytes, file, home and region: [`home_said`]). Of each program only the uses at the
+/// first present of the window that has one. Default dir `$ONYX_LOGS/<ONYX_RUN>-watch`. So a program's inputs are
 /// seen frame by frame (the lips: a face's network output over consecutive frames).
 fn dump_config() -> Option<&'static (u64, u64, std::path::PathBuf)> {
     static C: OnceLock<Option<(u64, u64, std::path::PathBuf)>> = OnceLock::new();
@@ -198,8 +220,11 @@ fn dump_config() -> Option<&'static (u64, u64, std::path::PathBuf)> {
     .as_ref()
 }
 
-/// Bytes of each entry a dump copies at most.
-const DUMP_BYTES: u64 = 1 << 20;
+/// Bytes of each entry a dump copies at most: `ONYX_WATCH_DUMP_BYTES` (decimal), else 1 MiB.
+fn dump_bytes() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("ONYX_WATCH_DUMP_BYTES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1 << 20))
+}
 
 /// A dumped use waiting for the card: its present, file stem, its `uses.tsv` fields, read-back,
 /// and per entry (label, title address, bytes, place in the read-back).
@@ -208,7 +233,7 @@ struct Dumped {
     stem: String,
     line: String,
     back: Option<ID3D12Resource>,
-    per: Vec<(String, u64, u64, Option<(u64, u64)>)>,
+    per: Vec<(String, u64, u64, Option<(u64, u64)>, String)>,
 }
 unsafe impl Send for Dumped {}
 static DUMPS: Mutex<Vec<Dumped>> = Mutex::new(Vec::new());
@@ -217,7 +242,14 @@ static DUMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 fn dump(key: &str, inst: &str, pipeline: u32, entries: &[Seen], consts: &[Vec<u32>], groups: Option<[u32; 3]>, list: usize) {
     let Some((first, last, dir)) = dump_config() else { return };
     let now = host::meter::presents();
-    if (*first..=*last).contains(&now) && list != 0 {
+    // Each program's uses at the first present of the window it is used in, only: a wide window
+    // finds every watched program's frame without dumping many frames of each.
+    static FIRST: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+    let first_of_key = (*first..=*last).contains(&now) && list != 0 && {
+        let mut f = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+        *f.get_or_insert_with(HashMap::new).entry(key.to_string()).or_insert(now) == now
+    };
+    if first_of_key {
         let n = DUMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let short = inst.rsplit(' ').next().unwrap_or("").trim_end_matches(')').to_string();
         let stem = format!("p{now:05}-{}-{short}-{n}", &key[..key.len().min(8)]);
@@ -231,8 +263,8 @@ fn dump(key: &str, inst: &str, pipeline: u32, entries: &[Seen], consts: &[Vec<u3
             kept = entries.iter().filter(|e| only.iter().any(|o| e.at.contains(o.as_str()))).map(|e| Seen { at: e.at.clone(), va: e.va, bytes: e.bytes }).collect();
             &kept
         };
-        let card = card_copies(inst, entries, list as *mut c_void, DUMP_BYTES, true);
-        let per = entries.iter().enumerate().map(|(i, e)| (e.at.clone(), e.va, e.bytes, card.as_ref().and_then(|(_, p)| p[i].map(|(o, n, ..)| (o, n))))).collect();
+        let card = card_copies(inst, entries, list as *mut c_void, dump_bytes(), true);
+        let per = entries.iter().enumerate().map(|(i, e)| (e.at.clone(), e.va, e.bytes, card.as_ref().and_then(|(_, p)| p[i].map(|(o, n, ..)| (o, n))), home_said(e.va))).collect();
         let line = format!("{now}\t{key}\t{short}\t{n}\tpipeline {pipeline}\tgroups {groups:?}\tconstants {consts:x?}");
         DUMPS.lock().unwrap_or_else(|e| e.into_inner()).push(Dumped { present: now, stem, line, back: card.map(|c| c.0), per });
     }
@@ -249,7 +281,7 @@ fn dump(key: &str, inst: &str, pipeline: u32, entries: &[Seen], consts: &[Vec<u3
     use std::io::Write;
     for d in ready {
         let mut tsv = String::new();
-        for (i, (label, va, bytes, at)) in d.per.iter().enumerate() {
+        for (i, (label, va, bytes, at, home)) in d.per.iter().enumerate() {
             let words = match (&d.back, at) {
                 (Some(b), Some((o, n))) => card_words(b, *o, *n),
                 _ => None,
@@ -264,12 +296,26 @@ fn dump(key: &str, inst: &str, pipeline: u32, entries: &[Seen], consts: &[Vec<u3
                 Some(_) => "(not copied: the card had not reached the use)".into(),
                 None => "(no card copy)".into(),
             };
-            tsv += &format!("{}\te{i}\t{label}\t{va:#x}\t{bytes}\t{file}\n", d.line);
+            tsv += &format!("{}\te{i}\t{label}\t{va:#x}\t{bytes}\t{file}\t{home}\n", d.line);
         }
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("uses.tsv")) {
             let _ = f.write_all(tsv.as_bytes());
         }
     }
+}
+
+/// Where an entry's first byte lives in the game at this use, for a dump's `uses.tsv` (its last
+/// column): `home card` (card memory) or `home pc <class>` (PC memory the card reads over the
+/// bus, `mem::GpuHome::pc`), the contiguous bytes from there, or `home none`; then the region
+/// of title memory it lies in (`mem::region_at`).
+fn home_said(va: u64) -> String {
+    let home = match mem::home_covering(va, 4, mem::Access::Read) {
+        Some(h) if h.pc == 0 => format!("home card ({} bytes on)", h.contiguous),
+        Some(h) => format!("home pc {} ({} bytes on)", h.pc - 1, h.contiguous),
+        None => "home none".into(),
+    };
+    let region = mem::region_at(va as usize).map_or("no region".to_string(), |r| format!("region {} at {:#x}", r.what, r.base));
+    format!("{home}; {region}")
 }
 
 fn card_copies(key: &str, entries: &[Seen], list: *mut c_void, cap: u64, fresh: bool) -> Option<(ID3D12Resource, Vec<Option<(u64, u64, usize, u64, u8)>>)> {

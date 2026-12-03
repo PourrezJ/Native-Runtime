@@ -213,6 +213,9 @@ pub mod op {
 #[allow(dead_code)]
 pub mod cap {
     pub const SHADER: u32 = 1;
+    pub const FLOAT16: u32 = 9;
+    /// SPIR-V 1.4's float controls (SPV_KHR_float_controls): the RoundingModeRTE mode.
+    pub const ROUNDING_MODE_RTE: u32 = 4467;
     pub const GEOMETRY: u32 = 2;
     pub const VULKAN_MEMORY_MODEL: u32 = 5345;
     pub const VULKAN_MEMORY_MODEL_DEVICE_SCOPE: u32 = 5346;
@@ -357,6 +360,9 @@ pub mod exec {
     pub const DEPTH_LESS: u32 = 15;
     pub const LOCAL_SIZE: u32 = 17;
     pub const STENCIL_REF_REPLACING: u32 = 5027;
+    /// Float controls (SPIR-V 1.4): the default rounding of a width, to nearest even; its
+    /// literal is the width.
+    pub const ROUNDING_MODE_RTE: u32 = 4462;
 }
 
 /// Scopes (3.27) and memory semantics (3.25).

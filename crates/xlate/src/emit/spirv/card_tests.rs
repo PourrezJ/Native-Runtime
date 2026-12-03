@@ -92,6 +92,7 @@ fn gpu() -> Result<Gpu, String> {
             .shader_storage_buffer_array_non_uniform_indexing(true)
             .shader_sampled_image_array_non_uniform_indexing(f12.shader_sampled_image_array_non_uniform_indexing == v::TRUE)
             .shader_uniform_buffer_array_non_uniform_indexing(f12.shader_uniform_buffer_array_non_uniform_indexing == v::TRUE)
+            .shader_float16(f12.shader_float16 == v::TRUE)
             .vulkan_memory_model(f12.vulkan_memory_model == v::TRUE)
             .vulkan_memory_model_device_scope(f12.vulkan_memory_model_device_scope == v::TRUE);
         let mut on13 = v::PhysicalDeviceVulkan13Features::default().shader_demote_to_helper_invocation(true);
@@ -463,6 +464,411 @@ fn a_lane_written_and_read_by_number_where_one_lane_runs_reads_what_was_written(
         assert!(out.iter().enumerate().all(|(i, &x)| i == 4 || i == 36 || x == 0xDEAD_BEEF), "only lane 4 stores: {out:x?}");
         g.free(ub);
         g.free(dst);
+    }
+}
+
+/// The f32 values the half conversion test converts: every one whose low 13 bits (those a
+/// 16-bit float's normal drops) are 0x0000, 0x0001, 0x0fff, 0x1000 (a tie), 0x1001 or 0x1fff,
+/// across all exponents, both signs and every other mantissa bit (zeros, f32 denormals, the
+/// 16-bit floats' denormals and normals, the overflow to infinity, infinities, NaNs), then
+/// pseudo-random ones: 2^22 values.
+fn half_test_values() -> Vec<u32> {
+    let mut v = Vec::with_capacity(1 << 22);
+    for high in 0..1u32 << 19 {
+        for low in [0x0000, 0x0001, 0x0fff, 0x1000, 0x1001, 0x1fff] {
+            v.push(high << 13 | low);
+        }
+    }
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    while v.len() < 1 << 22 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v.push((x >> 32) as u32);
+    }
+    v
+}
+
+/// The 16-bit float nearest to f32 `x`, ties to even (IEEE 754 roundTiesToEven): what the
+/// console's `v_cvt_f16_f32` gives under its default MODE. From 65520 up (the bound IEEE rounds
+/// by, 2^16 counting as the next value) infinity; below 2^-14, steps of 2^-24 (denormals). A
+/// NaN is some NaN (`None`: its bits are the card's).
+fn half_nearest(x: u32) -> Option<u16> {
+    let sign = (x >> 16 & 0x8000) as u16;
+    let a = x & 0x7fff_ffff;
+    if a > 0x7f80_0000 {
+        return None;
+    }
+    if a >= 0x477f_f000 {
+        return Some(sign | 0x7c00);
+    }
+    if a < 0x3880_0000 {
+        let steps = f64::from(f32::from_bits(a)) * f64::from(1u32 << 24);
+        return Some(sign | steps.round_ties_even() as u16);
+    }
+    let (e, m) = (((a >> 23) - 127 + 15) as u16, a & 0x7f_ffff);
+    let mut h = e << 10 | (m >> 13) as u16;
+    let rest = m & 0x1fff;
+    if rest > 0x1000 || rest == 0x1000 && h & 1 == 1 {
+        h += 1;
+    }
+    Some(sign | h)
+}
+
+/// [`super::tests::half_conversion_compute`] (translated for a host of `fp16_rte` or not) run
+/// over `values`: each dword converted in place, 2^18 per dispatch (4,096 turns of the loop,
+/// a translated compute loop's cap).
+fn convert_halves(g: &Gpu, rte: bool, values: &[u32]) -> Vec<u32> {
+    let (h, spirv) = t::half_conversion(Some(rte));
+    let w = spirv.unwrap_or_else(|e| panic!("{e}"));
+    let slot = 5u32;
+    let mut out = Vec::with_capacity(values.len());
+    for part in values.chunks(1 << 18) {
+        let mut user = vec![0u32; (h.user_data_dwords().max(4) as usize).next_multiple_of(4)];
+        for u in &h.user_data {
+            user[u.index as usize] = match u.root {
+                crate::RootType::Table => slot * 32,
+                _ if u.index == 0 => (part.len() / 64) as u32,
+                _ => 0,
+            };
+        }
+        let (ub, buf) = (g.buffer(&user), g.buffer(part));
+        dispatch(g, &w, |s| {
+            s.buffer(g, super::set::FIXED, super::binding::USER_DATA, 0, &ub);
+            s.buffer(g, super::set::VIEWS, super::binding::HEAP_RW_BUFFER, slot, &buf);
+        });
+        out.extend(g.read(&buf));
+        g.free(ub);
+        g.free(buf);
+    }
+    out
+}
+
+/// The card's own conversion to 16-bit floats under the declared RoundingModeRTE (the
+/// translation for a host of `fp16_rte`: OpFConvert) gives bit for bit what the software
+/// rounding gives (the translation for any other host), and both the nearest half, ties to even
+/// (NaN: a NaN, the two forms the same bits), over 2^22 values: ties, values a step of the f32
+/// above and below them, the halves' denormals, the overflow to infinity, infinities, NaNs, both
+/// signs, and pseudo-random ones. Run on the card:
+/// `ONYX_VK_CARD=6950 cargo test -p xlate --offline --lib the_cards_half_conversion -- --ignored --nocapture`.
+#[test]
+#[ignore = "measures a card's rounding (ONYX_VK_CARD)"]
+fn the_cards_half_conversion_under_the_declared_mode_is_the_software_roundings() {
+    let Some(g) = card() else { return };
+    let values = half_test_values();
+    let soft = convert_halves(&g, false, &values);
+    let host = convert_halves(&g, true, &values);
+    let (mut differ, mut host_off, mut soft_off, mut nans, mut denormals, mut infinities) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut shown = 0;
+    for (k, &x) in values.iter().enumerate() {
+        let (s, h) = (soft[k], host[k]);
+        let want = half_nearest(x);
+        let fits = |r: u32| r >> 16 == 0 && want.map_or(r & 0x7c00 == 0x7c00 && r & 0x3ff != 0, |w| r == u32::from(w));
+        differ += usize::from(s != h);
+        host_off += usize::from(!fits(h));
+        soft_off += usize::from(!fits(s));
+        nans += usize::from(want.is_none());
+        denormals += usize::from(want.is_some_and(|w| w & 0x7c00 == 0 && w & 0x3ff != 0));
+        infinities += usize::from(want.is_some_and(|w| w & 0x7fff == 0x7c00));
+        if (s != h || !fits(h) || !fits(s)) && shown < 16 {
+            shown += 1;
+            eprintln!("{x:08x} ({}): software {s:04x}, host {h:04x}, nearest {want:04x?}", f32::from_bits(x));
+        }
+    }
+    eprintln!(
+        "{}: {} values ({nans} NaN, {denormals} rounding to a 16-bit denormal, {infinities} to an infinity): host against software {differ} differ; against the nearest half: host {host_off}, software {soft_off}",
+        g.name,
+        values.len()
+    );
+    assert_eq!((differ, host_off, soft_off), (0, 0, 0), "on {}", g.name);
+}
+
+/// The 16-bit float nearest to `n` * 2^-48, ties to even (`n` exact: a product of two halves
+/// plus a half is a whole number of 2^-48).
+fn half_of_exact(n: i128) -> u16 {
+    let sign = if n < 0 { 0x8000u16 } else { 0 };
+    let mag = n.unsigned_abs();
+    let round = |m: u128, shift: u32| {
+        let (q, r, half) = (m >> shift, m & ((1u128 << shift) - 1), 1u128 << (shift - 1));
+        if r > half || r == half && q & 1 == 1 { q + 1 } else { q }
+    };
+    // below 2^-14: steps of 2^-24
+    if mag < 1u128 << 34 {
+        return sign | round(mag, 24) as u16;
+    }
+    let e = 127 - mag.leading_zeros() as i32 - 48;
+    let mut q = round(mag, (e - 10 + 48) as u32);
+    let mut e = e;
+    if q == 2048 {
+        q = 1024;
+        e += 1;
+    }
+    if e + 15 >= 31 {
+        return sign | 0x7c00;
+    }
+    sign | ((e + 15) as u16) << 10 | (q - 1024) as u16
+}
+
+/// A finite half as a whole number of 2^-24.
+fn half_steps(h: u16) -> i128 {
+    let (e, m) = (i128::from(h >> 10 & 31), i128::from(h & 0x3ff));
+    let v = if e == 0 { m } else { (1024 + m) << (e - 1) };
+    if h & 0x8000 != 0 { -v } else { v }
+}
+
+fn half_f32(h: u16) -> f32 {
+    (half_steps(h) as f64 / f64::from(1u32 << 24)) as f32
+}
+
+/// The console's `v_fma_f16` / `v_pk_fma_f16` (a fused multiply-add, rounded once to 16 bits)
+/// against the translation's, both forms (the host's conversion under RoundingModeRTE, and
+/// the software rounding), over triples of finite halves: the ones where rounding the sum to f32
+/// first and then to 16 bits gives another half (searched for here: the cases a translation
+/// that rounds twice gets wrong) and pseudo-random ones. Run on the card:
+/// `ONYX_VK_CARD=6950 cargo test -p xlate --offline --lib the_cards_half_fma -- --ignored --nocapture`.
+#[test]
+#[ignore = "measures a card's 16-bit float multiply-add (ONYX_VK_CARD)"]
+fn the_cards_half_fma_is_the_consoles_single_rounding() {
+    let Some(g) = card() else { return };
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    // a finite half of exponent field 1..=30 or a denormal, any sign
+    let mut half = |r: u64| -> u16 {
+        let h = r as u16 & 0xffff;
+        if h & 0x7c00 == 0x7c00 { h & 0xbfff } else { h }
+    };
+    let (mut triples, mut hard) = (Vec::new(), 0usize);
+    let twice = |a: u16, b: u16, c: u16| -> u16 {
+        let s = half_f32(a) * half_f32(b) + half_f32(c);
+        half_nearest(s.to_bits()).unwrap()
+    };
+    let exact = |a: u16, b: u16, c: u16| half_of_exact(half_steps(a) * half_steps(b) + (half_steps(c) << 24));
+    while triples.len() < 1 << 18 {
+        let r = next();
+        // operands near one another in size make the sum's low bits matter
+        let (a, b) = (half(r) & 0xbfff | 0x3800, half(r >> 16));
+        let c = half(r >> 32);
+        let t = (a, b, c);
+        if twice(a, b, c) != exact(a, b, c) {
+            hard += 1;
+            triples.push(t);
+        } else if triples.len() < hard * 4 {
+            triples.push(t);
+        }
+    }
+    eprintln!("{} triples, {hard} where rounding twice gives another half", triples.len());
+    let records: Vec<u32> = triples.chunks(2).flat_map(|p| {
+        let (l, h) = (p[0], p[1]);
+        [u32::from(l.0) | u32::from(h.0) << 16, u32::from(l.1) | u32::from(h.1) << 16, u32::from(l.2) | u32::from(h.2) << 16, 0]
+    }).collect();
+    for (what, op) in [("v_fma_f16", t::V_FMA_F16), ("v_pk_fma_f16", t::V_PK_FMA_F16)] {
+        for rte in [false, true] {
+            let (h, spirv) = t::three_operand(&op, rte);
+            let w = spirv.unwrap_or_else(|e| panic!("{e}"));
+            let slot = 5u32;
+            let mut out = Vec::new();
+            for part in records.chunks(4 << 18) {
+                let mut user = vec![0u32; (h.user_data_dwords().max(4) as usize).next_multiple_of(4)];
+                for u in &h.user_data {
+                    user[u.index as usize] = match u.root {
+                        crate::RootType::Table => slot * 32,
+                        _ if u.index == 0 => (part.len() / 4 / 64) as u32,
+                        _ => 0,
+                    };
+                }
+                let (ub, buf) = (g.buffer(&user), g.buffer(part));
+                dispatch(&g, &w, |s| {
+                    s.buffer(&g, super::set::FIXED, super::binding::USER_DATA, 0, &ub);
+                    s.buffer(&g, super::set::VIEWS, super::binding::HEAP_RW_BUFFER, slot, &buf);
+                });
+                out.extend(g.read(&buf));
+                g.free(ub);
+                g.free(buf);
+            }
+            let (mut wrong, mut shown) = (0usize, 0);
+            for (k, p) in triples.chunks(2).enumerate() {
+                let got = out[4 * k + 3];
+                let halves: &[(u16, u16, u16)] = if what == "v_pk_fma_f16" { p } else { &p[..1] };
+                for (i, &(a, b, c)) in halves.iter().enumerate() {
+                    let (want, have) = (exact(a, b, c), (got >> (16 * i)) as u16);
+                    if want != have {
+                        wrong += 1;
+                        if shown < 8 {
+                            shown += 1;
+                            eprintln!("{what} ({}): {a:04x} * {b:04x} + {c:04x} = {have:04x}, the console's {want:04x} (rounded twice: {:04x})", if rte { "fp16_rte" } else { "software rounding" }, twice(a, b, c));
+                        }
+                    }
+                }
+            }
+            let n = if what == "v_pk_fma_f16" { triples.len() } else { triples.len() / 2 };
+            eprintln!("{}: {what}, {}: {n} results, {wrong} not the console's", g.name, if rte { "fp16_rte" } else { "software rounding" });
+            assert_eq!(wrong, 0, "{what} on {}", g.name);
+        }
+    }
+}
+
+/// The console's 16-bit float additions and products (`v_add_f16`, `v_pk_add_f16`,
+/// `v_pk_mul_f16`), each the exact result rounded once to nearest even, against both forms of
+/// the translation, over pseudo-random finite halves (denormals among them). Run on the card:
+/// `ONYX_VK_CARD=6950 cargo test -p xlate --offline --lib the_cards_half -- --ignored --nocapture`.
+#[test]
+#[ignore = "measures a card's 16-bit float arithmetic (ONYX_VK_CARD)"]
+fn the_cards_half_additions_and_products_are_the_consoles() {
+    let Some(g) = card() else { return };
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let mut records = Vec::new();
+    for k in 0..1u32 << 20 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let half = |h: u32| if h & 0x7c00 == 0x7c00 { h & 0xbfff } else { h };
+        let finite = |w: u32| half(w & 0xffff) | half(w >> 16) << 16;
+        // a quarter of the pairs of one size (sums that cancel, products near 1)
+        let (a, mut b) = (finite(x as u32), finite((x >> 32) as u32));
+        if k % 4 == 0 {
+            b = b & 0x83ff_83ff | a & 0x7c00_7c00;
+        }
+        records.extend([a, b, 0, 0]);
+    }
+    // (an exact zero: +0, but -0 from two -0s added or a product of unlike signs)
+    let exact_add = |a: u16, b: u16| match (half_steps(a) + half_steps(b)) << 24 {
+        0 => a & b & 0x8000,
+        n => half_of_exact(n),
+    };
+    let exact_mul = |a: u16, b: u16| match half_steps(a) * half_steps(b) {
+        0 => (a ^ b) & 0x8000,
+        n => half_of_exact(n),
+    };
+    for (what, op, packed) in [("v_add_f16", t::V_ADD_F16, false), ("v_add_f16 sdwa", t::V_ADD_F16_SDWA, false), ("v_pk_add_f16", t::V_PK_ADD_F16, true), ("v_pk_mul_f16", t::V_PK_MUL_F16, true)] {
+        for rte in [false, true] {
+            let (h, spirv) = t::three_operand(&op, rte);
+            let w = spirv.unwrap_or_else(|e| panic!("{e}"));
+            let slot = 5u32;
+            let mut out = Vec::new();
+            for part in records.chunks(4 << 18) {
+                let mut user = vec![0u32; (h.user_data_dwords().max(4) as usize).next_multiple_of(4)];
+                for u in &h.user_data {
+                    user[u.index as usize] = match u.root {
+                        crate::RootType::Table => slot * 32,
+                        _ if u.index == 0 => (part.len() / 4 / 64) as u32,
+                        _ => 0,
+                    };
+                }
+                let (ub, buf) = (g.buffer(&user), g.buffer(part));
+                dispatch(&g, &w, |s| {
+                    s.buffer(&g, super::set::FIXED, super::binding::USER_DATA, 0, &ub);
+                    s.buffer(&g, super::set::VIEWS, super::binding::HEAP_RW_BUFFER, slot, &buf);
+                });
+                out.extend(g.read(&buf));
+                g.free(ub);
+                g.free(buf);
+            }
+            let (mut wrong, mut n, mut shown) = (0usize, 0usize, 0);
+            for (k, r) in records.chunks(4).enumerate() {
+                for i in 0..if packed { 2 } else { 1 } {
+                    let (a, b) = ((r[0] >> (16 * i)) as u16, (r[1] >> (16 * i)) as u16);
+                    // (SDWA src1_sel:WORD_1: the high half of the second)
+                    let b = if what.ends_with("sdwa") { (r[1] >> 16) as u16 } else { b };
+                    let want = if what == "v_pk_mul_f16" { exact_mul(a, b) } else { exact_add(a, b) };
+                    let have = (out[4 * k + 3] >> (16 * i)) as u16;
+                    n += 1;
+                    if want != have {
+                        wrong += 1;
+                        if shown < 8 {
+                            shown += 1;
+                            eprintln!("{what} ({}): {a:04x}, {b:04x}: {have:04x}, the console's {want:04x}", if rte { "fp16_rte" } else { "software rounding" });
+                        }
+                    }
+                }
+            }
+            eprintln!("{}: {what}, {}: {n} results, {wrong} not the console's", g.name, if rte { "fp16_rte" } else { "software rounding" });
+            assert_eq!(wrong, 0, "{what} on {}", g.name);
+        }
+    }
+}
+
+/// Chains of the console's 16-bit float instructions as the game's matrix programs use them,
+/// each step rounded to 16 bits: a packed product whose halves are then added (`v_pk_mul_f16`,
+/// `v_add_f16 ... src1_sel:WORD_1`), and a packed multiply-add of a rounded product
+/// (`v_pk_mul_f16`, `v_pk_fma_f16`), and two additions (`v_add_f16 ... src1_sel:WORD_1`, then
+/// `v_add_f16` of its result), against both forms of the translation. A host compiler that
+/// skipped a rounding between two steps (a 16-bit result read back as the f32 it came from)
+/// differs here: RADV 26.1.6 (RX 6950 XT) does, for the form of a host of `fp16_rte` (the two
+/// additions: 47,826 of 262,144 results one step off; ACO feeds the first f32 sum straight into
+/// `v_fma_mixlo_f16`, dropping the OpFConvert between): `fp16_rte` is not for that driver. Run on
+/// the card:
+/// `ONYX_VK_CARD=6950 cargo test -p xlate --offline --lib the_cards_half -- --ignored --nocapture`.
+#[test]
+#[ignore = "measures a card's 16-bit float arithmetic (ONYX_VK_CARD)"]
+fn the_cards_half_chains_round_each_step() {
+    let Some(g) = card() else { return };
+    let mut x = 0x1234_5678_9abc_def1u64;
+    let mut records = Vec::new();
+    for _ in 0..1u32 << 18 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        // halves of moderate size (no overflow, few denormals)
+        let h = |r: u64| (r as u32 & 0x87ff) | 0x3000;
+        records.extend([h(x) | h(x >> 11) << 16, h(x >> 22) | h(x >> 33) << 16, 0, 0]);
+    }
+    let r16 = |n: i128, sign: u16| if n == 0 { sign } else { half_of_exact(n) };
+    let mul = |a: u16, b: u16| r16(half_steps(a) * half_steps(b), (a ^ b) & 0x8000);
+    let add = |a: u16, b: u16| r16((half_steps(a) + half_steps(b)) << 24, a & b & 0x8000);
+    let fma = |a: u16, b: u16, c: u16| r16(half_steps(a) * half_steps(b) + (half_steps(c) << 24), 0);
+    let mul_add: Vec<u32> = [t::V_PK_MUL_F16, [0x32 << 25 | 7 << 17 | 7 << 9 | 0xF9, 7 | 6 << 8 | 6 << 16 | 5 << 24]].concat();
+    let mul_fma: Vec<u32> = [[0xCC00_0000 | 0x10 << 16 | 1 << 14 | 8, 3 << 27 | 261 << 9 | 260], [0xCC00_0000 | 0x0e << 16 | 1 << 14 | 7, 3 << 27 | 264 << 18 | 261 << 9 | 260]].concat();
+    // v_add_f16 v8, v4, v4 src1_sel:WORD_1; v_mov_b32 v7, v5; v_add_f16 v7, v8, v7 (VOP2)
+    let add_add: Vec<u32> = vec![0x32 << 25 | 8 << 17 | 4 << 9 | 0xF9, 4 | 6 << 8 | 6 << 16 | 5 << 24, 0x7E00_0000 | 7 << 17 | 1 << 9 | 261, 0x32 << 25 | 7 << 17 | 7 << 9 | 264];
+    for (what, op) in [("v_pk_mul_f16, v_add_f16 sdwa", mul_add), ("v_pk_mul_f16, v_pk_fma_f16", mul_fma), ("v_add_f16 sdwa, v_add_f16", add_add)] {
+        for rte in [false, true] {
+            let (h, spirv) = t::three_operand(&op, rte);
+            let w = spirv.unwrap_or_else(|e| panic!("{e}"));
+            let slot = 5u32;
+            let mut user = vec![0u32; (h.user_data_dwords().max(4) as usize).next_multiple_of(4)];
+            for u in &h.user_data {
+                user[u.index as usize] = match u.root {
+                    crate::RootType::Table => slot * 32,
+                    _ if u.index == 0 => (records.len() / 4 / 64) as u32,
+                    _ => 0,
+                };
+            }
+            let (ub, buf) = (g.buffer(&user), g.buffer(&records));
+            dispatch(&g, &w, |s| {
+                s.buffer(&g, super::set::FIXED, super::binding::USER_DATA, 0, &ub);
+                s.buffer(&g, super::set::VIEWS, super::binding::HEAP_RW_BUFFER, slot, &buf);
+            });
+            let out = g.read(&buf);
+            g.free(ub);
+            g.free(buf);
+            let (mut wrong, mut shown) = (0usize, 0);
+            for (k, r) in records.chunks(4).enumerate() {
+                let (a, b) = ([r[0] as u16, (r[0] >> 16) as u16], [r[1] as u16, (r[1] >> 16) as u16]);
+                let got = out[4 * k + 3];
+                let want = if what.ends_with("sdwa") {
+                    u32::from(add(mul(a[0], b[0]), mul(a[1], b[1])))
+                } else if what.starts_with("v_add_f16") {
+                    u32::from(add(add(a[0], a[1]), b[0]))
+                } else {
+                    u32::from(fma(a[0], b[0], mul(a[0], b[0]))) | u32::from(fma(a[1], b[1], mul(a[1], b[1]))) << 16
+                };
+                let mask = if what.ends_with("sdwa") || what.starts_with("v_add_f16") { 0xffff } else { u32::MAX };
+                if got & mask != want {
+                    wrong += 1;
+                    if shown < 6 {
+                        shown += 1;
+                        eprintln!("{what} ({}): {:08x}, {:08x}: {got:08x}, the console's {want:08x}", if rte { "fp16_rte" } else { "software rounding" }, r[0], r[1]);
+                    }
+                }
+            }
+            eprintln!("{}: {what}, {}: {} results, {wrong} not the console's", g.name, if rte { "fp16_rte" } else { "software rounding" }, records.len() / 4);
+            assert_eq!(wrong, 0, "{what} on {}", g.name);
+        }
     }
 }
 

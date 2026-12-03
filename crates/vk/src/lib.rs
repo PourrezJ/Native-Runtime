@@ -286,6 +286,15 @@ pub struct Facts {
     /// (VK_EXT_calibrated_timestamps, with both the device and CLOCK_MONOTONIC domains;
     /// enabled on the device when true).
     pub calibrated_timestamps: bool,
+    /// 16-bit floats in programs (Vulkan 1.2's shaderFloat16; enabled on the device when true).
+    pub shader_float16: bool,
+    /// Float controls (Vulkan 1.2): whether a program may declare the default rounding of
+    /// 16-, 32- and 64-bit floats to nearest even (shaderRoundingModeRTEFloat16/32/64) and
+    /// toward zero (shaderRoundingModeRTZFloat16/32/64), and which widths may have a mode of
+    /// their own (roundingModeIndependence).
+    pub rounding_rte: [bool; 3],
+    pub rounding_rtz: [bool; 3],
+    pub rounding_independence: vk::ShaderFloatControlsIndependence,
 }
 
 /// A window's swap chain: the pictures the system shows, their format and size, and whether
@@ -667,6 +676,10 @@ impl Card {
             timestamp_period: props.limits.timestamp_period,
             occlusion_query_precise: on(core.occlusion_query_precise),
             calibrated_timestamps: calibrated_named,
+            shader_float16: on(f12.shader_float16),
+            rounding_rte: [on(p12.shader_rounding_mode_rte_float16), on(p12.shader_rounding_mode_rte_float32), on(p12.shader_rounding_mode_rte_float64)],
+            rounding_rtz: [on(p12.shader_rounding_mode_rtz_float16), on(p12.shader_rounding_mode_rtz_float32), on(p12.shader_rounding_mode_rtz_float64)],
+            rounding_independence: p12.rounding_mode_independence,
         };
 
         // What is turned on: placed mappings (with the unmap that leaves the range reserved),

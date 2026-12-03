@@ -117,7 +117,7 @@ pub fn make(c: &[u8], v: &mut Result<Validator, String>) -> Result<Made, String>
 
 /// The translator's settings a cache's marker (its `index.tsv` first line) names, applied to
 /// every translation from now on: `max_wave`, `view_limit`, `raw_views`, `rdna`, `slot_remap`,
-/// `port_cbv`, `fp16_rtz` and `e5` (off where a marker has none). Refused where the marker is no engine cache's, or one another translator made
+/// `port_cbv`, `fp16_rtz`, `fp16_rte` and `e5` (off where a marker has none). Refused where the marker is no engine cache's, or one another translator made
 /// (`xlate` version or source): its files and these would not agree.
 pub fn apply_marker(marker: &str) -> Result<(), String> {
     let field = |name: &str| marker.split('\t').find_map(|f| f.strip_prefix(name)?.strip_prefix('='));
@@ -140,6 +140,7 @@ pub fn apply_marker(marker: &str) -> Result<(), String> {
     crate::emit::set_slot_remap(num("slot_remap")? != 0);
     crate::emit::set_constants_raw(num("port_cbv")? != 0);
     crate::emit::set_fp16_rtz(field("fp16_rtz").is_some_and(|v| v != "0"));
+    crate::emit::set_fp16_rte(field("fp16_rte").is_some_and(|v| v != "0"));
     crate::emit::set_e5_export(field("e5").and_then(|v| v.parse().ok()).unwrap_or(0));
     // (`rdna` is the float mode's bits: a host that is not RDNA has 0)
     if crate::emit::host_settings() != [num("max_wave")?, num("view_limit")?, num("raw_views")?, num("rdna")?] {
@@ -190,12 +191,13 @@ pub fn marker() -> String {
     let [wave, limit, raw, rdna] = e::host_settings();
     let t = char::from(9);
     format!(
-        "engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}{t}port_cbv={}{t}fp16_rtz={}{t}e5={}{t}switches={}",
+        "engine=container{t}xlate={}{t}source={}{t}max_wave={wave}{t}view_limit={limit}{t}raw_views={raw}{t}rdna={rdna}{t}slot_remap={}{t}port_cbv={}{t}fp16_rtz={}{t}fp16_rte={}{t}e5={}{t}switches={}",
         crate::TRANSLATOR_VERSION,
         env!("ONYX_SHADER_SOURCE_HASH"),
         e::slot_remap() as u8,
         e::constants_raw() as u8,
         e::fp16_rtz() as u8,
+        e::fp16_rte() as u8,
         e::e5_export(),
         set_switches()
     )

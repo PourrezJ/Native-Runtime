@@ -2218,6 +2218,14 @@ fn f16_nearest_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("ONYX_F16_NEAREST").is_none_or(|v| v != "0"))
 }
 
+/// Whether a 16-bit float result is the host's own conversion, rounded to nearest even by the
+/// mode the SPIR-V writer declares ([`super::shader::fp16_rte`]): a host that guarantees it,
+/// and a translation that makes SPIR-V. The DXIL of the same translation then has the plain
+/// conversion, which no Direct3D host is held to round so: the cache build does not write it.
+pub(super) fn host_f16_rte() -> bool {
+    super::shader::fp16_rte() && super::spirv::wanted()
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`f16_nearest_on`], for its thread only.
@@ -3700,7 +3708,7 @@ impl<'a> Lower<'a> {
         };
         let (fa, fb) = (wide(self, a), wide(self, b));
         let f = self.s.m.bin(c, Bin::Add, fa, fb);
-        self.f16_nearest(f)
+        self.f16_console(f)
     }
 
     /// `WaveActiveSum` of 16-bit floats (`x`: each lane's term in its low half, +0 in the
@@ -5954,6 +5962,46 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// The fused multiply-add `a * b + c` of three values that are 16-bit floats widened to
+    /// f32, as an f32 from which [`Self::f16_console`] gives the console's single rounding of the
+    /// exact result (`v_fma_f16`, `v_pk_fma_f16`, `v_fma_mixlo_f16` of halves): the product is
+    /// exact in f32 (11 + 11 bits), the sum is rounded to f32 and its rounding error found
+    /// exactly (Knuth's two-sum: every addition and subtraction rounds as written, NoContraction),
+    /// and a sum that was not exact and came out even is moved one f32 step toward the exact
+    /// value: rounding to odd, whose 24 bits keep enough (11 + 2) for the rounding to 16 bits to
+    /// be that of the exact sum. Without it the sum rounds twice (f32, then 16 bits), one step of
+    /// the half off where the f32 rounding lands on a tie of the halves; and a host compiler that
+    /// fuses the conversion with the addition (RADV's `v_fma_mixlo_f16`) rounds once: the two
+    /// would differ. NaN and infinities: the error is not an ordered non-zero, nothing moves.
+    fn fma_halves(&mut self, a: V, b: V, c: V) -> V {
+        let cur = self.cur;
+        let m = &mut self.s.m;
+        let p = m.bin(cur, Bin::Mul, a, b);
+        let s = m.bin(cur, Bin::Add, p, c);
+        let bv = m.bin(cur, Bin::Sub, s, p);
+        let av = m.bin(cur, Bin::Sub, s, bv);
+        let br = m.bin(cur, Bin::Sub, c, bv);
+        let ar = m.bin(cur, Bin::Sub, p, av);
+        let e = m.bin(cur, Bin::Add, ar, br);
+        let zero = m.f32(0);
+        let inexact = m.cmp(cur, pred::ONE, e, zero);
+        let (s, e) = (self.as_int(s), self.as_int(e));
+        let m = &mut self.s.m;
+        let (one, izero) = (m.i32(1), m.i32(0));
+        let even = m.bin(cur, Bin::And, s, one);
+        let even = m.cmp(cur, pred::EQ, even, izero);
+        let moved = m.bin(cur, Bin::And, inexact, even);
+        // Toward the exact value: away from zero where the error has the sum's sign.
+        let sign = m.i32(0x8000_0000);
+        let (ss, es) = (m.bin(cur, Bin::And, s, sign), m.bin(cur, Bin::And, e, sign));
+        let outward = m.cmp(cur, pred::EQ, ss, es);
+        let ones = m.i32(u32::MAX);
+        let step = m.select(cur, outward, one, ones);
+        let odd = m.bin(cur, Bin::Add, s, step);
+        let r = m.select(cur, moved, odd, s);
+        self.as_float(r)
+    }
+
     /// `f` as an f16 in the low bits, rounded toward zero: the nearest-even
     /// conversion, one step back toward zero where it rounded away (which
     /// also turns an overflow to infinity into the largest finite half).
@@ -5983,10 +6031,13 @@ impl<'a> Lower<'a> {
     /// (`f` is an f32 result of two halves here; rounding it again to 16 bits gives the
     /// rounding of the exact result, 24 bits being more than twice 11 and two.)
     /// (lane G) `f` as an f16 in the low bits as the console's conversions make it (MODE's
-    /// round to nearest even): the host's conversion, or with `ONYX_F16_NEAREST=1` the
-    /// exact rounding ([`Self::f16_nearest`]) where the host's rounds toward zero.
+    /// round to nearest even), the one place every 16-bit float result is rounded: the host's
+    /// conversion where the host guarantees that rounding (a SPIR-V translation for a host of
+    /// [`super::shader::fp16_rte`]: the SPIR-V writer declares the mode for the conversion), else
+    /// the exact rounding ([`Self::f16_nearest`]), or with `ONYX_F16_NEAREST=0` the host's
+    /// conversion as it is (toward zero on some hosts).
     fn f16_console(&mut self, f: V) -> V {
-        if f16_nearest_on() {
+        if !host_f16_rte() && f16_nearest_on() {
             self.f16_nearest(f)
         } else {
             let (c, i32t) = (self.cur, self.s.t.i32);
@@ -11222,7 +11273,11 @@ impl<'a> Lower<'a> {
                     }
                     xs.push(x);
                 }
-                let mut r = self.fmad(xs[0], xs[1], xs[2]);
+                // Two halves multiplied: the product is exact, and a 16-bit result is the fused
+                // sum rounded once ([`Self::fma_halves`]). shortcut: an f32 multiplicand (and
+                // v_fma_mix_f32) as FMad in f32, the product rounded first.
+                let halves = v.opsel_hi & 3 == 3;
+                let mut r = if halves && name != "v_fma_mix_f32" { self.fma_halves(xs[0], xs[1], xs[2]) } else { self.fmad(xs[0], xs[1], xs[2]) };
                 if name == "v_fma_mix_f32" {
                     return float(self, r);
                 }
@@ -11263,13 +11318,9 @@ impl<'a> Lower<'a> {
                 // Rounded to nearest even (the MODE default) into the low half. The host's
                 // conversion may round toward zero (WARP's and NVIDIA's do: 1 ulp of the half off
                 // in 10 of 10 scene mesh programs against the reference, lane G 2026-11-28);
-                // `ONYX_F16_NEAREST=1` rounds as the console ([`f16_nearest_on`]).
+                // rounded as the console ([`Self::f16_console`]).
                 let a = f(self, 0)?;
-                let r = if f16_nearest_on() {
-                    self.f16_nearest(a)
-                } else {
-                    self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[a])
-                };
+                let r = self.f16_console(a);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 16-bit result outside a VGPR");
                 };
@@ -12150,14 +12201,9 @@ impl<'a> Lower<'a> {
                 f = l.unary(7, f);
             }
             // The console rounds to nearest; the host's conversion may round toward zero
-            // (NVIDIA's does), one step of the last place lower where the two differ.
-            // shortcut: the host's conversion unless `ONYX_F16_NEAREST=1`
-            // ([`f16_nearest_on`]), which costs a dozen instructions per result.
-            let h = if f16_nearest_on() {
-                l.f16_nearest(f)
-            } else {
-                l.s.op(l.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
-            };
+            // (NVIDIA's does), one step of the last place lower where the two differ
+            // ([`Self::f16_console`]).
+            let h = l.f16_console(f);
             l.write_half(inst, h, guard)
         };
         if name == "v_cvt_f16_f32" {
@@ -12198,9 +12244,11 @@ impl<'a> Lower<'a> {
                 self.half_fsrc(inst, 2)?
             };
             let r = match name {
-                // shortcut: fused f16 multiply-adds as FMad in f32 (the
-                // product is exact; the sum rounds twice).
-                "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
+                // The console's fused multiply-add, rounded once ([`Self::fma_halves`]).
+                "v_fma_f16" | "v_fmac_f16" => self.fma_halves(a, b, acc),
+                // shortcut: v_mad_f16 / v_mac_f16 as FMad in f32 (the product is exact; the
+                // sum rounds twice), not checked against the console's MAD rounding.
+                "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
                 "v_max3_f16" => {
                     let t = self.max_min(true, a, b);
                     self.max_min(true, t, acc)
@@ -12509,8 +12557,8 @@ impl<'a> Lower<'a> {
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
                     "min_f16" => self.max_min(false, xs[0], xs[1]),
                     "max_f16" => self.max_min(true, xs[0], xs[1]),
-                    // shortcut: FMad in f32, as v_fma_f16.
-                    _ => self.fmad(xs[0], xs[1], xs[2]),
+                    // The console's fused multiply-add, rounded once ([`Self::fma_halves`]).
+                    _ => self.fma_halves(xs[0], xs[1], xs[2]),
                 };
                 if v.clamp {
                     f = self.unary(7, f);

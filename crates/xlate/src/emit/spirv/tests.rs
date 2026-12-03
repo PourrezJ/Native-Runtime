@@ -1139,6 +1139,167 @@ pub(super) fn looping_compute() -> NativeProgram {
     }
 }
 
+/// A console compute program that converts a buffer of f32 values to 16-bit floats in place:
+/// 64 threads, each `v_cvt_f16_f32` of the dword at its id, then 64 dwords on, as many times as
+/// root constant 0 says; each dword becomes its half in the low 16 bits, 0 above.
+pub(super) fn half_conversion_compute() -> NativeProgram {
+    let mut words = vec![sop1("s_mov_b32", 5, int(0))]; // s5 = 0 (the table pointer's high half)
+    // s_load_dwordx4 s[12:15], s[4:5], 0x0 (the UAV's descriptor from the table in s4)
+    words.extend([0xF408_0302, 0xFA00_0000]);
+    words.extend([
+        sop1("s_mov_b32", 1, int(0)),              // s1 = 0 (the counter)
+        sop2("s_lshl_b32", 3, int(64), int(2)),    // s3 = 256 (64 dwords)
+        vop2("v_lshlrev_b32", 2, int(2), 0),       // v2 = thread id * 4
+        // loop:
+        vop1("v_mov_b32", 4, int(0)),              // v4 = 0
+        // buffer_load_dword v3, v2, s[12:15], 0 offen
+        0x38 << 26 | 0x0C << 18 | 1 << 12,
+        0x80 << 24 | (12 >> 2) << 16 | 3 << 8 | 2,
+        sopp("s_waitcnt", 0),
+        vop1("v_cvt_f16_f32", 4, vr(3)),           // v4.lo = half(v3)
+        // buffer_store_dword v4, v2, s[12:15], 0 offen
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | (12 >> 2) << 16 | 4 << 8 | 2,
+        vop2("v_add_nc_u32", 2, 3, 2),             // v2 += s3
+        sop2("s_add_u32", 1, 1, int(1)),           // s1 += 1
+        sopc("s_cmp_lt_u32", 1, 0),                // scc = s1 < s0
+        sopp("s_cbranch_scc1", -11),               // back to loop
+        endpgm(),
+    ]);
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            crate::RootParam { root: crate::RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            crate::RootParam { root: crate::RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![crate::UsedResource { kind: crate::ResourceType::Uav, root: crate::RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 4, dwords: 4, user_data: 4, slot: 1 }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [64, 1, 1] }),
+        code: bytes_of(&words),
+    }
+}
+
+/// A console compute program of 64 threads that applies instructions `op` (`v7 = op(v4, v5,
+/// v6)`, v7 first 0) to records of four dwords (A, B, C, result): each thread its record, then
+/// 64 records on, as many times as root constant 0 says.
+pub(super) fn three_operand_compute(op: &[u32]) -> NativeProgram {
+    let load = |vdata: u32, offset: u32| [0x38 << 26 | 0x0C << 18 | 1 << 12 | offset, 0x80 << 24 | (12 >> 2) << 16 | vdata << 8 | 2];
+    let mut words = vec![sop1("s_mov_b32", 5, int(0))]; // s5 = 0 (the table pointer's high half)
+    // s_load_dwordx4 s[12:15], s[4:5], 0x0 (the UAV's descriptor from the table in s4)
+    words.extend([0xF408_0302, 0xFA00_0000]);
+    words.extend([
+        sop1("s_mov_b32", 1, int(0)),              // s1 = 0 (the counter)
+        sop2("s_lshl_b32", 3, int(64), int(4)),    // s3 = 1024 (64 records)
+        vop2("v_lshlrev_b32", 2, int(4), 0),       // v2 = thread id * 16
+    ]);
+    // loop: buffer_load_dword v4, v5, v6 at +0, +4, +8
+    words.extend(load(4, 0));
+    words.extend(load(5, 4));
+    words.extend(load(6, 8));
+    words.extend([sopp("s_waitcnt", 0), vop1("v_mov_b32", 7, int(0))]);
+    words.extend(op);
+    let back = -14 - op.len() as i16;
+    words.extend([
+        // buffer_store_dword v7, v2, s[12:15], 0 offen offset:12
+        0x38 << 26 | 0x1C << 18 | 1 << 12 | 12,
+        0x80 << 24 | (12 >> 2) << 16 | 7 << 8 | 2,
+        vop2("v_add_nc_u32", 2, 3, 2),             // v2 += s3
+        sop2("s_add_u32", 1, 1, int(1)),           // s1 += 1
+        sopc("s_cmp_lt_u32", 1, 0),                // scc = s1 < s0
+        sopp("s_cbranch_scc1", back),              // back to loop
+        endpgm(),
+    ]);
+    NativeProgram { code: bytes_of(&words), ..half_conversion_compute() }
+}
+
+/// `v_fma_f16 v7, v4, v5, v6` (VOP3) and `v_pk_fma_f16 v7, v4, v5, v6` (VOP3P, op_sel_hi on
+/// every source).
+pub(super) const V_FMA_F16: [u32; 2] = [0xD400_0000 | 0x34b << 16 | 7, 262 << 18 | 261 << 9 | 260];
+pub(super) const V_PK_FMA_F16: [u32; 2] = [0xCC00_0000 | 0x0e << 16 | 1 << 14 | 7, 3 << 27 | 262 << 18 | 261 << 9 | 260];
+/// `v_add_f16 v7, v4, v5` (VOP3), `v_pk_add_f16` and `v_pk_mul_f16 v7, v4, v5` (VOP3P).
+pub(super) const V_ADD_F16: [u32; 2] = [0xD400_0000 | 0x132 << 16 | 7, 261 << 9 | 260];
+pub(super) const V_PK_ADD_F16: [u32; 2] = [0xCC00_0000 | 0x0f << 16 | 1 << 14 | 7, 3 << 27 | 261 << 9 | 260];
+/// `v_add_f16 v7, v4, v5 src1_sel:WORD_1` (SDWA: the low half of v4 and the high half of v5).
+pub(super) const V_ADD_F16_SDWA: [u32; 2] = [0x32 << 25 | 7 << 17 | 5 << 9 | 0xF9, 4 | 6 << 8 | 6 << 16 | 5 << 24];
+pub(super) const V_PK_MUL_F16: [u32; 2] = [0xCC00_0000 | 0x10 << 16 | 1 << 14 | 7, 3 << 27 | 261 << 9 | 260];
+
+/// [`three_operand_compute`] of `op` translated with the host fact `fp16_rte` on or off.
+pub(super) fn three_operand(op: &[u32], rte: bool) -> (super::super::HostShader, Result<Vec<u32>, String>) {
+    let was = super::super::shader::TEST_FP16_RTE.replace(Some(rte));
+    let r = through_engine(&three_operand_compute(op), &[], &[]);
+    super::super::shader::TEST_FP16_RTE.set(was);
+    r
+}
+
+/// [`half_conversion_compute`] translated with the host fact `fp16_rte` on or off (`Some`), or
+/// as the process has it (`None`).
+pub(super) fn half_conversion(rte: Option<bool>) -> (super::super::HostShader, Result<Vec<u32>, String>) {
+    let was = super::super::shader::TEST_FP16_RTE.replace(rte);
+    let r = through_engine(&half_conversion_compute(), &[], &[]);
+    super::super::shader::TEST_FP16_RTE.set(was);
+    r
+}
+
+/// The console's `v_cvt_f16_f32` rounds to nearest even. For a host of `fp16_rte` it is the
+/// host's conversion, OpFConvert to a 16-bit float, with that rounding declared
+/// (RoundingModeRTE for 16, 32 and 64 bits, the capabilities Float16 and RoundingModeRTE);
+/// for any other host, the software rounding around PackHalf2x16, with no mode declared. Both
+/// validate.
+#[test]
+fn a_half_conversion_is_the_hosts_where_the_host_rounds_to_nearest_even() {
+    let (_, rte) = half_conversion(Some(true));
+    let rte = rte.unwrap_or_else(|e| panic!("{e}"));
+    validated("half conversion, fp16_rte", &rte);
+    let (_, soft) = half_conversion(Some(false));
+    let soft = soft.unwrap_or_else(|e| panic!("{e}"));
+    validated("half conversion, software rounding", &soft);
+    // The words themselves: the capabilities, the modes, the instructions.
+    let has = |w: &[u32], opcode: u16, operands: &[u32]| {
+        let mut i = 5;
+        while i < w.len() {
+            let n = (w[i] >> 16) as usize;
+            if w[i] & 0xffff == u32::from(opcode) && w[i + 1..i + n].ends_with(operands) {
+                return true;
+            }
+            i += n.max(1);
+        }
+        false
+    };
+    let count = |w: &[u32], opcode: u16| {
+        let (mut i, mut k) = (5, 0);
+        while i < w.len() {
+            k += usize::from(w[i] & 0xffff == u32::from(opcode));
+            i += ((w[i] >> 16) as usize).max(1);
+        }
+        k
+    };
+    for width in [16, 32, 64] {
+        assert!(has(&rte, op::EXECUTION_MODE, &[exec::ROUNDING_MODE_RTE, width]), "RoundingModeRTE {width}");
+        assert!(!has(&soft, op::EXECUTION_MODE, &[exec::ROUNDING_MODE_RTE, width]));
+    }
+    assert!(has(&rte, op::CAPABILITY, &[cap::FLOAT16]) && has(&rte, op::CAPABILITY, &[cap::ROUNDING_MODE_RTE]));
+    assert!(!has(&soft, op::CAPABILITY, &[cap::ROUNDING_MODE_RTE]));
+    assert_eq!(count(&rte, op::F_CONVERT), 1, "one conversion, the host's");
+    assert_eq!(count(&soft, op::F_CONVERT), 0);
+    // (an extended instruction: type, result, set, its number, operands)
+    let pack = |w: &[u32]| {
+        let (mut i, mut found) = (5, false);
+        while i < w.len() {
+            found |= w[i] & 0xffff == u32::from(op::EXT_INST) && w.get(i + 4) == Some(&glsl::PACK_HALF_2X16);
+            i += ((w[i] >> 16) as usize).max(1);
+        }
+        found
+    };
+    assert!(!pack(&rte), "no PackHalf2x16 for a host of fp16_rte");
+    assert!(pack(&soft), "the software rounding converts with PackHalf2x16");
+    if let Some(text) = disassembly(&rte) {
+        assert!(text.contains("RoundingModeRTE 16") && text.contains("OpFConvert"), "{text}");
+    }
+    // The software rounding is about a dozen instructions more.
+    assert!(soft.len() > rte.len() + 40, "{} words against {}", soft.len(), rte.len());
+}
+
 #[test]
 fn a_console_compute_loop_with_a_heap_buffer_converts_and_validates() {
     let (h, spirv) = through_engine(&looping_compute(), &[], &[]);
