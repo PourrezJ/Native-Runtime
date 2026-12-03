@@ -10,6 +10,13 @@
 //!   at a chosen address from 32 MiB (card probe `card_small_heaps`: 24 MiB and less are cut
 //!   from memory the driver already holds; 32, 48, 64 and 256 MiB land in their hole).
 //!
+//!   Where the card's reserved buffers take tiles at once (Linux), the area's pieces are tiles
+//!   of one reserved buffer of the area's size (`Area`): a resource touching cells not yet moved
+//!   moves them too, each run of adjacent pieces is one enclosing home, and a texture the card
+//!   does not write is a card texture of its own, as in PC memory. Without it (Windows) each
+//!   piece is its own home and a resource reaching past one stays in PC memory (the old form):
+//!   a view across a piece's edge is cut there.
+//!
 //! **Theory** (gate 5): pages do not move under a live resource or a moved piece. Counted: page
 //! maps and unmaps under a live resource; page maps into a moved piece (a stub: the page cannot
 //! show there); pieces moved and bytes carried.
@@ -29,9 +36,10 @@ pub(crate) const PIECE: usize = 32 << 20;
 pub enum ResourceHome {
     /// Make it in an ordinary card heap and register it with `mem::set_home`.
     Card,
-    /// It lives in this GPU upload heap from `offset` (textures may be placed in it), seen
-    /// whole by `buffer`; the game's address shows the same bytes.
-    Upload { heap: ID3D12Heap, buffer: ID3D12Resource, offset: u64 },
+    /// It lives in this GPU upload heap from `heap_offset` (a texture is placed there), and a
+    /// buffer is `buffer` from `offset` (the heap's own buffer, or the placeholder area's one
+    /// home over all its pieces, `AREA`); the game's address shows the same bytes.
+    Upload { heap: ID3D12Heap, heap_offset: u64, buffer: ID3D12Resource, offset: u64 },
     /// PC memory read by the card (the slow form; every bind counted by `mem::home_for`): not in a
     /// range of ours on the card, or the card could not take it. Its home is `mem::home`.
     PcMemory,
@@ -138,12 +146,146 @@ static UPLOAD_FAILED: host::Counter = host::Counter::new("mem: placeholder-area 
 static CARD_WRITTEN_HOMES: host::Counter = host::Counter::new("mem: buffers the card writes over scattered pages of the area kept in PC memory, given a card home of their whole length (one memory for every view, resource and bind over them)");
 static CARD_WRITTEN_BYTES_BEFORE: host::Counter = host::Counter::new("mem: card-homed buffers over scattered pages with bytes in PC memory at their making (not carried: the card home starts empty)");
 static CARD_WRITTEN_PC_CHANGED: host::Counter = host::Counter::new("mem: card-homed buffers over scattered pages whose PC bytes changed while they lived (the processor, or the card through a view made before, wrote where their readers no longer look)");
-static STRADDLES: host::Counter = host::Counter::new("mem: placeholder-area resources reaching past a moved piece (left in PC memory: slow form)");
+static STRADDLES: host::Counter = host::Counter::new("mem: placeholder-area resources not all on the card (a piece the card could not take; in the old form, one reaching past a moved piece): PC memory, slow form");
 static SHARED: host::Counter = host::Counter::new("mem: placeholder-area resources sharing addresses with a live one");
 static MAPS_UNDER: host::Counter = host::Counter::new("mem: page maps and unmaps under a live placeholder-area resource (theory: 0)");
 
 fn piece_home(p: &Piece, base: usize, va: usize) -> ResourceHome {
-    ResourceHome::Upload { heap: p.heap.clone(), buffer: p.buffer.clone(), offset: (va - base) as u64 }
+    ResourceHome::Upload { heap: p.heap.clone(), heap_offset: (va - base) as u64, buffer: p.buffer.clone(), offset: (va - base) as u64 }
+}
+
+/// The placeholder area's one card home while its pieces live on the card (Linux): a reserved
+/// buffer of the area's size whose 64 KiB tiles are mapped onto the pieces' heaps as they move.
+/// Each run of adjacent pieces is one enclosing home over it (`set_outer_home`), so a resource or
+/// a view reaching from one piece into the next is one buffer (X-416: a buffer is one real
+/// resource; X-703: the game views small buffers past their length), the homes gfx registers in
+/// the area (targets) stay and win over it, and a piece's move erases none of them.
+struct Area {
+    base: usize,
+    home: ID3D12Resource,
+}
+unsafe impl Send for Area {}
+static AREA: Mutex<Option<Area>> = Mutex::new(None);
+/// One move of the area's pieces at a time: two resources made at once must not move one piece twice.
+static MOVING: Mutex<()> = Mutex::new(());
+static AREA_RUN_HOMES: host::Counter = host::Counter::new("mem: runs of adjacent placeholder-area pieces given one enclosing home (the area's reserved buffer)");
+static AREA_TEXTURES: host::Counter = host::Counter::new("mem: placeholder-area textures the card does not write, given a card texture of their own (as the area in PC memory gives them; never placed in a piece)");
+static AREA_NOT_BOUND: host::Counter = host::Counter::new("mem: placeholder-area pieces whose tiles the area's home could not take (each piece its own home: views cut at its edges)");
+
+/// The area's reserved home, made at the first ask; None where the card has no reserved buffer
+/// whose tiles can be mapped at once (Windows: the old form, each piece its own home).
+#[cfg(not(windows))]
+fn area_home(r: &crate::Region) -> Option<ID3D12Resource> {
+    let mut g = AREA.lock().unwrap();
+    if let Some(a) = g.as_ref() {
+        return (a.base == r.base).then(|| a.home.clone());
+    }
+    let made = (|| -> Result<ID3D12Resource, String> {
+        let dev = crate::card::device0().ok_or("no device yet")?;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: r.size.div_ceil(PAGE) as u64 * PAGE as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res) }.map_err(|e| e.to_string())?;
+        res.ok_or_else(|| "no reserved buffer".to_string())
+    })();
+    match made {
+        Ok(home) => {
+            host::log!("mem: the placeholder area's {} MiB at {:#x}: one reserved buffer, its pieces' tiles mapped into it as they move", r.size >> 20, r.base);
+            *g = Some(Area { base: r.base, home: home.clone() });
+            Some(home)
+        }
+        Err(e) => {
+            host::log!("mem: the placeholder area at {:#x} has no reserved home ({e}): each piece is its own home", r.base);
+            gap!("mem: the placeholder area's pieces with no one home (views cut at their edges)");
+            None
+        }
+    }
+}
+#[cfg(windows)]
+fn area_home(_r: &crate::Region) -> Option<ID3D12Resource> {
+    None
+}
+
+/// The area's tiles over `[lo, lo+len)` mapped onto `heap` from its start.
+#[cfg(not(windows))]
+fn bind_area(home: &ID3D12Resource, base: usize, lo: usize, len: usize, heap: &ID3D12Heap) -> Result<(), String> {
+    windows::onyx::map_tiles_now(home, &[(((lo - base) / PAGE) as u32, (len / PAGE) as u32, heap, 0)])
+}
+#[cfg(windows)]
+fn bind_area(_home: &ID3D12Resource, _base: usize, _lo: usize, _len: usize, _heap: &ID3D12Heap) -> Result<(), String> {
+    Err("no reserved area home on Windows".into())
+}
+
+/// The run of adjacent pieces of the area holding `at`: (start, length).
+fn run_at(r: &crate::Region, at: usize) -> (usize, usize) {
+    let pieces = PIECES.lock().unwrap();
+    let mut lo = at;
+    while let Some((&b, _)) = pieces.range(r.base..lo).next_back().filter(|(&b, p)| b + p.len == lo) {
+        lo = b;
+    }
+    let mut hi = at;
+    while let Some(p) = pieces.get(&hi).filter(|_| hi < r.base + r.size) {
+        hi += p.len;
+    }
+    (lo, hi - lo)
+}
+
+/// The area's pieces `[va, va+len)` touches all moved (the cells not yet on the card moved now,
+/// each run of them onto one heap mapped at the game's address and into the area's home), and
+/// the run they lie in is one enclosing home. Err: a cell the card could not take (counted).
+fn area_moved(r: &crate::Region, home: &ID3D12Resource, va: usize, len: usize) -> Result<(), String> {
+    let lo = r.base + (va - r.base) / PIECE * PIECE;
+    let hi = (r.base + (va + len - r.base).div_ceil(PIECE) * PIECE).min(r.base + r.size);
+    // The cells not on the card yet, as runs.
+    let missing: Vec<(usize, usize)> = {
+        let pieces = PIECES.lock().unwrap();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut at = lo;
+        while at < hi {
+            if let Some((&b, p)) = pieces.range(..=at).next_back().filter(|(&b, p)| at < b + p.len) {
+                at = b + p.len;
+                continue;
+            }
+            let end = (at + PIECE).min(hi);
+            match runs.last_mut() {
+                Some(run) if run.1 == at => run.1 = end,
+                _ => runs.push((at, end)),
+            }
+            at = end;
+        }
+        runs
+    };
+    for (a, b) in missing {
+        let (heap, buffer) = to_upload(a, b - a).map_err(|why| {
+            if UPLOAD_FAILED.hit() <= 16 {
+                host::log!("mem: placeholder-area piece of {} MiB at {a:#x} stays in PC memory (slow form): {why}", (b - a) >> 20);
+            }
+            why
+        })?;
+        PIECES_MOVED.hit();
+        let bound = bind_area(home, r.base, a, b - a, &heap);
+        PIECES.lock().unwrap().insert(a, Piece { len: b - a, heap, buffer: buffer.clone() });
+        if let Err(why) = bound {
+            AREA_NOT_BOUND.hit();
+            host::log!("mem: the placeholder area's piece at {a:#x} ({} MiB) is not in the area's home: {why}", (b - a) >> 20);
+            gap!("mem: a placeholder-area piece outside the area's home (its own home: views cut at its edges)");
+            crate::set_home(a, b - a, &buffer, 0);
+            return Err(why);
+        }
+        let (run, run_len) = run_at(r, a);
+        AREA_RUN_HOMES.hit();
+        crate::set_outer_home(run, run_len, home, (run - r.base) as u64);
+    }
+    Ok(())
 }
 
 /// The game made a resource of `len` bytes at `va` with `flags`.
@@ -189,13 +331,21 @@ fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Resourc
     };
     MADE.hit();
     let targets = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let on_card = crate::card::on_card(crate::card::OnCard::Area);
+    // The area's pieces under one home (Linux): None keeps the old form, each piece its own home.
+    let area = if on_card { area_home(&r) } else { None };
     // A texture the card writes gets a card heap of its own. A buffer stays a window of the area
     // (a piece, or the opened PC memory): the game sub-allocates its small buffers out of one
     // resource and views them past their own length up to the arena's end (X-703, gate5g), which
     // a card heap of the buffer's own size refuses.
     let target = flags.0 & targets.0 != 0 && !buffer;
-    let card_written = buffer && wants_card_home(flags, !crate::card::on_card(crate::card::OnCard::Area), va, len);
-    let target = target || card_written;
+    let card_written = buffer && wants_card_home(flags, !on_card, va, len);
+    // With the pieces under the area's home, a texture the card does not write is a card texture
+    // of its own registered at its address, as the area in PC memory gives it (gfx's texture made
+    // in place): stream fills it, and the views the game writes by address find it. Placed in a
+    // piece it would have no home of its own, and its layout is not the processor's bytes there.
+    let own_texture = !buffer && !target && area.is_some();
+    let target = target || card_written || own_texture;
     if card_written {
         card_written_made(va, len);
     }
@@ -208,11 +358,37 @@ fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Resourc
         }
         live.insert(va, (len, target));
     }
+    if own_texture {
+        AREA_TEXTURES.hit();
+    }
     if target {
         TO_CARD.hit();
         return ResourceHome::Card;
     }
-    // In a piece already on the card?
+    if !on_card {
+        KEPT_IN_PC.hit();
+        return ResourceHome::PcMemory;
+    }
+    let _one = MOVING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(home) = area else { return pieces_made(&r, va, len) };
+    if let Err(why) = area_moved(&r, &home, va, len) {
+        STRADDLES.hit();
+        if STRADDLES.get() <= 16 {
+            host::log!("mem: a placeholder-area resource of {} KiB at {va:#x} not all on the card ({why}): PC memory (slow form)", len >> 10);
+        }
+        return ResourceHome::PcMemory;
+    }
+    IN_PIECE.hit();
+    let pieces = PIECES.lock().unwrap();
+    let (&b, p) = pieces.range(..=va).next_back().expect("the piece holding it was moved");
+    ResourceHome::Upload { heap: p.heap.clone(), heap_offset: (va - b) as u64, buffer: home, offset: (va - r.base) as u64 }
+}
+
+/// The old form (no area home: Windows): the first processor-written resource in a piece moves
+/// the pieces it touches onto one heap, its own home; a resource reaching past a moved piece
+/// stays in PC memory (pieces cannot merge: a released heap's address comes back only some time
+/// later, the driver's deferred free).
+fn pieces_made(r: &crate::Region, va: usize, len: usize) -> ResourceHome {
     {
         let pieces = PIECES.lock().unwrap();
         if let Some((&b, p)) = pieces.range(..=va).next_back().filter(|(&b, p)| va < b + p.len) {
@@ -223,18 +399,11 @@ fn made(va: u64, len: u64, flags: D3D12_RESOURCE_FLAGS, buffer: bool) -> Resourc
         }
         if pieces.range(va..va + len).next().is_some() || pieces.range(..va).next_back().is_some_and(|(&b, p)| b + p.len > va) {
             STRADDLES.hit();
-            // A limit of ours: pieces cannot merge, since a released heap's address comes back
-            // only some time later (the driver's deferred free); moving whole regions instead
-            // would cost card memory for space the game never uses.
             if STRADDLES.get() <= 16 {
                 host::log!("mem: a placeholder-area resource of {} KiB at {va:#x} reaches past a moved piece: PC memory (slow form)", len >> 10);
             }
             return ResourceHome::PcMemory;
         }
-    }
-    if !crate::card::on_card(crate::card::OnCard::Area) {
-        KEPT_IN_PC.hit();
-        return ResourceHome::PcMemory;
     }
     // Move the pieces it touches, as one heap.
     let lo = r.base + (va - r.base) / PIECE * PIECE;
@@ -704,7 +873,7 @@ mod probe {
         assert_eq!(PIECE, BIG);
         let (moved, carried) = (PIECES_MOVED.get(), BYTES_CARRIED.get());
         let t = std::time::Instant::now();
-        let ResourceHome::Upload { heap, buffer, offset } = resource_made((ph + PAGE) as u64, 2 * PAGE as u64, D3D12_RESOURCE_FLAG_NONE) else { panic!("not moved") };
+        let ResourceHome::Upload { heap, buffer, offset, .. } = resource_made((ph + PAGE) as u64, 2 * PAGE as u64, D3D12_RESOURCE_FLAG_NONE) else { panic!("not moved") };
         println!("piece moved onto the card in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
         assert_eq!(offset, PAGE as u64);
         assert_eq!(unsafe { heap.GetDesc() }.SizeInBytes, BIG as u64);
@@ -737,5 +906,116 @@ mod probe {
         resource_released((ph + 2 * BIG) as u64);
         assert!(!on_card(ph + 2 * BIG, PAGE));
         assert!(matches!(resource_made(0x1234_0000, PAGE as u64, D3D12_RESOURCE_FLAG_NONE), ResourceHome::PcMemory));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+
+    /// On the card (Linux, `ONYX_MEM_AREA_ON_CARD`): the placeholder area's pieces are tiles of
+    /// one reserved buffer. A buffer moves its piece and is a window of that buffer; a target's
+    /// home made in the piece before the move stays; a buffer reaching from a moved piece into the
+    /// next moves the next one too (bytes carried) and its home runs across the edge as one
+    /// buffer, which the card reads and writes where the processor does; a texture the card does
+    /// not write is a card texture of its own and moves nothing.
+    #[test]
+    fn the_areas_pieces_are_one_home_and_a_resource_past_a_piece_moves_the_next() {
+        let _serial = crate::serial();
+        let dev: ID3D12Device = unsafe {
+            let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let a: IDXGIAdapter = f.EnumAdapters(0).unwrap();
+            let mut d: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, &mut d).unwrap();
+            d.unwrap()
+        };
+        if crate::card::upload_heap_type(&dev) != D3D12_HEAP_TYPE_GPU_UPLOAD {
+            return eprintln!("skipped: no GPU upload heaps");
+        }
+        crate::attach_device(&dev);
+        assert!(crate::card::set_on_card(crate::card::OnCard::Area), "the area's switch on");
+        let area = crate::virtual_alloc(0, 3 * PIECE, 0x20402000, 0x23, 0x2404);
+        assert_ne!(area, 0);
+        assert_eq!(crate::region_at(area).map(|r| r.what), Some("write-only placeholder area"));
+        let mut n = 4u64;
+        let mut pg = vec![0u64; 4];
+        assert_eq!(unsafe { crate::allocate_physical_pages(0x280, &mut n, pg.as_mut_ptr()) }, 1);
+        // Pages on both sides of the first pieces' edge, written by the processor before any move.
+        let edge = area + PIECE;
+        assert!(crate::map_pages(edge - 2 * PAGE, &pg));
+        let pc = |i: usize| (i / 8) as u64 * 5 + 3;
+        for i in (0..4 * PAGE).step_by(8) {
+            unsafe { *((edge - 2 * PAGE + i) as *mut u64) = pc(i) };
+        }
+        // A target first: a card resource of gfx's, its home registered over the area.
+        let buffer = |ty: D3D12_HEAP_TYPE, len: usize, state: D3D12_RESOURCE_STATES| {
+            let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: len as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+            let mut r: Option<ID3D12Resource> = None;
+            unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &d, state, None, &mut r) }.unwrap();
+            r.unwrap()
+        };
+        assert!(matches!(resource_made((area + 2 * PAGE) as u64, PAGE as u64, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), ResourceHome::Card));
+        let target = buffer(D3D12_HEAP_TYPE_DEFAULT, PAGE, D3D12_RESOURCE_STATE_COMMON);
+        crate::set_home(area + 2 * PAGE, PAGE, &target, 0);
+
+        // A buffer the processor writes: its piece moves, and it is a window of the area's home.
+        let moved = PIECES_MOVED.get();
+        let ResourceHome::Upload { buffer: home, offset, heap_offset, .. } = buffer_made((area + 4 * PAGE) as u64, 2 * PAGE as u64, D3D12_RESOURCE_FLAG_NONE) else { panic!("not on the card") };
+        assert_eq!((offset, heap_offset), (4 * PAGE as u64, 4 * PAGE as u64));
+        assert_eq!(PIECES_MOVED.get(), moved + 1);
+        assert_eq!(unsafe { home.GetDesc() }.Width, 3 * PIECE as u64, "one buffer of the area's size");
+        let h = crate::home((area + 5 * PAGE) as u64).expect("a home");
+        assert_eq!((h.resource.as_raw(), h.offset, h.contiguous), (home.as_raw(), 5 * PAGE as u64, (PIECE - 5 * PAGE) as u64), "the piece's run, in the area's home");
+        assert_eq!(crate::home((area + 2 * PAGE) as u64).map(|h| h.resource.as_raw()), Some(target.as_raw()), "the target's home stays and wins");
+        assert!(!on_card(edge, PAGE), "the next piece not yet");
+
+        // A card-written buffer from the end of the moved piece into the next: the next moves too.
+        let ResourceHome::Upload { buffer: home2, offset, .. } = buffer_made((edge - PAGE) as u64, 2 * PAGE as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) else { panic!("left in PC memory") };
+        assert_eq!((home2.as_raw(), offset), (home.as_raw(), (PIECE - PAGE) as u64));
+        assert_eq!(PIECES_MOVED.get(), moved + 2);
+        let h = crate::home((edge - PAGE) as u64).expect("a home");
+        assert_eq!((h.resource.as_raw(), h.contiguous), (home.as_raw(), (PIECE + PAGE) as u64), "one home across the edge to the run's end");
+        assert_eq!(h.gpu, unsafe { home.GetGPUVirtualAddress() } + (PIECE - PAGE) as u64);
+        assert!((0..4 * PAGE).step_by(8).all(|i| unsafe { *((edge - 2 * PAGE + i) as *const u64) } == pc(i)), "the processor's bytes carried onto the card");
+
+        // The card reads across the edge what the processor wrote, and writes where it reads.
+        let q: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }.unwrap();
+        let run = |record: &dyn Fn(&ID3D12GraphicsCommandList)| unsafe {
+            let al: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &al, None).unwrap();
+            record(&l);
+            l.Close().unwrap();
+            q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+            let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            q.Signal(&f, 1).unwrap();
+            let e = CreateEventW(None, false, false, None).unwrap();
+            f.SetEventOnCompletion(1, e).unwrap();
+            WaitForSingleObject(e, INFINITE);
+        };
+        let back = buffer(D3D12_HEAP_TYPE_READBACK, 4 * PAGE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let up = buffer(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let mut u = std::ptr::null_mut();
+        unsafe { up.Map(0, None, Some(&mut u)) }.unwrap();
+        unsafe { *(u as *mut u64) = 0xcafe };
+        run(&|l| unsafe {
+            l.CopyBufferRegion(&back, 0, &home, (PIECE - 2 * PAGE) as u64, 4 * PAGE as u64);
+            l.CopyBufferRegion(&home, (PIECE + 16) as u64, &up, 0, 8);
+        });
+        let mut p = std::ptr::null_mut();
+        unsafe { back.Map(0, None, Some(&mut p)) }.unwrap();
+        assert!((0..4 * PAGE).step_by(8).all(|i| unsafe { *((p as usize + i) as *const u64) } == pc(i)), "the card reads the processor's bytes on both sides of the edge");
+        assert_eq!(unsafe { std::ptr::read_volatile((edge + 16) as *const u64) }, 0xcafe, "the processor reads the card's write at the game's address");
+
+        // A texture the card does not write: a card texture of its own; its piece stays.
+        assert!(matches!(resource_made((area + 2 * PIECE + PAGE) as u64, PAGE as u64, D3D12_RESOURCE_FLAG_NONE), ResourceHome::Card));
+        assert!(!on_card(area + 2 * PIECE, PIECE));
+        assert_eq!(PIECES_MOVED.get(), moved + 2);
+        resource_released((area + 2 * PIECE + PAGE) as u64);
+        crate::clear_home(area + 2 * PAGE, PAGE);
     }
 }

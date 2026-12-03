@@ -11,6 +11,11 @@
 //! counts go to the log and the meter as KB a frame, and every part is made inaccessible again.
 //! Off, nothing is touched.
 //!
+//! The placeholder area's pieces on the card (`ONYX_MEM_AREA_ON_CARD`, resources.rs) are watched
+//! the same way from their move on, as "area pieces": what the processor reads there it reads
+//! from card memory (12-51 MB/s), so its count is the switch's cost on the processor.
+//! `ONYX_MEM_WATCH=area` watches them alone.
+//!
 //! When a range moves onto card memory (`moving` before its bytes are carried, `moved` after),
 //! the carry's own reads are not counted and the range stays watched on the card: re-armed each
 //! second as a whole. If Windows will not change the protection of the card heap's mapping the
@@ -26,39 +31,54 @@ use windows::Win32::System::Memory::*;
 
 use crate::MapEvent;
 
-const PARTS: [(&str, &str); 4] = [
+const PARTS: [(&str, &str); 5] = [
     ("graphics heap part (tables and constants)", "tables"),
     ("graphics heap part (write-combined)", "write-combined"),
     ("graphics heap part (cached)", "cached"),
     // The write-only pool's ranges the card writes, on card memory (written.rs): watched whole.
     ("write-only pool", "pool on card"),
+    // The placeholder area's pieces moved onto card memory (resources.rs): watched whole.
+    ("write-only placeholder area", "area pieces"),
 ];
+const N: usize = PARTS.len();
 /// The part of the pool's ranges on the card (`card_part`).
 pub(crate) const POOL_ON_CARD: usize = 3;
+/// The placeholder area's pieces on the card (`moved`; alone with `ONYX_MEM_WATCH=area`).
+const AREA_PIECES: usize = 4;
 const SYS_PAGE: usize = 4096;
 const SOURCES: [&str; 3] = ["game", "ours", "other"];
 
-static RANGES: [(AtomicUsize, AtomicUsize); 4] = [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; 4];
+static RANGES: [(AtomicUsize, AtomicUsize); N] = [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; N];
 /// 4 KiB pages first touched this second: [part][read 0, write 1][source].
-static TOUCHED: [[[AtomicU64; 3]; 2]; 4] = [const { [const { [const { AtomicU64::new(0) }; 3] }; 2] }; 4];
+static TOUCHED: [[[AtomicU64; 3]; 2]; N] = [const { [const { [const { AtomicU64::new(0) }; 3] }; 2] }; N];
 static LOGGED: AtomicU64 = AtomicU64::new(0);
 /// Ranges now on card memory, watched whole: (address, length).
 static CARD: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 static CARD_BLIND: host::Counter = host::Counter::new("mem: watch: card-memory ranges Windows would not protect (the watch cannot see them)");
 
 fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ONYX_MEM_WATCH").as_deref() == Ok("1"))
+    level() > 0
+}
+
+/// `ONYX_MEM_WATCH`: 0 off, 1 every part, 2 (`area`) the placeholder area's pieces alone.
+fn level() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("ONYX_MEM_WATCH").as_deref() {
+        Ok("1") => 1,
+        Ok("area") => 2,
+        _ => 0,
+    })
 }
 
 /// After each map: watch what landed in the three parts.
 pub(crate) fn mapped(ev: &[MapEvent]) {
-    if !on() {
+    if level() != 1 {
         return;
     }
     for e in ev {
         if let MapEvent::Mapped { va, len, .. } = *e {
-            if let Some((i, r)) = crate::region_at(va).and_then(|r| PARTS.iter().position(|p| p.0 == r.what).map(|i| (i, r))) {
+            // The graphics heap's parts (the pool and the area are watched only where on the card).
+            if let Some((i, r)) = crate::region_at(va).and_then(|r| PARTS[..3].iter().position(|p| p.0 == r.what).map(|i| (i, r))) {
                 arm(i, r.base, r.size, va, len);
                 start_seconds();
             }
@@ -94,7 +114,7 @@ pub(crate) fn moving(va: usize, len: usize) {
 /// `[va, va+len)` of part `i`, whose region is `[base, base+size)`, now lives in card memory
 /// mapped there: watch it whole from now on (the pool's ranges the card writes, written.rs).
 pub(crate) fn card_part(i: usize, base: usize, size: usize, va: usize, len: usize) {
-    if !on() {
+    if !on() || (level() == 2 && i != AREA_PIECES) {
         return;
     }
     static HANDLER: Once = Once::new();
@@ -116,7 +136,7 @@ pub(crate) fn moved(va: usize, len: usize) {
         return;
     }
     // The parts in it (a move can come before any page is mapped into a part, so before `arm`).
-    let parts: Vec<(usize, crate::Region)> = crate::regions().into_iter().filter(|r| r.base < va + len && r.base + r.size > va).filter_map(|r| PARTS[..3].iter().position(|p| p.0 == r.what).map(|i| (i, r))).collect();
+    let parts: Vec<(usize, crate::Region)> = crate::regions().into_iter().filter(|r| r.base < va + len && r.base + r.size > va).filter_map(|r| PARTS.iter().position(|p| p.0 == r.what).filter(|&i| i != POOL_ON_CARD && (level() == 1 || i == AREA_PIECES)).map(|i| (i, r))).collect();
     if parts.is_empty() {
         return;
     }
@@ -175,7 +195,7 @@ unsafe extern "system" fn touched(p: *mut EXCEPTION_POINTERS) -> i32 {
         return 0; // EXCEPTION_CONTINUE_SEARCH
     }
     let at = r.ExceptionInformation[1];
-    let Some(i) = (0..4).find(|&i| at >= RANGES[i].0.load(Ordering::Acquire) && at < RANGES[i].1.load(Ordering::Acquire)) else {
+    let Some(i) = (0..N).find(|&i| at >= RANGES[i].0.load(Ordering::Acquire) && at < RANGES[i].1.load(Ordering::Acquire)) else {
         return 0;
     };
     let write = r.ExceptionInformation[0] == 1;
@@ -214,11 +234,12 @@ fn start_seconds() {
 
 /// Take this second's counts: the line, and the gauges (KB a frame, all sources).
 pub(crate) fn second(frames: u64) -> String {
-    static GAUGES: [[&str; 2]; 4] = [
+    static GAUGES: [[&str; 2]; N] = [
         ["mem: watch: tables reads KB/frame", "mem: watch: tables writes KB/frame"],
         ["mem: watch: write-combined reads KB/frame", "mem: watch: write-combined writes KB/frame"],
         ["mem: watch: cached reads KB/frame", "mem: watch: cached writes KB/frame"],
         ["mem: watch: pool on card reads KB/frame", "mem: watch: pool on card writes KB/frame"],
+        ["mem: watch: area pieces reads KB/frame", "mem: watch: area pieces writes KB/frame"],
     ];
     let per = frames.max(1) as f64;
     let kb = |pages: u64| (pages * SYS_PAGE as u64) as f64 / 1024.0 / per;

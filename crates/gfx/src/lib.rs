@@ -5206,14 +5206,15 @@ unsafe extern "win64" fn dev_create_at(this: *mut c_void, va: u64, desc: *const 
             }
             hr
         }
-        // A buffer in a piece mem moved onto the card: the piece's own buffer from the offset (a
-        // placed buffer would need Direct3D 12's 64 KiB line, which game addresses do not keep).
+        // A buffer in a piece mem moved onto the card: the piece's buffer from the offset (the
+        // placeholder area's one home over its pieces, or the piece's own; a placed buffer would
+        // need Direct3D 12's 64 KiB line, which game addresses do not keep).
         mem::ResourceHome::Upload { buffer, offset, .. } if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER => {
             real = buffer.clone().into_raw();
             parts = Some(vec![Part { offset: 0, len: d.Width, res: buffer, res_off: offset, card: false }]);
             S_OK
         }
-        mem::ResourceHome::Upload { heap, offset, .. } => {
+        mem::ResourceHome::Upload { heap, heap_offset: offset, .. } => {
             if offset % D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64 != 0 {
                 host::log!("gfx: texture at {va:#x} ({}x{}, format {}) at offset {offset:#x} of its piece", d.Width, d.Height, d.Format.0);
                 host::stop!("gfx: a texture in a piece on the card off Direct3D 12's 64 KiB placement line (a card texture of its own)", own(&mut real))

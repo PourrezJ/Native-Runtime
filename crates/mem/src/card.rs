@@ -99,10 +99,10 @@ pub(crate) enum OnCard {
     Uncached,
 }
 
+static SET: [std::sync::OnceLock<bool>; 3] = [const { std::sync::OnceLock::new() }; 3];
 /// Whether class `c` goes onto card heaps: its switch `=1` yes, `=0` no; unset, as the pool
 /// goes (`in_pc`: with the pool in PC memory nothing is fenced, see there).
 pub(crate) fn on_card(c: OnCard) -> bool {
-    static SET: [std::sync::OnceLock<bool>; 3] = [const { std::sync::OnceLock::new() }; 3];
     let var = match c {
         OnCard::GraphicsHeap => "ONYX_MEM_GRAPHICS_HEAP_ON_CARD",
         OnCard::Area => "ONYX_MEM_AREA_ON_CARD",
@@ -113,6 +113,12 @@ pub(crate) fn on_card(c: OnCard) -> bool {
         Ok("0") => false,
         _ => !in_pc(),
     })
+}
+/// A test sets class `c`'s switch (once for the process: false when it was read first).
+#[cfg(test)]
+pub(crate) fn set_on_card(c: OnCard) -> bool {
+    let _ = SET[c as usize].set(true);
+    on_card(c)
 }
 
 /// The game's write-only pool request: an address at the top of the window. With the device
