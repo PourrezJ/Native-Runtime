@@ -49,8 +49,19 @@ fn topology() -> &'static Topology {
     })
 }
 
-/// Game numbering (bit n = core n) to this PC's logical processors (core n's first).
+/// Game numbering (bit n = core n) to this PC's logical processors: core n's first, so two engine
+/// threads pinned to cores never share one; a mask naming every core the game was told of is
+/// every logical processor of every core. The game asks "any of my cores" (all bits, run w-c4:
+/// 47 threads) for its job and recording threads, and every thread they start, ours too (the
+/// card's queues and fence waiter, the stream workers), takes their mask: with the first threads
+/// only, some ninety threads shared 8 of the 16 hardware threads and waited as long to run as
+/// they ran (schedstat, run c5-cc: 31 s waiting for 40 s run in 10 s), while the 8 others idled.
 fn to_pc(cores: &[u64], mask: u64) -> u64 {
+    let n = cores.len().min(64);
+    let all = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    if n != 0 && mask & all == all {
+        return cores.iter().fold(0, |a, &c| a | c);
+    }
     cores.iter().enumerate().filter(|(n, _)| *n < 64 && mask >> n & 1 != 0).map(|(_, &c)| c & c.wrapping_neg()).fold(0, |a, b| a | b)
 }
 /// This PC's logical processors to game numbering: core n is set if any of its threads is.
@@ -123,7 +134,10 @@ mod tests {
         // Two threads a core, as on this PC: core n is logical processors 2n and 2n+1.
         let cores: Vec<u64> = (0..16).map(|n| 3u64 << (2 * n)).collect();
         assert_eq!(to_pc(&cores, 1 << 3), 1 << 6, "game core 3 is the first thread of core 3");
-        assert_eq!(to_pc(&cores, 0xffff), 0x5555_5555, "all game cores: one thread each");
+        assert_eq!(to_pc(&cores, 0xffff), 0xffff_ffff, "all game cores: every thread of every core");
+        assert_eq!(to_pc(&cores, 0x3_ffff), 0xffff_ffff, "more than all: every thread of every core");
+        assert_eq!(to_pc(&cores, 0x7fff), 0x1555_5555, "all but one: one thread each of those");
+        assert_eq!(to_pc(&cores, 0x1_0000), 0, "a core the game was not told of: none");
         assert_eq!(to_game(&cores, 0xffff_ffff), 0xffff);
         assert_eq!(to_game(&cores, 1 << 7), 1 << 3, "the second thread of core 3 is game core 3");
     }
