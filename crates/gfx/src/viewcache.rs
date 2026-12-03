@@ -25,6 +25,18 @@ const CHUNK: u32 = 1 << 16;
 static HITS: host::Counter = host::Counter::new("gfx: views copied from the view cache (made before)");
 static MADE: host::Counter = host::Counter::new("gfx: views made into the view cache (first of their kind)");
 static FREED: host::Counter = host::Counter::new("gfx: view cache entries let go (resources released, or unused for 64 presents)");
+/// By kind (shader-resource, unordered, constant buffer): views asked of the cache, and of them
+/// made (first of their kind), to tell which kinds the cache serves.
+static ASKED_BY_KIND: [host::Counter; 3] = [
+    host::Counter::new("gfx: view cache asks, shader-resource views"),
+    host::Counter::new("gfx: view cache asks, unordered views"),
+    host::Counter::new("gfx: view cache asks, constant-buffer views"),
+];
+static MADE_BY_KIND: [host::Counter; 3] = [
+    host::Counter::new("gfx: view cache makes, shader-resource views"),
+    host::Counter::new("gfx: view cache makes, unordered views"),
+    host::Counter::new("gfx: view cache makes, constant-buffer views"),
+];
 
 /// (kind: 0 SRV, 1 UAV, 2 CBV; resource; counter; the description's bytes, 0 for none).
 type Key = (u8, usize, usize, [u64; 5]);
@@ -107,6 +119,33 @@ fn handle(slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
     D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + (slot % CHUNK) as usize * INCR.load(std::sync::atomic::Ordering::Relaxed) }
 }
 
+thread_local! {
+    /// Slots this thread took from `SLOTS` and has not used yet (`take_slot_near`).
+    static SPARE: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Slots a thread takes from `SLOTS` at a time.
+const SPARE_TAKE: usize = 16;
+static MADE_TWICE: host::Counter = host::Counter::new("gfx: views made twice at once by two threads (the second's slot kept for its next)");
+
+/// A slot for a new entry from the thread's own (`SPARE`), refilled from `SLOTS` `SPARE_TAKE` at
+/// a time: one lock of `SLOTS` every few makes rather than at each. A thread that ends with some
+/// leaves them unused (a few slots of the 16 million).
+fn take_slot_near(dev: &ID3D12Device) -> Option<u32> {
+    if let Some(s) = SPARE.with(|sp| sp.borrow_mut().pop()) {
+        return Some(s);
+    }
+    let mut got = Vec::with_capacity(SPARE_TAKE);
+    for _ in 0..SPARE_TAKE {
+        match take_slot(dev) {
+            Some(s) => got.push(s),
+            None => break,
+        }
+    }
+    let first = got.pop()?;
+    SPARE.with(|sp| sp.borrow_mut().extend(got));
+    Some(first)
+}
+
 /// A slot for a new entry: a given-back one, else the next, its heap made when it is the first of
 /// one. None when no heap can be made.
 fn take_slot(dev: &ID3D12Device) -> Option<u32> {
@@ -147,6 +186,7 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let now = PRESENTS.load(Relaxed);
     let _part = crate::part(211, "part the view cache (lookup, and the copy after)");
+    crate::soon(&ASKED_BY_KIND[(key.0 as usize).min(2)]);
     let used = |m: &Meta| {
         if m.used.load(Relaxed) != now {
             m.used.store(now, Relaxed);
@@ -165,26 +205,43 @@ fn view(dev: &ID3D12Device, key: Key, res: *mut c_void, counter: *mut c_void, de
         }
         NEAR.with(|n| n.borrow_mut().remove(&key));
     }
-    let mut g = CACHE[shard(&key)].lock().unwrap();
-    let map = g.get_or_insert_with(Default::default);
-    let slot = match map.get_mut(&key) {
-        Some(e) => {
+    let sh = &CACHE[shard(&key)];
+    let mut g = sh.lock().unwrap();
+    let found = g.get_or_insert_with(Default::default).get(&key).map(|e| e.slot);
+    let slot = match found {
+        Some(slot) => {
             crate::soon(&HITS);
-            used(meta(e.slot));
-            e.slot
+            used(meta(slot));
+            slot
         }
         None => {
-            // Made under the shard's lock: a second thread asking the same view waits for it
-            // rather than making it twice.
-            let Some(slot) = take_slot(dev) else {
-                drop(g);
+            // Made with no lock held, into a slot of the thread's own: the shard's lock held over
+            // the make (the view's home looked up, its descriptor made) was where the recording
+            // threads queued (run w-c2). Two threads making the same view at once each make it;
+            // the second to come back takes the first one's entry and keeps its own slot for later.
+            drop(g);
+            let Some(mine) = take_slot_near(dev) else {
                 return make(dest);
             };
-            make(handle(slot));
-            crate::soon(&MADE);
-            used(meta(slot));
-            map.insert(key, Entry { slot, _res: owned(res), _counter: owned(counter) });
-            slot
+            make(handle(mine));
+            g = sh.lock().unwrap();
+            let map = g.get_or_insert_with(Default::default);
+            match map.get(&key) {
+                Some(e) => {
+                    let slot = e.slot;
+                    SPARE.with(|sp| sp.borrow_mut().push(mine));
+                    crate::soon(&MADE_TWICE);
+                    used(meta(slot));
+                    slot
+                }
+                None => {
+                    crate::soon(&MADE);
+                    crate::soon(&MADE_BY_KIND[(key.0 as usize).min(2)]);
+                    used(meta(mine));
+                    map.insert(key, Entry { slot: mine, _res: owned(res), _counter: owned(counter) });
+                    mine
+                }
+            }
         }
     };
     // Its generation is the entry's while the shard's lock is held (a slot is let go under it).
