@@ -1242,6 +1242,16 @@ impl Card {
         r
     }
 
+    /// `size` bytes of `memory` from `offset` set to zero by the card itself, as `zero` does for a
+    /// whole allocation (a proving switch's: the memory a new picture is placed in).
+    pub fn zero_range(&self, memory: vk::DeviceMemory, offset: u64, size: u64) -> Res<()> {
+        let (over, _) = self.buffer(size, Import::No)?;
+        let d = &self.device;
+        let r = said("a buffer's place in memory", unsafe { d.bind_buffer_memory(over, memory, offset) }).and_then(|()| self.run(|list| unsafe { d.cmd_fill_buffer(list, over, 0, vk::WHOLE_SIZE, 0) }));
+        unsafe { self.destroy_buffer(over) };
+        r
+    }
+
     /// A buffer of `buffer`'s (or `sparse_buffer`'s) destroyed, and counted gone (`census`).
     ///
     /// # Safety
@@ -1420,6 +1430,30 @@ impl Card {
         let _held = self.queue_lock();
         let batches = if lists.is_empty() && waits.is_empty() && signals.is_empty() { &batches[..0] } else { &batches[..] };
         said("submit", unsafe { self.device.queue_submit(self.queue, batches, fence) })
+    }
+
+    /// One batch with both kinds of semaphore: it waits for the binary ones of `wait` (at their
+    /// stages) and for each timeline one of `waits` to reach its value (every stage), then
+    /// signals the binary ones of `signal` and raises each of `signals` to its value; `fence`
+    /// (null: none) after it. A binary semaphore's value in the list is ignored (0).
+    pub fn submit_both(&self, lists: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], waits: &[(vk::Semaphore, u64)], signals: &[(vk::Semaphore, u64)], fence: vk::Fence) -> Res<()> {
+        let (mut ws, mut stages): (Vec<_>, Vec<_>) = wait.iter().copied().unzip();
+        let mut wv = vec![0u64; ws.len()];
+        for &(s, v) in waits {
+            ws.push(s);
+            stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
+            wv.push(v);
+        }
+        let mut ss = signal.to_vec();
+        let mut sv = vec![0u64; ss.len()];
+        for &(s, v) in signals {
+            ss.push(s);
+            sv.push(v);
+        }
+        let mut values = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
+        let batch = vk::SubmitInfo::default().command_buffers(lists).wait_semaphores(&ws).wait_dst_stage_mask(&stages).signal_semaphores(&ss).push_next(&mut values);
+        let _held = self.queue_lock();
+        said("submit", unsafe { self.device.queue_submit(self.queue, &[batch], fence) })
     }
 
     /// A timeline semaphore at `initial` (a Direct3D fence's card side).

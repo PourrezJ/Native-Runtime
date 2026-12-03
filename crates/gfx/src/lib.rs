@@ -5980,11 +5980,16 @@ unsafe extern "win64" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipel
     let _ours = crate::ours_at(58, "list_reset");
     host::timeline::mark("reset", this as u64, alloc as u64);
     host::frames::issuing();
+    let t = part(230, "part list reset: states, truth, writers");
     states::reset(this);
     views::truth::reset(this as usize);
     writers::reset(&sched::parts(this).iter().map(|p| p.list).collect::<Vec<_>>());
+    drop(t);
     // A new recording: the last one's PC lists to the pool; nothing waits for the card (sched.rs).
+    let t = part(231, "part list reset: sched (PC lists to the pool, a pooled one taken)");
     unsafe { sched::reset(this, alloc) };
+    drop(t);
+    let t = part(232, "part list reset: holds, draw state, uploads, engine state");
     not_holding(this);
     // A reset with a pipeline: the PC list references it from here.
     if !real_of(pipeline).is_null() {
@@ -6024,11 +6029,15 @@ unsafe extern "win64" fn list_reset(this: *mut c_void, alloc: *mut c_void, pipel
     for (_, s) in std::mem::take(&mut *p.stamp_pages.lock().unwrap()) {
         s.put();
     }
+    drop(t);
+    let t = part(233, "part list reset: the device's Reset");
     let hr = unsafe {
         let (v, r) = pc::<List>(this);
         layouts::begin(real_of(this));
         (v.Reset)(r, real_of(alloc), real_of(pipeline))
     };
+    drop(t);
+    let _t = part(234, "part list reset: heaps set, passes");
     if hr.is_ok() {
         set_heaps(this);
         passes::opened(this); // lane I2

@@ -114,6 +114,7 @@ mod crumbs;
 mod descriptors;
 mod features;
 mod formats;
+mod hud;
 mod object;
 mod pipelines;
 pub mod os_windows;

@@ -455,13 +455,19 @@ impl Engine {
         self.submit_any(lists, wait, signal, &[], &[], fence)
     }
 
+    /// `submit` that also waits for timeline semaphores at their values (a present's copy behind
+    /// the queue's waits on the card).
+    pub(crate) fn submit_after(&self, lists: &[raw::CommandBuffer], wait: &[(raw::Semaphore, raw::PipelineStageFlags)], signal: &[raw::Semaphore], after: &[(raw::Semaphore, u64)], fence: raw::Fence) {
+        self.submit_any(lists, wait, signal, after, &[], fence)
+    }
+
     /// `submit` waiting for timeline semaphores at their values (every stage) and raising
     /// others to theirs (a queue's Waits and Signals on fences, `Fence::card_wait`).
     pub(crate) fn submit_timeline(&self, lists: &[raw::CommandBuffer], waits: &[(raw::Semaphore, u64)], signals: &[(raw::Semaphore, u64)], fence: raw::Fence) {
         self.submit_any(lists, &[], &[], waits, signals, fence)
     }
 
-    /// One of `submit` (binary semaphores) and `submit_timeline` (timeline ones): not both.
+    /// `submit` (binary semaphores), `submit_timeline` (timeline ones), or both kinds in one batch.
     fn submit_any(&self, lists: &[raw::CommandBuffer], wait: &[(raw::Semaphore, raw::PipelineStageFlags)], signal: &[raw::Semaphore], tw: &[(raw::Semaphore, u64)], ts: &[(raw::Semaphore, u64)], fence: raw::Fence) {
         // The hooks (`before_submission`) and this submission as one step.
         let hooks = *HOOKS.read().unwrap_or_else(|e| e.into_inner());
@@ -480,7 +486,13 @@ impl Engine {
         let mut firsts = locked(&self.firsts);
         if firsts.is_empty() {
             drop(firsts);
-            let r = if timeline { self.card.submit_timeline(lists, tw, ts, fence) } else { self.card.submit(lists, wait, signal, fence) };
+            let r = if timeline && (!wait.is_empty() || !signal.is_empty()) {
+                self.card.submit_both(lists, wait, signal, tw, ts, fence)
+            } else if timeline {
+                self.card.submit_timeline(lists, tw, ts, fence)
+            } else {
+                self.card.submit(lists, wait, signal, fence)
+            };
             if let Err(e) = r {
                 self.lost(e);
             }
@@ -799,6 +811,8 @@ enum Op {
     Signal(ID3D12Fence, u64),
     Wait(ID3D12Fence, u64),
     Call(Box<dyn FnOnce() + Send>),
+    /// A present (`Queue::call_shown`): given the card's waits the queue carries.
+    Shown(Box<dyn FnOnce(&[(raw::Semaphore, u64)]) + Send>),
 }
 
 /// What one submission takes of a queue's calls (`batch`).
@@ -898,6 +912,20 @@ impl Queue {
                             f();
                             host::timeline::mark("fq:call>", 0, 0);
                         }
+                        // A present, in the queue's order: after the card's waits before it are
+                        // met, on this thread (its copy cannot carry them to the card: the
+                        // driver's present may wait for the copy while it holds the card's
+                        // queue, and what the copy waited for could then never be submitted).
+                        Op::Shown(f) => {
+                            host::timeline::mark("fq:call<", waits.len() as u64, 1);
+                            for (fence, _, v) in waits.drain(..) {
+                                fence.fence().wait(v, &stopping);
+                            }
+                            host::timeline::mark("fq:drained", 0, 1);
+                            let on_card: Vec<(raw::Semaphore, u64)> = Vec::new();
+                            f(&on_card);
+                            host::timeline::mark("fq:call>", 0, 1);
+                        }
                     }
                 }
             })
@@ -951,6 +979,21 @@ impl Queue {
     /// `f` run on the queue's thread after its earlier calls; not waited for.
     pub(crate) fn later(&self, f: impl FnOnce() + Send + 'static) {
         self.send(Op::Call(Box::new(f)));
+    }
+
+    /// A present: `f` run on the queue's thread after its earlier calls with the card's waits
+    /// the queue carries then (what its own submission must wait for), and waited for: its answer.
+    pub(crate) fn call_shown<R: Send + 'static>(&self, f: impl FnOnce(&[(raw::Semaphore, u64)]) -> R + Send + 'static) -> Option<R> {
+        let (tx, rx) = channel();
+        self.send(Op::Shown(Box::new(move |waits| {
+            let _ = tx.send(f(waits));
+        })));
+        rx.recv().ok()
+    }
+
+    /// A present not waited for: `f` run on the queue's thread after its earlier calls.
+    pub(crate) fn later_shown(&self, f: impl FnOnce(&[(raw::Semaphore, u64)]) + Send + 'static) {
+        self.send(Op::Shown(Box::new(f)));
     }
 
     /// `f` run on the queue's thread after its earlier calls, and waited for: its answer.

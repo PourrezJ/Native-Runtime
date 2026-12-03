@@ -651,19 +651,29 @@ struct Write {
 /// Writes a thread makes at once, in one call (`batched`).
 const BATCH: usize = 256;
 
-/// One thread's slot writes not yet made, under a lock of its own: its thread adds to it, and
-/// whoever must see every write made (a flush) or none naming what goes (`unhold`) takes it.
-type Batch = Mutex<Vec<Write>>;
+/// One thread's slot writes not yet made, under a lock of its own (`writes`): its thread adds to
+/// it, and whoever must see every write made (a flush) or none naming what goes (`unhold`) takes
+/// it. A flush by another thread takes the writes out under that lock and makes them under
+/// `applying` only, so the thread goes on adding meanwhile (a flush at each submission held each
+/// recording thread's batch while it made the writes: run w-c4). Whoever waits for every write
+/// taken before its look (`each_batch`) takes `applying` after `writes`, as a flush does.
+struct Batch {
+    writes: Mutex<Vec<Write>>,
+    applying: Mutex<()>,
+}
 
 /// Every thread's batch.
 static BATCHES: Mutex<Vec<Arc<Batch>>> = Mutex::new(Vec::new());
 
 thread_local! {
     static BATCH_OF_THREAD: Arc<Batch> = {
-        let b: Arc<Batch> = Arc::new(Mutex::new(Vec::with_capacity(BATCH)));
+        let b: Arc<Batch> = Arc::new(Batch { writes: Mutex::new(Vec::with_capacity(BATCH)), applying: Mutex::new(()) });
         BATCHES.lock().unwrap_or_else(|e| e.into_inner()).push(b.clone());
         b
     };
+    /// The batch whose taken writes this thread is making now (`flush_batches`; null: none): a
+    /// look from inside that (`each_batch`) does not wait for itself.
+    static APPLYING: std::cell::Cell<*const Batch> = const { std::cell::Cell::new(std::ptr::null()) };
 }
 
 /// The writes of `ws` made, by set (in their order; a batch is mostly one set's).
@@ -698,7 +708,7 @@ fn batched(w: Write) {
         // SAFETY: `in_batch` holds the lock of this thread's batch and gave its vector.
         return add(unsafe { &mut *held });
     }
-    BATCH_OF_THREAD.with(|b| add(&mut b.lock().unwrap_or_else(|e| e.into_inner())))
+    BATCH_OF_THREAD.with(|b| add(&mut b.writes.lock().unwrap_or_else(|e| e.into_inner())))
 }
 
 /// `f` with the calling thread's batch locked: what it checks and what it writes (`batched`
@@ -709,7 +719,7 @@ pub(crate) fn in_batch<R>(f: impl FnOnce() -> R) -> R {
         return f();
     }
     BATCH_OF_THREAD.with(|b| {
-        let mut g = b.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = b.writes.lock().unwrap_or_else(|e| e.into_inner());
         BATCH_HELD.with(|h| h.set(&mut *g as *mut Vec<Write>));
         struct Reset;
         impl Drop for Reset {
@@ -723,30 +733,64 @@ pub(crate) fn in_batch<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// `f` on every thread's batch, each under its lock; the calling thread's without it where
-/// `in_batch` holds it already (a resource let go inside may make its views go: `unhold`).
+/// `in_batch` holds it already (a resource let go inside may make its views go: `unhold`). After
+/// each, the writes a flush took out of it before are made (`applying` waited for), so on return
+/// every write added before the look is made or was seen by `f`.
 fn each_batch(mut f: impl FnMut(&mut Vec<Write>)) {
+    let all: Vec<Arc<Batch>> = BATCHES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let held = BATCH_HELD.with(|h| h.get());
+    let mine = if held.is_null() { None } else { BATCH_OF_THREAD.try_with(|b| Arc::as_ptr(b)).ok() };
+    let applying = APPLYING.with(|a| a.get());
+    for b in all {
+        if Some(Arc::as_ptr(&b)) == mine {
+            // SAFETY: this thread holds its batch's lock (`in_batch`) and gave its vector.
+            f(unsafe { &mut *held });
+        } else {
+            f(&mut b.writes.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        if Arc::as_ptr(&b) != applying {
+            drop(b.applying.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+}
+
+/// Every thread's batch made now: on return every write added to any batch before the call is
+/// made (by this thread, or by the one that took it out first, waited for).
+pub(crate) fn flush_batches() {
     let all: Vec<Arc<Batch>> = BATCHES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let held = BATCH_HELD.with(|h| h.get());
     let mine = if held.is_null() { None } else { BATCH_OF_THREAD.try_with(|b| Arc::as_ptr(b)).ok() };
     for b in all {
         if Some(Arc::as_ptr(&b)) == mine {
             // SAFETY: this thread holds its batch's lock (`in_batch`) and gave its vector.
-            f(unsafe { &mut *held });
-        } else {
-            f(&mut b.lock().unwrap_or_else(|e| e.into_inner()));
+            let v = unsafe { &mut *held };
+            if !v.is_empty() {
+                apply_writes(v);
+                v.clear();
+            }
+            continue;
         }
+        if Arc::as_ptr(&b) == APPLYING.with(|a| a.get()) {
+            continue;
+        }
+        let mut w = b.writes.lock().unwrap_or_else(|e| e.into_inner());
+        // After any other flush's making of what it took out of this batch (it holds `applying`).
+        let a = b.applying.lock().unwrap_or_else(|e| e.into_inner());
+        if w.is_empty() {
+            continue;
+        }
+        let taken = std::mem::replace(&mut *w, Vec::with_capacity(BATCH));
+        drop(w);
+        FLUSHED_APART.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        APPLYING.with(|c| c.set(Arc::as_ptr(&b)));
+        apply_writes(&taken);
+        APPLYING.with(|c| c.set(std::ptr::null()));
+        drop(a);
     }
 }
 
-/// Every thread's batch made now.
-pub(crate) fn flush_batches() {
-    each_batch(|b| {
-        if !b.is_empty() {
-            apply_writes(b);
-            b.clear();
-        }
-    });
-}
+/// Batches a flush took out and made apart from their thread's lock (`flush_batches`).
+pub(crate) static FLUSHED_APART: AtomicU64 = AtomicU64::new(0);
 
 /// A slot write held until the card's address map holds its resource's range
 /// (`HeapSet::write_after`): the set (its address; a set going takes its writes out first), the
@@ -1938,7 +1982,7 @@ mod tests {
         // A set going: its writes leave every batch.
         assert!(set.write_made(4, buf, WRITTEN_MADE));
         drop(set);
-        assert!(BATCHES.lock().unwrap().iter().all(|b| b.lock().unwrap().iter().all(|w| w.set != addr)), "no batch names a set that went");
+        assert!(BATCHES.lock().unwrap().iter().all(|b| b.writes.lock().unwrap().iter().all(|w| w.set != addr)), "no batch names a set that went");
         flush_batches();
         unsafe {
             card.device.destroy_buffer(buffer, None);

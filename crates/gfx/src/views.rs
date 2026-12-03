@@ -1672,6 +1672,7 @@ pub(crate) fn remainder(game: usize) -> u32 {
 }
 
 static RECORDS: host::Counter = host::Counter::new("gfx: inlined descriptor copies (the game's six sites)");
+static RECORDS_SAME: host::Counter = host::Counter::new("gfx: inlined descriptor copies whose destination held the source's 32 bytes already");
 
 // exe: X-241
 /// The patch at each of the game's six inlined copies: `VMOVUPS ymm0,[src]; VMOVUPS [off+base],ymm0`
@@ -1683,6 +1684,10 @@ static RECORDS: host::Counter = host::Counter::new("gfx: inlined descriptor copi
 pub(crate) unsafe extern "win64" fn copy_record(src: usize, off: usize, base: usize, _: usize) {
     let dst = base + off;
     crate::soon(&RECORDS);
+    // (Diag counter: how many copies find the destination holding the source's bytes already.)
+    if unsafe { std::ptr::read_unaligned(src as *const [u64; 4]) == std::ptr::read_unaligned(dst as *const [u64; 4]) } {
+        crate::soon(&RECORDS_SAME);
+    }
     unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, RECORD) };
     unsafe { copy_descriptor(dst, src) };
 }

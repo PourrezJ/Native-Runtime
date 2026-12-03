@@ -317,6 +317,35 @@ fn placed_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("ONYX_PLACED_CHECK").as_deref() == Ok("1"))
 }
+/// Proving switch `ONYX_ZERO_TARGETS=1`: the memory under a new texture the card writes (a
+/// target, a depth texture, one with unordered access) is set to zero where it is placed. A heap
+/// is zero when made, but a texture placed where another lay starts with that one's bytes; this
+/// asks whether pictures that differ from launch to launch (a character's clothes red or
+/// stained) come from such bytes read before the game writes them. The fill is run and waited
+/// for at each placing: a cost no run should keep. Off unless set.
+fn zero_new_target(memory: &HeapMemory, offset: u64, size: u64, desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) {
+    use crate::Win32::Graphics::Direct3D12::*;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !*ON.get_or_init(|| std::env::var("ONYX_ZERO_TARGETS").as_deref() == Ok("1")) {
+        return;
+    }
+    if (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)).0 == 0 {
+        return;
+    }
+    match memory.card.zero_range(memory.memory, offset, size) {
+        Ok(()) => {
+            let n = DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let b = BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size;
+            if n.is_power_of_two() {
+                eprintln!("facade: zero targets: {n} new card-written textures' memory set to zero so far ({} MB)", b >> 20);
+            }
+        }
+        Err(e) => eprintln!("facade: zero targets: a {size:#x}-byte fill at {offset:#x} refused: {e}"),
+    }
+}
+
 fn placed_check(memory: &HeapMemory, offset: u64, size: u64, image: raw::Image, desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) {
     use raw::Handle;
     if !placed_on() {
@@ -1025,6 +1054,7 @@ impl Texture {
             return Err(e);
         }
         placed_check(memory, offset, needs.size, image, desc);
+        zero_new_target(memory, offset, needs.size, desc);
         Ok(Texture { card: card.clone(), memory: Some(memory.clone()), sparse: None, image, format, aspects: crate::formats::aspects(format), desc: crate::formats::resolved(desc), started: std::sync::atomic::AtomicU64::new(0), mutable, r64, made: memory.made })
     }
 

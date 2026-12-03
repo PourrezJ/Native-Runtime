@@ -201,16 +201,21 @@ fn give_back(list: usize) {
     POOL.lock().unwrap().push((ty, list));
 }
 
+/// A closed PC list of type `ty` from the pool whose last run ended, as it is (not reset).
+fn pooled(ty: D3D12_COMMAND_LIST_TYPE) -> Option<usize> {
+    let _t = crate::part(235, "part sched: a pooled PC list found (the pool looked through)");
+    let mut pool = POOL.lock().unwrap();
+    pool.iter().position(|&(t, l)| t == ty.0 && done(l)).map(|i| pool.swap_remove(i).1)
+}
+
 /// A PC list of type `ty` recording on `alloc` with `pipeline`: a pooled one whose last run
 /// ended, or a new one.
 fn recording(ty: D3D12_COMMAND_LIST_TYPE, alloc: usize, pipeline: *mut c_void) -> Option<usize> {
     let alloc = alloc as *mut c_void;
     let a = unsafe { ID3D12CommandAllocator::from_raw_borrowed(&alloc) }?;
     let p = unsafe { ID3D12PipelineState::from_raw_borrowed(&pipeline) };
-    let pooled = {
-        let mut pool = POOL.lock().unwrap();
-        pool.iter().position(|&(t, l)| t == ty.0 && done(l)).map(|i| pool.swap_remove(i).1)
-    };
+    let pooled = pooled(ty);
+    let _t = crate::part(236, "part sched: the pooled or new PC list reset or made");
     if let Some(l) = pooled {
         let raw = l as *mut c_void;
         let list = unsafe { List::from_raw_borrowed(&raw) }.unwrap();
@@ -257,10 +262,15 @@ pub(crate) unsafe fn reset(l: *mut c_void, alloc: *mut c_void) {
     if now != 0 && !done(now) {
         let raw = now as *mut c_void;
         let ty = unsafe { List::from_raw_borrowed(&raw).unwrap().GetType() };
-        // A closed PC list for the game's reset: a pooled one, or a new one closed at once.
-        let other = recording(ty, s.alloc, std::ptr::null_mut()).filter(|&x| {
-            let raw = x as *mut c_void;
-            unsafe { List::from_raw_borrowed(&raw).unwrap().Close() }.is_ok()
+        // A closed PC list for the game's reset, which follows at once (`list_reset`): a pooled
+        // one as it is (closed, its last run ended: the game's Reset takes it), or a new one
+        // closed at once. (A pooled one was reset and closed here first, and then reset again by
+        // the game's Reset: two of the device's resets a swap, about 20 us each, run c5-cc.)
+        let other = pooled(ty).or_else(|| {
+            recording(ty, s.alloc, std::ptr::null_mut()).filter(|&x| {
+                let raw = x as *mut c_void;
+                unsafe { List::from_raw_borrowed(&raw).unwrap().Close() }.is_ok()
+            })
         });
         if let Some(x) = other {
             set_real(l, x);
