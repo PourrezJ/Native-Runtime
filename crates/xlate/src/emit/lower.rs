@@ -31,6 +31,9 @@ mod rayquery;
 /// `ONYX_RT_AFTERHIT`: reads of the hit after a walk from the ray query (translator lane).
 #[path = "afterhit_lower.rs"]
 mod afterhit_lower;
+/// Lane arrays: VGPRs read or written by lane number where not every lane runs, kept in LDS.
+#[path = "lane_mirror.rs"]
+pub(super) mod lane_mirror;
 
 // ported from DexNom/VIctory 5f4c3df4 (GPL-3.0-or-later)
 #[path = "packed_mask.rs"]
@@ -458,6 +461,8 @@ struct Lower<'a> {
     half: usize,
     other: Option<Box<Half>>,
     cur_inst: usize,
+    /// The lane arrays' copy in LDS ([`lane_mirror`]).
+    mirror: Option<lane_mirror::Mirror>,
 }
 
 /// What [`Lower`] holds per console lane: with two console lanes per host lane (`tpl`) one of
@@ -2966,6 +2971,7 @@ impl<'a> Lower<'a> {
             tpl,
             half: 0,
             cur_inst: 0,
+            mirror: None,
         }
     }
 
@@ -3897,10 +3903,12 @@ impl<'a> Lower<'a> {
             }
         }
         self.find_sections();
+        self.lane_arrays();
         self.inputs()?;
         if self.tpl.is_some() {
             self.in_half(1, |l| l.inputs())?;
         }
+        self.mirror_entry();
         if self.s.pixel && self.s.mesh.is_none() && super::shader::quad_mask() {
             self.quad_mask_prologue().map_err(|w| unsupported(0, w))?;
         }
@@ -3970,6 +3978,7 @@ impl<'a> Lower<'a> {
             while self.tpl.is_none() && i < p.blocks[b].insts.len() {
                 let n0 = self.s.m.inst_count();
                 self.inst(b, i)?;
+                self.mirror_writes(b, i);
                 cost(p.blocks[b].insts[i].name(), self.s.m.inst_count() - n0);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
@@ -11453,6 +11462,15 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_readlane_b32" => {
+                // A lane array: the lane's dword in LDS, whether that lane runs or not.
+                if let Some(&Operand::Vector { reg, .. }) = v.src.first()
+                    && let Some(k) = self.mirrored(reg)
+                {
+                    self.cross_lane(false)?;
+                    let lane = s(self, 1)?;
+                    let r = self.mirror_lane_read(reg, k, lane)?;
+                    return int(self, r);
+                }
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
@@ -11531,7 +11549,14 @@ impl<'a> Lower<'a> {
                 };
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
-                int(self, r)
+                // A lane array (`lane_mirror`): the lane's dword in LDS too, for lanes that do
+                // not run here.
+                if let Some(k) = self.mirrored(reg) {
+                    self.mirror_lane_write(k, lane, a);
+                }
+                // The named lane takes it whatever EXEC holds (RDNA ISA guide 12.12): a lane
+                // EXEC leaves out within the block (a guard, a branch taken wave-wide) too.
+                self.write_i(inst, r, None)
             }
             "v_readfirstlane_b32"
                 if inst

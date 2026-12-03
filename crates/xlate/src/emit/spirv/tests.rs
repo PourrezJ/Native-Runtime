@@ -1933,3 +1933,100 @@ fn a_sample_with_a_level_clamp_and_a_64_bit_texture_atomic_convert_and_validate(
         assert!(lines.iter().all(|l| seen.insert(*l)), "a decoration twice: {lines:?}");
     }
 }
+
+/// A console compute program of one wave of 32 that keeps values in the lanes of v1 (`lane_mirror`):
+/// every lane sets v1 = its id + 40, then lane 4 alone (`v_cmpx`) writes 37 into lane 6 of v1,
+/// reads lane 6 and lane 9 back and stores them at dwords 4 and 36 of the table's UAV. The
+/// console gives 37 and 49 whatever EXEC holds (RDNA ISA guide 12.12).
+pub(super) fn lane_array_compute(wave64: bool) -> NativeProgram {
+    let writelane = |n: u32, x: u32, lane: u32| [0xD761_0000 | n, (128 + lane) << 9 | x];
+    let readlane = |x: u32, n: u32, lane: u32| [0xD760_0000 | x, (128 + lane) << 9 | (256 + n)];
+    let mut words = vec![sop1("s_mov_b32", 5, int(0))];
+    // s_load_dwordx4 s[12:15], s[4:5], 0x0 (the UAV's descriptor from the table in s4)
+    words.extend([0xF408_0302, 0xFA00_0000]);
+    words.extend([
+        vop2("v_lshlrev_b32", 2, int(2), 0),   // v2 = thread id * 4
+        vop2("v_add_nc_u32", 1, int(40), 0),   // v1 = thread id + 40
+        vopc("v_cmpx_eq_u32", int(4), 0),      // EXEC = lane 4
+        sopp("s_cbranch_execz", 13),
+        sop1("s_mov_b32", 1, int(37)),         // s1 = 37
+    ]);
+    words.extend(writelane(1, 1, 6)); // v_writelane_b32 v1, s1, 6
+    words.extend(readlane(2, 1, 6)); // v_readlane_b32 s2, v1, 6
+    words.extend(readlane(3, 1, 9)); // v_readlane_b32 s3, v1, 9
+    words.extend([
+        vop1("v_mov_b32", 3, 2), // v3 = s2
+        vop1("v_mov_b32", 4, 3), // v4 = s3
+        // buffer_store_dword v3, v2, s[12:15], 0 offen
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | (12 >> 2) << 16 | 3 << 8 | 2,
+        // buffer_store_dword v4, v2, s[12:15], 0 offen offset:128
+        0x38 << 26 | 0x1C << 18 | 1 << 12 | 128,
+        0x80 << 24 | (12 >> 2) << 16 | 4 << 8 | 2,
+        endpgm(),
+    ]);
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs: 8,
+        layout: vec![
+            crate::RootParam { root: crate::RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            crate::RootParam { root: crate::RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![crate::UsedResource { kind: crate::ResourceType::Uav, root: crate::RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 4, dwords: 4, user_data: 4, slot: 1 }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [if wave64 { 64 } else { 32 }, 1, 1] }),
+        code: bytes_of(&words),
+    }
+}
+
+/// A lane array (`lane_mirror`): v1, read and written by lane number where only lane 4 runs, is
+/// kept in LDS past the program's own (one row of 32 dwords for the one wave), no lane read of it
+/// is a shuffle any more, and the module validates.
+#[test]
+fn a_lane_array_read_where_not_every_lane_runs_is_kept_in_lds() {
+    let _ = super::super::take_lane_census();
+    let (_, spirv) = through_engine(&lane_array_compute(false), &[], &[]);
+    let census = super::super::take_lane_census().expect("the lowering's census");
+    assert_eq!((census.stage.as_str(), census.regs.as_slice(), census.refused), ("Cs", &[1u8][..], None));
+    let w = spirv.unwrap_or_else(|e| panic!("{e}"));
+    validated("lane array program", &w);
+    if let Some(text) = disassembly(&w) {
+        assert!(text.contains("OpName") && text.contains("\"lds\"") && text.contains("OpMemoryBarrier"), "the lane array's LDS and its fence: {text}");
+        assert!(!text.contains("OpGroupNonUniformShuffle "), "a lane read left as a shuffle: {text}");
+    }
+}
+
+/// A program with no lane read where not every lane runs gets no lane array: the census says
+/// none and its LDS is not grown.
+#[test]
+fn a_program_without_lane_reads_gets_no_lane_array() {
+    let _ = super::super::take_lane_census();
+    let (_, spirv) = through_engine(&looping_compute(), &[], &[]);
+    let census = super::super::take_lane_census().expect("the lowering's census");
+    assert!(census.regs.is_empty() && census.refused.is_none(), "{census:?}");
+    let w = spirv.unwrap_or_else(|e| panic!("{e}"));
+    if let Some(text) = disassembly(&w) {
+        assert!(!text.contains("Workgroup"), "LDS in a program that has none: {text}");
+    }
+}
+
+/// A lane array in a program that also indexes VGPRs through M0 (`v_movrels_b32`), whose writes
+/// the copy cannot follow: refused by name in the census, the translation what it was (a lane
+/// read of v1 still a shuffle).
+#[test]
+fn a_lane_array_with_vgprs_indexed_through_m0_is_refused_by_name() {
+    let mut native = lane_array_compute(false);
+    let mut words: Vec<u32> = native.code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    // s_mov_b32 m0, 0; v_movrels_b32 v5, v0 (before the rest)
+    words.splice(0..0, [sop1("s_mov_b32", 124, int(0)), vop1("v_movrels_b32", 5, vr(0))]);
+    native.code = bytes_of(&words);
+    let _ = super::super::take_lane_census();
+    let (_, spirv) = through_engine(&native, &[], &[]);
+    let census = super::super::take_lane_census().expect("the lowering's census");
+    assert_eq!((census.regs.as_slice(), census.refused), (&[1u8][..], Some("a lane array with VGPRs indexed through M0")), "{census:?}");
+    let w = spirv.unwrap_or_else(|e| panic!("{e}"));
+    validated("lane array program with M0 indexing", &w);
+    if let Some(text) = disassembly(&w) {
+        assert!(text.contains("OpGroupNonUniformShuffle "), "{text}");
+    }
+}

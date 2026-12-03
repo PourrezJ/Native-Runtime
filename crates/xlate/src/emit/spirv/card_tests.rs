@@ -432,6 +432,40 @@ fn a_console_compute_loop_runs_on_the_card() {
     }
 }
 
+/// A lane array on the card (`lane_mirror`): lane 4 alone writes 37 into lane 6 of v1 and reads
+/// lanes 6 and 9 back. The console gives 37 and 49 (lane 9's id + 40) whatever EXEC holds; a
+/// lane read of a lane that does not run is undefined on the host, which on RADV gave what that
+/// lane's register last held. It needs a card whose waves hold the console's 32 lanes (the
+/// translation's `onyx wave 32`; llvmpipe's are 8 lanes, so the group is four host waves there
+/// and a lane's write is not in the reader's wave): run on the card,
+/// `ONYX_VK_CARD=6950 cargo test -p xlate --offline --lib a_lane_written -- --ignored`.
+#[test]
+#[ignore = "needs a card with waves of at least 32 lanes (ONYX_VK_CARD)"]
+fn a_lane_written_and_read_by_number_where_one_lane_runs_reads_what_was_written() {
+    let Some(g) = card() else { return };
+    let (h, spirv) = through_engine(&t::lane_array_compute(false), &[], &[]);
+    let w = spirv.unwrap();
+    for _ in 0..8 {
+        let slot = 5u32;
+        let mut user = vec![0u32; (h.user_data_dwords().max(4) as usize).next_multiple_of(4)];
+        for u in &h.user_data {
+            if u.root == crate::RootType::Table {
+                user[u.index as usize] = slot * 32;
+            }
+        }
+        let (ub, dst) = (g.buffer(&user), g.buffer(&[0xDEAD_BEEFu32; 64]));
+        dispatch(&g, &w, |s| {
+            s.buffer(&g, super::set::FIXED, super::binding::USER_DATA, 0, &ub);
+            s.buffer(&g, super::set::VIEWS, super::binding::HEAP_RW_BUFFER, slot, &dst);
+        });
+        let out = g.read(&dst);
+        assert_eq!((out[4], out[36]), (37, 49), "lanes 6 and 9 read by lane 4 on {}", g.name);
+        assert!(out.iter().enumerate().all(|(i, &x)| i == 4 || i == 36 || x == 0xDEAD_BEEF), "only lane 4 stores: {out:x?}");
+        g.free(ub);
+        g.free(dst);
+    }
+}
+
 /// Draws a triangle over a `w` x `h` R32G32B32A32 picture with vertex program `vs` and pixel
 /// program `ps`; the pixels (four floats each, as bits), rows top first. Uncovered pixels keep
 /// the clear's -1234.

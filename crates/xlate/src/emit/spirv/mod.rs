@@ -85,6 +85,8 @@ pub mod words;
 mod tests;
 #[cfg(all(test, not(windows)))]
 mod card_tests;
+#[cfg(all(test, not(windows)))]
+mod replay_tests;
 
 use super::shader::Shader;
 
