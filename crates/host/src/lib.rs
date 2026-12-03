@@ -108,15 +108,19 @@ impl Counter {
         let me = self as *const Counter as usize;
         let full = SOON_COUNTS.try_with(|s| {
             let mut s = s.borrow_mut();
-            let i = match s.0.iter().position(|e| e.0 == me) {
-                Some(i) => i,
-                None => {
-                    s.0.push((me, 0));
-                    s.0.len() - 1
+            // Direct-mapped by the counter's address: a cell another counter holds is added to
+            // that counter and taken (the counts a thread keeps were a search of a list at each
+            // count, on paths the recording threads take a million times a second: run w-base1).
+            let e = &mut s.0[soon_cell(me)];
+            if e.0 != me {
+                let (other, n) = std::mem::replace(e, (me, 0));
+                if n > 0 {
+                    // SAFETY: the addresses are of `&'static Counter`s.
+                    unsafe { &*(other as *const Counter) }.add(n);
                 }
-            };
-            s.0[i].1 += 1;
-            (s.0[i].1 >= SOON).then(|| std::mem::take(&mut s.0[i].1))
+            }
+            e.1 += 1;
+            (e.1 >= SOON).then(|| std::mem::take(&mut e.1))
         });
         match full {
             Ok(Some(n)) => {
@@ -132,9 +136,16 @@ impl Counter {
 
 /// Counts a thread adds to a counter at a time (`Counter::hit_soon`).
 const SOON: u64 = 64;
+/// Counters a thread keeps counts of at once (`SoonCounts`).
+const SOON_CELLS: usize = 64;
 
-/// A thread's counts not yet added (`Counter::hit_soon`): (counter's address, count).
-struct SoonCounts(Vec<(usize, u64)>);
+/// The cell of a thread's `SoonCounts` for the counter at `addr`.
+fn soon_cell(addr: usize) -> usize {
+    (addr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize >> (usize::BITS - SOON_CELLS.trailing_zeros())
+}
+
+/// A thread's counts not yet added (`Counter::hit_soon`): (counter's address, count) by cell.
+struct SoonCounts([(usize, u64); SOON_CELLS]);
 impl Drop for SoonCounts {
     fn drop(&mut self) {
         for &(c, n) in &self.0 {
@@ -146,7 +157,7 @@ impl Drop for SoonCounts {
     }
 }
 thread_local! {
-    static SOON_COUNTS: std::cell::RefCell<SoonCounts> = const { std::cell::RefCell::new(SoonCounts(Vec::new())) };
+    static SOON_COUNTS: std::cell::RefCell<SoonCounts> = const { std::cell::RefCell::new(SoonCounts([(0, 0); SOON_CELLS])) };
 }
 
 /// Every counter that has fired, with its count.
@@ -331,6 +342,27 @@ pub fn run(tables: &[Exports]) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soon_counts_all_arrive_when_the_thread_ends() {
+        // More counters than a thread keeps cells for: some share a cell and push each other out.
+        static CS: [Counter; 100] = [const { Counter::new("test: soon") }; 100];
+        std::thread::spawn(|| {
+            for round in 0..200u64 {
+                for (i, c) in CS.iter().enumerate() {
+                    if (round + i as u64) % 3 != 0 {
+                        c.hit_soon();
+                    }
+                }
+            }
+        })
+        .join()
+        .unwrap();
+        for (i, c) in CS.iter().enumerate() {
+            let want = (0..200u64).filter(|r| (r + i as u64) % 3 != 0).count() as u64;
+            assert_eq!(c.get(), want, "counter {i}");
+        }
+    }
 
     #[test]
     fn a_counter_shows_only_after_it_fires() {

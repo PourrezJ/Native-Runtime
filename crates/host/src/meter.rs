@@ -65,14 +65,26 @@ thread_local! {
 
 /// Time inside our own functions, counted when the guard drops: our layer's working time,
 /// without the waits inside it (`waiting`).
-pub struct Ours(Layer, Instant, u64);
+/// Sampled: of each thread's guards, one in `OURS_EVERY` (in turn) reads the clock, and its time
+/// counts `OURS_EVERY` times. The game's recording threads make well over a million of our calls
+/// a second, and two clock reads and a stripe's add on each were a twentieth of their busy time
+/// (run w-base1); the sum over a second of such calls is the same to within its noise.
+pub struct Ours(Layer, Option<(Instant, u64)>);
+pub const OURS_EVERY: u32 = 8;
+thread_local! {
+    static OURS_TURN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 pub fn ours(l: Layer) -> Ours {
-    Ours(l, Instant::now(), WAITED.get())
+    let turn = OURS_TURN.get();
+    OURS_TURN.set(turn.wrapping_add(1));
+    Ours(l, (turn % OURS_EVERY == 0).then(|| (Instant::now(), WAITED.get())))
 }
 impl Drop for Ours {
     fn drop(&mut self) {
-        let waited = WAITED.get() - self.2;
-        OURS[self.0 as usize].add((self.1.elapsed().as_nanos() as u64).saturating_sub(waited));
+        if let Some((t, w0)) = self.1 {
+            let waited = WAITED.get() - w0;
+            OURS[self.0 as usize].add((t.elapsed().as_nanos() as u64).saturating_sub(waited) * OURS_EVERY as u64);
+        }
     }
 }
 
@@ -596,6 +608,25 @@ mod tests {
         assert_eq!(pct(&mut v, 0.5), 2.0);
         let run = |a: f64, b: f64| [f(a, 0.0, 0.0); 4].into_iter().chain([f(b, 0.0, 0.0); 4]).collect::<Vec<_>>();
         assert!(settled(&run(33.0, 34.0)).2 && !settled(&run(33.0, 36.0)).2 && !settled(&[]).2);
+    }
+
+    #[test]
+    fn ours_is_sampled_one_guard_in_every_and_scaled() {
+        // On a thread of its own (its own turn and stripe), into a layer no other test uses.
+        std::thread::spawn(|| {
+            OURS[Layer::Rt as usize].swap_all();
+            for i in 0..OURS_EVERY * 4 {
+                let _o = ours(Layer::Rt);
+                if i % OURS_EVERY == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            let ms = OURS[Layer::Rt as usize].swap_all() as f64 / 1e6;
+            // Four timed guards of at least 2 ms, each counted OURS_EVERY times.
+            assert!(ms >= (4 * 2 * OURS_EVERY) as f64, "ours {ms} ms");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

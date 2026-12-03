@@ -4,7 +4,7 @@
 //! first_pipeline numbering), its stages' digests, the three counts, the first and last present
 //! it was used in (presents before the call).
 //!
-//! On in every build: a call costs one relaxed add, plus a relaxed store the first time and when
+//! On in every build: a call adds to its thread's own count (`Pending`), put into the table when
 //! the present moves on. The table is indexed by pipeline number, grown a chunk at a time.
 
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed}};
@@ -55,14 +55,79 @@ pub(crate) fn count(list: *mut std::ffi::c_void, what: Use) {
         PAST.hit();
         return;
     }
-    let r = &chunk(n / CHUNK)[n % CHUNK];
     let present = crate::present::PRESENTS.get();
-    if r.n[what as usize].fetch_add(1, Relaxed) == 0 && r.n.iter().map(|c| c.load(Relaxed)).sum::<u64>() == 1 {
-        r.first.store(present, Relaxed);
+    let kept = PENDING.try_with(|c| {
+        let mut c = c.borrow_mut();
+        if c.present != present {
+            c.flush();
+            c.present = present;
+        }
+        let e = &mut c.cells[n % CELLS];
+        if e.0 != n || e.1 == [0; 3] {
+            let old = std::mem::replace(e, (n, [0; 3]));
+            add(old.0, old.1, present);
+        }
+        e.1[what as usize] += 1;
+    });
+    if kept.is_err() {
+        // The thread is ending: straight into the table.
+        let mut k = [0; 3];
+        k[what as usize] = 1;
+        add(n, k, present);
     }
-    if r.last.load(Relaxed) != present {
-        r.last.store(present, Relaxed);
+}
+
+/// Counts of pipeline `n` made in present `present`, into its row.
+fn add(n: usize, k: [u64; 3], present: u64) {
+    if k == [0; 3] {
+        return;
     }
+    let r = &chunk(n / CHUNK)[n % CHUNK];
+    for (c, v) in r.n.iter().zip(k) {
+        if v != 0 {
+            c.fetch_add(v, Relaxed);
+        }
+    }
+    // The earliest and latest presents any thread's counts were made in (`first` holds the
+    // present + 1: 0 is none yet).
+    let f = present + 1;
+    let cur = r.first.load(Relaxed);
+    if cur == 0 || cur > f {
+        let _ = r.first.fetch_update(Relaxed, Relaxed, |c| (c == 0 || c > f).then_some(f));
+    }
+    if r.last.load(Relaxed) < present {
+        r.last.fetch_max(present, Relaxed);
+    }
+}
+
+/// Pipelines a thread keeps counts of before it adds them to the table (direct-mapped by number).
+const CELLS: usize = 64;
+
+/// A thread's counts not yet in the table, all of one present: each list call added a count to its
+/// pipeline's row, a line the recording threads took from each other at each draw and dispatch
+/// of a pipeline they all use (run w-base1). Added when the present moves on, when its cell is
+/// taken by another pipeline, and when the thread ends; the table (and the file written at exit)
+/// may lack a running thread's counts of the last present.
+struct Pending {
+    present: u64,
+    cells: [(usize, [u64; 3]); CELLS],
+}
+impl Pending {
+    fn flush(&mut self) {
+        let present = self.present;
+        for e in self.cells.iter_mut() {
+            let (n, k) = std::mem::replace(e, (0, [0; 3]));
+            add(n, k, present);
+        }
+    }
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+thread_local! {
+    static PENDING: std::cell::RefCell<Pending> = const { std::cell::RefCell::new(Pending { present: 0, cells: [(0, [0; 3]); CELLS] }) };
 }
 
 /// Pipeline `n` was made with these stages (programs.rs, as it describes it).
@@ -93,7 +158,7 @@ fn text() -> String {
             }
             let n = c * CHUNK + i;
             let st = stages.get(n).and_then(|s| s.as_deref()).unwrap_or(if n == 0 { "(none bound)" } else { "-" });
-            t += &format!("{n}\t{st}\t{}\t{}\t{}\t{}\t{}\n", k[0], k[1], k[2], r.first.load(Relaxed), r.last.load(Relaxed));
+            t += &format!("{n}\t{st}\t{}\t{}\t{}\t{}\t{}\n", k[0], k[1], k[2], r.first.load(Relaxed).saturating_sub(1), r.last.load(Relaxed));
         }
     }
     t
@@ -118,5 +183,18 @@ mod tests {
         let t = text();
         assert!(t.lines().any(|l| l == format!("{}\tCS:ab:cd;\t0\t3\t0\t0\t0", 5 * CHUNK + 7)), "{t}");
         assert!(std::ptr::eq(chunk(5), chunk(5)));
+    }
+
+    #[test]
+    fn adds_keep_the_earliest_and_latest_present() {
+        // A thread's counts of present 4 can arrive after another's of present 7.
+        let n = 9 * CHUNK + 3;
+        add(n, [1, 0, 0], 7);
+        add(n, [0, 2, 0], 4);
+        add(n, [0, 0, 1], 9);
+        add(n + 1, [0, 1, 0], 0);
+        let t = text();
+        assert!(t.lines().any(|l| l == format!("{n}\t-\t1\t2\t1\t4\t9")), "{t}");
+        assert!(t.lines().any(|l| l == format!("{}\t-\t0\t1\t0\t0\t0", n + 1)), "{t}");
     }
 }
